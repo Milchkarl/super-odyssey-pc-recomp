@@ -236,6 +236,20 @@ static void pick_device(void) {
              g_vk.props.vendorID, g_vk.props.deviceID, VK_API_VERSION_MAJOR(g_vk.props.apiVersion),
              VK_API_VERSION_MINOR(g_vk.props.apiVersion), VK_API_VERSION_PATCH(g_vk.props.apiVersion));
     diagnostics_gpu(info);
+#ifndef _WIN32
+    // RADV on Rembrandt (Radeon 660M / 680M, Mesa 26.0.5; #139): the GPU reset at the opening's first 3D frame ("the
+    // context is innocent") with pipeline libraries on and textures' ASTC decoded on the GPU; with both off it plays
+    // (0.9.0 to 1.0.5). Both off there by default (as ODYSSEY_NO_GPL=1 ODYSSEY_ASTC_CPU=1; set in the environment, so the
+    // shader preparation's own processes get them too). ODYSSEY_GPU_QUIRKS=0: not applied (tests).
+    {
+        const char *q = getenv("ODYSSEY_GPU_QUIRKS");
+        if (driver.driverID == VK_DRIVER_ID_MESA_RADV && strstr(g_vk.props.deviceName, "REMBRANDT") && !(q && !atoi(q))) {
+            setenv("ODYSSEY_NO_GPL", "1", 0);
+            setenv("ODYSSEY_ASTC_CPU", "1", 0);
+            LOG("[vk] RADV on Rembrandt: pipeline libraries off, ASTC decoded on the CPU (GPU resets otherwise, #139)\n");
+        }
+    }
+#endif
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, NULL);
     VkQueueFamilyProperties *qp = calloc(nq, sizeof *qp);
@@ -2618,8 +2632,48 @@ static void prep_mark_write(const char *key) {
     FILE *f = fopen(PREPARED_MARK, "w");
     if (f) { fprintf(f, "%s\n%s\n", key, id); fclose(f); }
 }
+// The settings' shader variants (exec.c variants_load: the release's list and the ones this install's play recorded):
+// which list the last preparation made (VARIANTS_MARK). A prepared install whose list has changed since - an update
+// with a longer list, or a setting the player turned on that asked for a version not made yet - gets a short pass of
+// those only at its next start (ODYSSEY_PREP_VARIANTS_ONLY for the pass's process), not the full one.
+// The programs' shadow-map / line-mode libraries (exec.c FillRec) have a mark of their own (FILLS_MARK), and the short
+// pass makes only the list that changed: with one mark for both, the first shadow-map list (an update from 1.0.6) had
+// the Steam Deck remake all 599 variants too - 85 s before the game started.
+#define VARIANTS_MARK "cache/variants-prepared"
+#define FILLS_MARK "cache/fills-prepared"
+extern uint64_t vk_variants_hash(void), vk_fills_hash(void);
+static bool g_prep_variants_only, g_prep_skip_variants, g_prep_skip_fills;
+bool vk_prepare_variants_only(void) { return g_prep_variants_only; }
+static uint64_t mark_read(const char *path) {
+    unsigned long long h = 0;
+    FILE *f = fopen(path, "r");
+    if (f) { if (fscanf(f, "%llx", &h) != 1) h = 0; fclose(f); }
+    return h;
+}
+static void mark_write(const char *path, uint64_t h) {
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%016llx\n", (unsigned long long)h); fclose(f); }
+}
+static void variants_mark_write(void) {
+    mark_write(VARIANTS_MARK, vk_variants_hash());
+    mark_write(FILLS_MARK, vk_fills_hash());
+}
+static void prep_env_set(const char *name, bool on) {
+#ifdef _WIN32
+    _putenv_s(name, on ? "1" : "");
+#else
+    if (on) setenv(name, "1", 1); else unsetenv(name);
+#endif
+}
+static void prep_variants_env(bool on) {
+    prep_env_set("ODYSSEY_PREP_VARIANTS_ONLY", on);
+    // (the short pass: the list that hasn't changed is left out - exec.c precompile_collect)
+    prep_env_set("ODYSSEY_PREP_SKIP_VARIANTS", on && g_prep_skip_variants);
+    prep_env_set("ODYSSEY_PREP_SKIP_FILLS", on && g_prep_skip_fills);
+}
 static bool prepare_due(bool log, char key[64]) {
     key[0] = 0;
+    g_prep_variants_only = false;  // (set below when only the variants are due)
     damaged_pack_aside();
     // (each way of not preparing says so when asked to log: a Recomp Launcher player's 0.5.1 log, 2026-11-20, had it
     // due at the start page and never run, with no line saying why - ~1,000 shader builds while playing)
@@ -2656,6 +2710,16 @@ static bool prepare_due(bool log, char key[64]) {
             same = !strcmp(have_id, old);
         }
         if (same) {
+            uint64_t vh = vk_variants_hash(), fh = vk_fills_hash();
+            bool vchg = vh && vh != mark_read(VARIANTS_MARK), fchg = fh && fh != mark_read(FILLS_MARK);
+            g_prep_variants_only = (vchg || fchg) && !getenv("ODYSSEY_PREP_NO_VARIANTS");
+            g_prep_skip_variants = !vchg, g_prep_skip_fills = !fchg;
+            if (g_prep_variants_only) {
+                if (log) LOG("[prep] shader cache found; %s changed: a short pass of those\n",
+                             vchg && fchg ? "the settings' shader variants and the shadow-map shaders"
+                                          : vchg ? "the settings' shader variants" : "the shadow-map shaders");
+                return true;
+            }
             if (log) LOG("[prep] shader cache found; using quick startup\n");
             return false;
         }
@@ -2693,6 +2757,7 @@ static void prep_seed(void) {
         LOG("[prep] no pipeline seed in this build\n");
 }
 
+void vk_prepare_take_cache(void);  // (below)
 void vk_prepare_before_start(void) {
     char key[64];
     if (!prepare_due(true, key)) return;
@@ -2704,9 +2769,13 @@ void vk_prepare_before_start(void) {
     SDL_Renderer *r = w ? SDL_CreateRenderer(w, "software") : NULL;
     if (w) rt_window_icon(w);
     int code = 0;
+    bool vonly = g_prep_variants_only;  // (the settings' shader variants only: one short pass, see VARIANTS_MARK)
+    prep_variants_env(vonly);
     for (int round = 0; round < 1000 && (code = prep_run(r, t0, "all", "cache/prepare.log")) == 2; round++)
         remove("cache/prepare.progress");
-    if (code == 0 || code == 3) {
+    prep_variants_env(false);
+    if (vonly && code == 3) code = 0;
+    if ((code == 0 || code == 3) && !vonly) {
         for (int round = 0; round < 1000; round++) {
             remove("cache/prepare.progress");
             code = prep_run(r, t0, "recorded", "cache/prepare-pipelines.log");
@@ -2716,11 +2785,23 @@ void vk_prepare_before_start(void) {
     if ((code == 0 || code == -1) && key[0]) {  // (done, or skipped by closing its window: not asked again)
         prep_mark_write(key);
     }
+    if (code == 0 || code == -1) variants_mark_write();
     if (code == 0 || code == -1) remove(PREPARE_REQUEST);  // (done, or skipped by closing its window)
     { extern void prep_window_close(void); prep_window_close(); }
     if (r) SDL_DestroyRenderer(r);
     if (w) SDL_DestroyWindow(w);
     LOG("[prep] before the start: %.1f s\n", (plat_now_ns() - t0) / 1e9);
+    // (a device made before it - the setup page's, when the game code was built first in this process: its pipeline
+    // cache and recorded-pipeline list were read before the preparation wrote them, so the game played without the
+    // prepared pipelines and its exit saved its small cache and list over them - 2026-11-27: 304 MB replaced by 5 MB,
+    // the list by 1 pipeline, and the first play stuttered on ~1,150 driver compiles. As the start page does
+    // (runtime/ui/setup.mm restart_after_prep): the game starts again in a new process, which reads them all.)
+    if ((code == 0 || code == -1) && g_vk.dev) {
+        LOG("[prep] shaders prepared after the device was made: the game starts again in a new process\n");
+        plat_exec(NULL);
+        LOG("[prep] the new process didn't start: the prepared pipeline cache taken in here\n");
+        vk_prepare_take_cache();
+    }
 }
 
 // The setup's last step (runtime/ui/setup.mm): the same full preparation as vk_prepare_before_start - every shader of
@@ -2748,6 +2829,7 @@ int vk_prepare_install(void (*progress)(int phase, int done, int total), volatil
     pcache_preparing = true;
     int code = vk_prepare_install_passes(exe, progress, cancel);
     pcache_preparing = false;
+    if (code == 0) variants_mark_write();
     if (code == 0 && key[0]) {
         prep_mark_write(key);
         remove(PREPARE_REQUEST);
@@ -2758,14 +2840,16 @@ static int vk_prepare_install_passes(const char *exe, void (*progress)(int phase
     static const char *const passes[] = {"all", "recorded"};
     static const char *const logs[] = {"cache/prepare.log", "cache/prepare-pipelines.log"};
     int code = 0;
-    for (int pass = 0; pass < 2 && code == 0; pass++) {
+    bool vonly = g_prep_variants_only;  // (the settings' shader variants only: the first pass, see VARIANTS_MARK)
+    prep_variants_env(vonly);
+    for (int pass = 0; pass < (vonly ? 1 : 2) && code == 0; pass++) {
         for (int round = 0; round < 1000; round++) {
             remove("cache/prepare.progress");
             const char *argv[] = {exe, "--prepare-shaders", passes[pass], "--data-root", rt_data_root(), NULL};
             PlatProc pr = plat_spawn(argv, logs[pass], true);
-            if (!pr) { LOG("[prep] the preparation's process didn't start\n"); return -2; }
+            if (!pr) { LOG("[prep] the preparation's process didn't start\n"); prep_variants_env(false); return -2; }
             while ((code = plat_proc_wait(pr, false)) < 0) {
-                if (cancel && *cancel) { plat_proc_kill(pr); LOG("[prep] install pass cancelled\n"); return -1; }
+                if (cancel && *cancel) { plat_proc_kill(pr); LOG("[prep] install pass cancelled\n"); prep_variants_env(false); return -1; }
                 FILE *f = fopen("cache/prepare.progress", "r");
                 int d = 0, n = 0, ph = pass ? 2 : 1;
                 if (f) {
@@ -2779,6 +2863,7 @@ static int vk_prepare_install_passes(const char *exe, void (*progress)(int phase
         }
         if (pass == 0 && code == 3) code = 0;  // (3: done, some programs unavailable on this GPU)
     }
+    prep_variants_env(false);
     return code;
 }
 
