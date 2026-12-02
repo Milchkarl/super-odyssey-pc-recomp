@@ -9,6 +9,7 @@
 # are the system's (a bundled loader would not find the user's drivers). No game files or fonts.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+. tools/fetch.sh
 ARCH=$1
 L=$PWD/build/linux/$ARCH
 P=$L/deps
@@ -42,6 +43,7 @@ cp docs/icon/icon_512.png "$U/icon.png"
 cp third_party/imgui/misc/fonts/Roboto-Medium.ttf runtime/nvn/vulkan/known_programs.txt data/pipeline-seed.bin.zst data/shader-variants.bin data/shader-fills.bin data/prep-index.bin README.md \
    LICENSE "$U/"
 mkdir -p "$U/lang" && cp runtime/ui/lang/*.txt "$U/lang/"  # (the menu's translations: runtime/ui/i18n.mm)
+mkdir -p "$U/data/mods/smoo-plus" && cp data/mods/smoo-plus/*.json "$U/data/mods/smoo-plus/"  # (the code mods' manifests: runtime/codemod.c codemod_manifest_path, next to the app)
 mkdir -p "$U/fsr2" && cp third_party/fsr2/shaders/* third_party/fsr2/LICENSE.txt "$U/fsr2/"  # (FSR 2: runtime/nvn/vulkan/fsr2.c)
 [ -d "$L/helper/odysseygen" ] || { echo "no game code generator helper: tools/linux/gen_helper.sh $ARCH first"; exit 1; }
 cp -R "$L/helper/odysseygen" build/zig "$U/"
@@ -49,6 +51,8 @@ mkdir "$U/gamelib-src"
 cp "$P/bin/bsdtar" "$U/"
 cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
    runtime/hle/hot_functions.txt "$U/gamelib-src/"
+# (gen.py --hle-funcs: a code mod's sdk gets the runtime's HLE bodies; this generator has no runtime/ next to it)
+python3 tools/hle_funcs.py runtime "$U/gamelib-src/hle_funcs.txt"
 cp tools/linux/AppRun "$APPDIR/" && chmod +x "$APPDIR/AppRun"
 cp recomplauncher.json "$APPDIR/"  # (RecompLauncher reads /recomplauncher.json from the AppImage)
 cp tools/linux/superodysseyrecomp.desktop "$APPDIR/"
@@ -115,8 +119,7 @@ echo "bundled: $(ls "$APPDIR/usr/lib" | tr '\n' ' ')"
 
 # ---- AppImage (appimagetool runs extracted: no FUSE in the container)
 fetch() {  # url sha256 file
-    [ -f "build/linux/src/$3" ] || { curl -fsSL -o "build/linux/src/$3.part" "$1" && mv "build/linux/src/$3.part" "build/linux/src/$3"; }
-    echo "$2  build/linux/src/$3" | sha256sum -c --quiet
+    fetch_file "$1" "build/linux/src/$3" "$2"
 }
 fetch https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
       ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 appimagetool-x86_64.AppImage

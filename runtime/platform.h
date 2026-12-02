@@ -18,6 +18,17 @@ extern "C" {
 // ---- guest address space
 // Claim [lo, hi) for the guest at exactly that address, readable/writable (pages may be backed lazily).
 bool plat_reserve_guest(uint64_t lo, uint64_t hi);
+// The guest's whole address space, at start-up (runtime/main.c's constructor): the window [lo, hi) (rt.h
+// GUEST_RESERVE_LO..GUEST_HI) and, on macOS, the code mod's rtld slot below it - a reservation of its own there, because
+// macOS keeps the range directly below main's (rt.h RTLD_BASE becomes the base it got, 0 if there was no free place:
+// never fatal, the code mod simply doesn't run this boot). False: the window isn't free (main.c re-execs for a fresh
+// layout).
+bool plat_reserve_guest_space(uint64_t lo, uint64_t hi);
+#ifdef __APPLE__
+// The code mod's rtld slot (rt.h RTLD_BASE, 16 MB): the base platform/macos.c's reservation found below the game - 0 when
+// there was no free place this boot (the code mod doesn't run then). A constant on Linux and Windows.
+uint64_t rt_rtld_base(void);
+#endif
 // Make sure [addr, addr+size) inside the guest window is backed (before the OS itself writes there, e.g.
 // file reads); a no-op where the whole window is backed from the start.
 void plat_commit(uint64_t addr, uint64_t size);
@@ -31,6 +42,22 @@ enum { PLAT_PROT_NONE = 0, PLAT_PROT_READ = 1, PLAT_PROT_RW = 3 };
 int plat_protect(uint64_t addr, uint64_t size, int prot);  // 0 on success
 #define PLAT_PAGE 0x4000ull  // largest page size we deal with (macOS 16K; multiple of Windows' 4K)
 
+// Shared memory behind a guest range, and the aliases of it a code mod writes through (svcMapProcessMemory, kernel.c;
+// docs/smoo-plus.md). A code mod's LibHakkun maps an RW alias of every module's .text and .rodata and
+// writes the game's code through it; a write through the alias must be the code at the original address (the multiply
+// lifted copies of it check the words there, runtime/codemod_sites.c). Linux has it (shared mappings); Windows has it with
+// the window reserved as 64 KB placeholders (platform/windows_mem.c; plain Windows would return false); macOS has it with
+// Mach VM (platform/macos.c: mach_vm_remap of the same pages, which needs the alias at the same offset in its page(s) as
+// its source - 16 KB pages on Apple Silicon).
+// [addr, addr+size): SHARED, zeroed pages instead of the window's private ones (the range is inside the guest window;
+// before the image is copied in).
+bool plat_share(uint64_t addr, uint64_t size);
+// A second mapping of those pages at dst: a write at dst is a write at src (and back). src must be shared (plat_share).
+bool plat_alias(uint64_t dst, uint64_t src, uint64_t size);
+// The alias gone again: [dst, dst+size) back to the window's own pages (Linux: PROT_NONE; Windows: placeholders;
+// macOS: fresh zero pages, as plat_reset_guest).
+bool plat_unalias(uint64_t dst, uint64_t size);
+
 // ---- time
 uint64_t plat_now_ns(void);                // monotonic
 void plat_sleep_until_ns(uint64_t t);      // precise wait for plat_now_ns() >= t
@@ -39,6 +66,10 @@ void plat_thread_realtime(uint64_t period_ns);  // periodic timing thread (vsync
 // the priority to give plat_thread_boost_end. (Windows; elsewhere nothing - raising a priority needs privileges.)
 int plat_thread_boost_begin(void);
 void plat_thread_boost_end(int old);
+// The calling guest thread one step above normal (high: a Switch priority the game gives its time-critical threads,
+// such as its sound) or back to normal (runtime/kernel.c thread_main, SetThreadPriority). Linux: a lower nice value
+// where allowed (fails quietly without the privilege); macOS: nothing.
+void plat_thread_guest_priority(bool high);
 
 // ---- process
 void plat_init(void);                                // first thing in main()

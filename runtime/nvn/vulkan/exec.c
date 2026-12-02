@@ -1763,6 +1763,11 @@ static Job *jobq_pop(JobQ *q) {
 // The game's shader jobs queued or running (builds and translations): the start-up warm-up's background part waits
 // while there are any (exec.c warm_worker)
 static _Atomic int g_shader_jobs;
+// A reboot (runtime/main.c's quiesce) must not have one read the game's shader code once the renderer drops the guest
+// heap: g_shader_gone makes the translator and the workers drop what is queued (the reboot forgets every program),
+// g_shader_running counts the ones taken before it, which the quiesce waits for.
+static _Atomic bool g_shader_gone;
+static _Atomic int g_shader_running;
 static bool sync_shaders(void);
 static void *worker(void *a) {
     (void)a;
@@ -1776,11 +1781,25 @@ static void *worker(void *a) {
             if (jobs_low_running < jobs_low_max && (j = jobq_pop(&jobs_q[1]))) { low = true; jobs_low_running++; break; }
             pthread_cond_wait(&jobs_cond, &jobs_lock);
         }
+        bool drop = atomic_load(&g_shader_gone);  // (a reboot: the game's code is about to go)
+        if (!drop) atomic_fetch_add(&g_shader_running, 1);
         pthread_mutex_unlock(&jobs_lock);
+        if (drop) {
+            free(j);
+            atomic_fetch_sub(&g_shader_jobs, 1);
+            if (low) {
+                pthread_mutex_lock(&jobs_lock);
+                jobs_low_running--;
+                pthread_cond_signal(&jobs_cond);
+                pthread_mutex_unlock(&jobs_lock);
+            }
+            continue;
+        }
         bool lowered = low && !sync_shaders();  // (see the translator)
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
         j->fn(j->arg);
         free(j);
+        atomic_fetch_sub(&g_shader_running, 1);
         atomic_fetch_sub(&g_shader_jobs, 1);
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
         if (low) {
@@ -1906,7 +1925,14 @@ static void *translator(void *a) {
         bool low = false;
         while (!(j = jobq_pop(&tjobs_q[0])) && !(low = (j = jobq_pop(&tjobs_q[1])) != NULL))
             pthread_cond_wait(&tjobs_cond, &tjobs_lock);
+        bool drop = atomic_load(&g_shader_gone);  // (a reboot: the game's code is about to go)
+        if (!drop) atomic_fetch_add(&g_shader_running, 1);
         pthread_mutex_unlock(&tjobs_lock);
+        if (drop) {
+            free(j);
+            atomic_fetch_sub(&g_shader_jobs, 1);
+            continue;
+        }
         // Programs set up ahead translate at low priority, as the workers build them (a Steam Deck's 4 cores: two
         // translators at normal priority for minutes after a stage load, every program it set up, took the game
         // thread from 24 to 38 ms a frame). Urgent ones - a draw waits - stay at normal priority.
@@ -1916,6 +1942,7 @@ static void *translator(void *a) {
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
         j->fn(j->arg);
         free(j);
+        atomic_fetch_sub(&g_shader_running, 1);
         atomic_fetch_sub(&g_shader_jobs, 1);
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
     }
@@ -1978,6 +2005,38 @@ static void run_job(void (*fn)(void *), void *arg) {
     if (sync_shaders()) { fn(arg); return; }
     queue_job(fn, arg, 0);
 }
+
+// Reboot (runtime/main.c's quiesce, before the renderer drops the guest heap): a shader job reads the game's shader
+// code straight from guest memory - the translation, the census' and a variant's code hashes, a library made when its
+// SPIR-V isn't in the cache - and a stage sets hundreds up ahead of their first draw. So the queue is dropped rather
+// than run out (vk_exec_reset forgets every program anyway), and only the jobs already running - at most one per
+// thread, each short - are waited for. Nothing queues more once the render queue is drained and no replay is running.
+static int jobq_drop(JobQ *q) {  // (the queue's lock held) how many were dropped
+    int n = 0;
+    for (Job *j; (j = jobq_pop(q)) != NULL; n++) free(j);
+    return n;
+}
+static void jobs_drop_queued(void) {
+    pthread_mutex_lock(&tjobs_lock);
+    atomic_fetch_sub(&g_shader_jobs, jobq_drop(&tjobs_q[0]) + jobq_drop(&tjobs_q[1]));
+    pthread_mutex_unlock(&tjobs_lock);
+    pthread_mutex_lock(&jobs_lock);
+    atomic_fetch_sub(&g_shader_jobs, jobq_drop(&jobs_q[0]) + jobq_drop(&jobs_q[1]));
+    pthread_mutex_unlock(&jobs_lock);
+}
+void vk_shader_jobs_quiesce(void) {
+    atomic_store(&g_shader_gone, true);
+    for (;;) {
+        // (a job a worker has taken off the queue is counted as running before it can read anything: the locks order
+        // the drop against the pop, so the count covers every job that was in flight)
+        jobs_drop_queued();
+        if (atomic_load(&g_shader_running) > 0) { SDL_DelayNS(200000); continue; }
+        jobs_drop_queued();  // (a job that finished after the drop above may have queued its next step)
+        if (atomic_load(&g_shader_running) == 0) return;
+    }
+}
+// The next boot's jobs may run again (runtime/nvn/vulkan/device.c backend_guest_memory_reset: guest memory is back).
+void vk_shader_jobs_resume(void) { atomic_store(&g_shader_gone, false); }
 
 // ================================================================== state
 typedef struct {
@@ -5571,7 +5630,33 @@ static void *pm_worker(void *arg) {
 }
 
 // The game's RomFS contains NintendoWare BNSH and agl BAHS programs, some inside Yaz0/SARC containers.
-typedef struct { const uint8_t *code; uint32_t size; } PcStage;
+typedef struct { const uint8_t *code; uint32_t size, smem; } PcStage;  // (smem: a compute shader's shared memory, bytes)
+
+// A compute shader's shared memory at its own size. The translator declares the most a Maxwell kernel gets (48 KB,
+// maxwell/translate.c SMEM_WORDS) - over the 32 KB of AMD and Adreno GPUs (a validation layer error at every start).
+// The size the shader asks for is in its control section (@0x754, bytes: 384 to 2312 in the game's three that use
+// shared memory, 0 in the rest). Fitted here, in the translated text (both numbers the same width), not in the
+// translator: a translator change re-prepares every player's shaders. A power of two, for the translator's index
+// masks; with no size known, 48 KB as before, or the GPU's most when that is less. ODYSSEY_SMEM_FIT=0: 48 KB always.
+static void compute_smem_fit(char *glsl, uint32_t bytes) {
+    static const char decl[] = "shared uint smem[12288];";
+    char *d = glsl ? strstr(glsl, decl) : NULL;
+    if (!d) return;
+    static int on = -1;
+    if (on < 0) on = !getenv("ODYSSEY_SMEM_FIT") || atoi(getenv("ODYSSEY_SMEM_FIT")) != 0;
+    uint32_t most = g_vk.props.limits.maxComputeSharedMemorySize / 4, words = 1;
+    if (!most) most = 12288;  // (no device yet: its limit unknown)
+    uint32_t need = bytes && bytes <= 12288 * 4 ? (bytes + 3) / 4 : 12288;
+    if (getenv("ODYSSEY_LOG_COMPUTE")) LOG("[compute] shared memory: %u bytes asked, GPU most %u words%s\n", bytes, most, on ? "" : " (off)");
+    if (!on || (need == 12288 && most >= 12288)) return;
+    while (words < need) words <<= 1;
+    while (words > 1 && words > most) words >>= 1;
+    char num[8];
+    snprintf(num, sizeof num, "%5u", words);
+    memcpy(d + 17, num, 5);  // (the 5 digits of 12288)
+    snprintf(num, sizeof num, "%5u", words - 1);
+    for (char *m = glsl; (m = strstr(m, "& 12287u")) != NULL; m += 8) memcpy(m + 2, num, 5);  // (smem index masks)
+}
 typedef struct { PcStage stages[2]; uint32_t local[3]; bool known; uint16_t file; } PcProg;  // (known: compiled for the GPU, pc_add; file: pc_files)
 static const char *pc_files[4096];  // (the game's files the programs came from: ODYSSEY_PREP_LIST_VARIANTS logs them)
 static int pc_nfiles;
@@ -5830,7 +5915,7 @@ static bool pc_add(PcStage first, PcStage second, const uint32_t local[3]) {
     memcpy(code, first.code, first.size);
     if (second.size) memcpy(code + first.size, second.code, second.size);
     PcProg *prog = &pc_progs[pc_n++];
-    *prog = (PcProg){.stages = {{code, first.size}, {code + first.size, second.size}}, .file = (uint16_t)(pc_nfiles ? pc_nfiles - 1 : 0)};
+    *prog = (PcProg){.stages = {{code, first.size, first.smem}, {code + first.size, second.size, 0}}, .file = (uint16_t)(pc_nfiles ? pc_nfiles - 1 : 0)};
     if (pc_all < 0) pc_all = getenv("ODYSSEY_PRECOMPILE_ALL") && atoi(getenv("ODYSSEY_PRECOMPILE_ALL"));
     if (local || pc_all || pc_file_all) prog->known = true;
     else {  // (hashed as a draw hashes it: prog_code_hash, the first 2 KB of each stage up to its constants)
@@ -5848,7 +5933,7 @@ static bool pc_add(PcStage first, PcStage second, const uint32_t local[3]) {
 static bool pc_read_stage(const uint8_t *code, uint32_t size, const uint8_t *ctl, uint32_t ctlsz,
                           uint32_t stage, PcStage *out, uint32_t local[3]) {
     if (ctlsz < 0x704 || size < 0x80 || pc_le32(ctl) != 0x98761234) return false;
-    uint32_t end = pc_le32(ctl + 0x700);
+    uint32_t end = pc_le32(ctl + 0x700), smem = 0;
     if (!end || end > size) end = size;
     if (stage == 3) {
         if (ctlsz < 0x754 || pc_le32(code) == 0x12345678) return false;
@@ -5861,10 +5946,11 @@ static bool pc_read_stage(const uint8_t *code, uint32_t size, const uint8_t *ctl
             code += 0x100;
             end -= 0x100;
         }
+        smem = ctlsz >= 0x758 ? pc_le32(ctl + 0x754) : 0;
     } else if (end < 0x50 || pc_le32(code) != 0x12345678 ||
                ((pc_le32(code + 0x30) >> 10) & 15) != (stage == 0 ? 1 : 5)) return false;
     if (end < 8) return false;
-    *out = (PcStage){code, end};
+    *out = (PcStage){code, end, smem};
     return true;
 }
 
@@ -6034,6 +6120,7 @@ static void *pc_worker(void *arg) {
         if (pp->local[0]) {
             ShaderKey key = {.glsl = 1, .split_compute_x = compute_split_x(pp->local)};
             ShaderInfo *cs = maxwell_translate(stages[0].code, stages[0].size, STAGE_COMPUTE, &key);
+            if (cs) compute_smem_fit(cs->msl, stages[0].smem);
             if (cs && cs->msl) {
                 size_t size;
                 uint32_t *spv = vk_glsl_to_spirv(cs->msl, STAGE_COMPUTE, "cs", &size);
@@ -7188,11 +7275,18 @@ typedef struct { NvnTexture *key; TexBackend copy; } Snap;
 static Snap snaps[16];
 static int nsnaps;
 
+// A bound texture handle the draw can use. NVN's handle 0 is a real one - texture 0 with sampler 0 of the bound pools -
+// but here 0 was "nothing bound": the game's own textures start after the 256 reserved descriptors (objects.c's device
+// integers), so its pools never hold a texture at 0 and its draws keep exactly that. A code mod's own pools can: SMOO-Plus's
+// ImGui font is texture 0 with sampler 0 of its pools, and without this every glyph of its menus sampled nothing (invisible).
+static inline bool tex_handle_live(uint64_t h) {
+    return h || (st.tpool && st.tpool->count > 0 && ((const NvnTexEntry *)st.tpool->entries)[0].tex);
+}
 static NvnTexture *shader_texture_object(int stage, ShaderTexture *st_) {
     int slot = ((int)st_->handle_offset - 0x20) / 8;
     uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
     uint32_t tic = h & 0xFFFFF;
-    if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
+    if (!tex_handle_live(h) || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
     return ((NvnTexEntry *)st.tpool->entries)[tic].tex;
 }
 
@@ -7515,7 +7609,7 @@ static const NvnTexEntry *shader_texture_entry(int stage, ShaderTexture *st_) {
     int slot = ((int)st_->handle_offset - 0x20) / 8;
     uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
     uint32_t tic = h & 0xFFFFF;
-    if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
+    if (!tex_handle_live(h) || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
     return &((NvnTexEntry *)st.tpool->entries)[tic];
 }
 
@@ -7579,7 +7673,7 @@ static void resolve_feedback(Prog *pr) {
                         int slot = ((int)infos[sg]->tex[i].handle_offset - 0x20) / 8;
                         uint64_t h = slot >= 0 && slot < 32 ? st.tex[sg][slot] : 0;
                         uint32_t tsc = (uint32_t)(h >> 20) & 0xFFF;
-                        if (h && st.spool && tsc < (uint32_t)st.spool->count) {
+                        if (tex_handle_live(h) && st.spool && tsc < (uint32_t)st.spool->count) {
                             const NvnSamplerDesc *sd = &((const NvnSamplerDesc *)st.spool->entries)[tsc];
                             static int past = -1;
                             if (past < 0) { const char *e = getenv("ODYSSEY_FEEDBACK_ALL_LEVELS"); past = !e || atoi(e) != 0; }
@@ -8052,6 +8146,15 @@ static void gwin_decide(uint64_t want) {
     vmaGetHeapBudgets(g_vk.vma, bud);
     uint64_t budget = eb ? strtoull(eb, NULL, 10) << 20 : bud[heap].budget;
     gwin_state = e ? atoi(e) != 0 : g_settings.low_gpu_memory;  // (opt-in: the menu's Low GPU memory mode)
+    // A GPU whose buffers can't be that big (maxBufferSize: 2 GB on AMD, under the ~3.2 GB heap; the validation layer's
+    // error) gets the windows too: one buffer over that limit is outside the rules, whatever the driver did with it
+    VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p13};
+    vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+    bool too_big = p13.maxBufferSize && want > p13.maxBufferSize;
+    if (!e && too_big) gwin_state = 1;
+    if (too_big) LOG("[vk] the guest heap (%llu MB) is over this GPU's largest buffer (%llu MB)%s\n", (unsigned long long)(want >> 20),
+                     (unsigned long long)(p13.maxBufferSize >> 20), e ? "" : ": imported in windows");
     gwin_cap = budget / 8;
     if (gwin_cap < (256ull << 20)) gwin_cap = 256ull << 20;
     if (gwin_cap > (1024ull << 20)) gwin_cap = 1024ull << 20;
@@ -8815,7 +8918,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     uint32_t tic = h & 0xFFFFF, tsc = (uint32_t)(h >> 20) & 0xFFF;
     sc[0] = sc[1] = 1;
     wh[0] = wh[1] = 0;
-    if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
+    if (tex_handle_live(h) && st.tpool && tic < (uint32_t)st.tpool->count) {
         NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
         // (frame interpolation: the frame's entry - the game rewrites the pool while replays run)
         if (g_interp_log && stage < 2) e = (NvnTexEntry *)interp_texentry(stage, i, e, sizeof *e);
@@ -8854,7 +8957,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 }
         }
     }
-    if (h && st.spool && tsc < (uint32_t)st.spool->count) {
+    if (tex_handle_live(h) && st.spool && tsc < (uint32_t)st.spool->count) {
         NvnSamplerDesc *desc = &((NvnSamplerDesc *)st.spool->entries)[tsc];
 #ifndef __APPLE__  // (the temporal upscalers: every Vulkan build)
         const TexBackend *sampled = sampled_texture ? sampled_texture->backend : NULL;
@@ -9088,6 +9191,7 @@ static CsProg *compute_program(NvnProgram *np) {
     cp->split_x = compute_split_x(cp->local);
     if (cp->split_x) cp->local[0] /= 3;
     ShaderKey k = {.glsl = 1, .split_compute_x = cp->split_x};
+    uint32_t smem = ss->control ? *(const uint32_t *)(ss->control + 0x754) : 0;  // (its shared memory: compute_smem_fit)
     // A saved translation (tcache) whose pipeline was prepared at start: no translation on this thread at its first
     // dispatch (~1-5 ms each, as a stage appears)
     uint64_t cmax = ss->const_offset ? ss->const_offset : 0x10000, tkey = 0;
@@ -9096,6 +9200,7 @@ static CsProg *compute_program(NvnProgram *np) {
         uint64_t extra[6] = {n, cp->local[0], cp->local[1], cp->local[2], HEAP_BASE, HEAP_MAX};
         tkey = hash_words(hash_words(maxwell_translator_stamp() ^ 0xC0C0, &k, sizeof k), extra, sizeof extra);
         tkey = hash_words(tkey, (const void *)(uintptr_t)ss->code_addr, n) | 1;
+        if (smem) tkey = hash_words(tkey, &smem, sizeof smem) | 1;  // (saved before the size was fitted: not reused)
         static __thread TransEntry got;
         const TransEntry *e = tcache_get(tkey, &got) ? &got : NULL;
         if (e) {
@@ -9120,6 +9225,7 @@ static CsProg *compute_program(NvnProgram *np) {
     pthread_mutex_lock(&translate_lock);
     cp->si = maxwell_translate((const uint8_t *)(uintptr_t)ss->code_addr, cmax, STAGE_COMPUTE, &k);
     pthread_mutex_unlock(&translate_lock);
+    compute_smem_fit(cp->si->msl, smem);
     if (tkey && cp->si->msl) tcache_put_compute(tkey, cp->si, vk_spirv_source_key(cp->si->msl, STAGE_COMPUTE));
     cp->p.vi = cp->si;
     if (getenv("ODYSSEY_LOG_COMPUTE") && ss->control) {  // (control words around the work group size @0x748)
@@ -10025,7 +10131,7 @@ have_pipe:
                 int slot = ((int)pr->fi->tex[i].handle_offset - 0x20) / 8;
                 uint64_t h = (slot >= 0 && slot < 32) ? st.tex[1][slot] : 0;
                 uint32_t tic = h & 0xFFFFF;
-                NvnTexture *x = h && st.tpool && tic < (uint32_t)st.tpool->count ? ((NvnTexEntry *)st.tpool->entries)[tic].tex : NULL;
+                NvnTexture *x = tex_handle_live(h) && st.tpool && tic < (uint32_t)st.tpool->count ? ((NvnTexEntry *)st.tpool->entries)[tic].tex : NULL;
                 TexBackend *xb = x ? x->backend : NULL;
                 LOG("[rt-draw]   texture %d (slot %d, handle %llx): %s %llx %ux%u fmt %#x%s%s%s\n", i, slot, (unsigned long long)h,
                     !h ? "NOT BOUND (handle 0)" : !x ? "NO TEXTURE at that pool id" : "texture", (unsigned long long)(x ? x->addr : 0),
@@ -10064,7 +10170,7 @@ have_pipe:
                 int slot = ((int)pr->fi->tex[i].handle_offset - 0x20) / 8;
                 uint64_t h = (slot >= 0 && slot < 32) ? st.tex[1][slot] : 0;
                 uint32_t tic = h & 0xFFFFF;
-                NvnTexture *x = h && st.tpool && tic < (uint32_t)st.tpool->count ? ((NvnTexEntry *)st.tpool->entries)[tic].tex : NULL;
+                NvnTexture *x = tex_handle_live(h) && st.tpool && tic < (uint32_t)st.tpool->count ? ((NvnTexEntry *)st.tpool->entries)[tic].tex : NULL;
                 if (!small && x && x->format == 0x3f && x->width <= 400 && x->height <= 228) chain = true;
                 if (x && o < sizeof tx - 64)
                     o += snprintf(tx + o, sizeof tx - o, " t%d=%llx %ux%u f%#x lv%u", slot, (unsigned long long)x->addr, x->width,
@@ -10703,13 +10809,13 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
         uint64_t h = slot >= 0 && slot < 32 ? st.tex[1][slot] : 0;
         {   // the component swizzle it is sampled with: the texture's own, and its pool entry's view (if it set one)
             uint32_t tic = (uint32_t)h & 0xFFFFF;
-            const NvnTexEntry *e = h && st.tpool && tic < (uint32_t)st.tpool->count ? &((const NvnTexEntry *)st.tpool->entries)[tic] : NULL;
+            const NvnTexEntry *e = tex_handle_live(h) && st.tpool && tic < (uint32_t)st.tpool->count ? &((const NvnTexEntry *)st.tpool->entries)[tic] : NULL;
             LOG(" | swz tex %u%u%u%u", t->swizzle[0], t->swizzle[1], t->swizzle[2], t->swizzle[3]);
             if (e && e->has_view) LOG(" view(mask %#x) %u%u%u%u", e->view.setmask, e->view.swizzle[0], e->view.swizzle[1],
                                       e->view.swizzle[2], e->view.swizzle[3]);
         }
         uint32_t tsc = (uint32_t)(h >> 20) & 0xFFF;
-        if (h && st.spool && tsc < (uint32_t)st.spool->count) {
+        if (tex_handle_live(h) && st.spool && tsc < (uint32_t)st.spool->count) {
             const NvnSamplerDesc *sd = &((const NvnSamplerDesc *)st.spool->entries)[tsc];
             LOG(" | sampler %u: min %u mag %u wrap %u %u %u reduction %u lod %.2f..%.2f bias %.2f aniso %.0f compare %u/%u", tsc,
                 sd->min_filter, sd->mag_filter, sd->wrap[0], sd->wrap[1], sd->wrap[2], sd->reduction, sd->lod_min, sd->lod_max,
