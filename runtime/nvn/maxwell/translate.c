@@ -1085,8 +1085,7 @@ static int bindless_index(Ctx *c, uint32_t pc, int hreg) {
 }
 
 // TMML / TMML.B: the level of detail a sample at the coordinates would use, in fixed point with 8 fractional bits:
-// x = the level accessed (clamped), y = the computed one (signed). GLSL only (textureQueryLod; fragment shaders):
-// Odyssey's sparkle / dust effects. MSL keeps failing on it as an unknown instruction.
+// x = the level accessed (clamped), y = the computed one (signed), in fragment shaders.
 static void emit_tmml(Ctx *c, uint64_t w, uint32_t pc, bool bindless) {
     int d = (int)bits(w, 0, 8), a = (int)bits(w, 8, 8), ttype = (int)bits(w, 28, 3);
     uint32_t mask = (uint32_t)bits(w, 31, 4);
@@ -1580,17 +1579,17 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     } else if (OPM(0x1400000000000000ull, 0xfc00000000000000ull)) {  // ISCADD32I
         sprintf(t, "((%s << %du) + 0x%08xu)", R(a), (int)bits(w, 53, 5), (uint32_t)bits(w, 20, 32));
         set_reg(c, d, t);
-    } else if (c->glsl && (OPM(0x5bd0000000000000ull, 0xfff8000000000000ull) || OPM(0x4bd0000000000000ull, 0xfff0000000000000ull) ||
-                           OPM(0x36d0000000000000ull, 0xfef8000000000000ull))) {
+    } else if (OPM(0x5bd0000000000000ull, 0xfff8000000000000ull) || OPM(0x4bd0000000000000ull, 0xfff0000000000000ull) ||
+               OPM(0x36d0000000000000ull, 0xfef8000000000000ull)) {
         // LEA (lo): d = (a << scale) + b, .NEG negates a, .X adds the carry, .CC sets it (64-bit address math)
         bool neg = bits(w, 45, 1), x = bits(w, 46, 1), wcc = bits(w, 47, 1);
         if (x || wcc) c->uses_cc = true;
-        sp(&c->body, "    { uint64_t sum = uint64_t(%s%s << %du) + uint64_t(%s)%s;\n", neg ? "-" : "", R(a), (int)bits(w, 39, 5),
-           B(false), x ? " + uint64_t(cc)" : "");
+        sp(&c->body, "    { ulong sum = ulong(%s%s << %du) + ulong(%s)%s;\n", neg ? "-" : "", R(a), (int)bits(w, 39, 5),
+           B(false), x ? " + ulong(cc)" : "");
         if (wcc) sp(&c->body, "      cc = uint(sum >> 32);\n");
         if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
         sp(&c->body, "    }\n");
-    } else if (c->glsl && (OPM(0x5bd8000000000000ull, 0xfff8000000000000ull) || OPM(0x1800000000000000ull, 0xfc00000000000000ull))) {
+    } else if (OPM(0x5bd8000000000000ull, 0xfff8000000000000ull) || OPM(0x1800000000000000ull, 0xfc00000000000000ull)) {
         // LEA.HI: d = b + bits [32 - scale, 64 - scale) of the 64-bit offset c:a (reg39 high, a low), .NEG / .X / .CC
         bool cb = (w >> 60) == 1;
         int scale = cb ? (int)bits(w, 51, 5) : (int)bits(w, 28, 5);
@@ -1598,9 +1597,9 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         char bb[128];
         const char *base = cb ? cbuf_ref(c, (int)bits(w, 34, 5), bits(w, 20, 14) * 4, NULL, bb) : R((int)bits(w, 20, 8));
         if (x || wcc) c->uses_cc = true;
-        sp(&c->body, "    { uint64_t off = (uint64_t(%s) << 32) | uint64_t(%s);%s\n", R((int)bits(w, 39, 8)), R(a),
-           neg ? " off = uint64_t(0) - off;" : "");
-        sp(&c->body, "      uint64_t sum = uint64_t(%s) + uint64_t(uint(off >> %du))%s;\n", base, 32 - scale, x ? " + uint64_t(cc)" : "");
+        sp(&c->body, "    { ulong off = (ulong(%s) << 32) | ulong(%s);%s\n", R((int)bits(w, 39, 8)), R(a),
+           neg ? " off = ulong(0) - off;" : "");
+        sp(&c->body, "      ulong sum = ulong(%s) + ulong(uint(off >> %du))%s;\n", base, 32 - scale, x ? " + ulong(cc)" : "");
         if (wcc) sp(&c->body, "      cc = uint(sum >> 32);\n");
         if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
         sp(&c->body, "    }\n");
