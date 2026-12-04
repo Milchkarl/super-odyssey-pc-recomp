@@ -449,7 +449,21 @@ typedef struct {
     char key[40];    // (what its object is made from, hashed: the cache's name for it; "" = not cached)
     int longest;     // its longest function, in lines (generated files; 0 otherwise)
     uint64_t t_start;  // (ODYSSEY_LOG_GAMEBUILD: when its compile started)
+    int tries;         // (compiles it was started for: one that couldn't start a process is tried again - spawn_refused)
 } Unit;
+
+// A compile that failed before compiling anything: zig couldn't start its own clang ("failed to spawn: AccessDenied",
+// #244) - an antivirus holding zig.exe or the new file for a scan, now and then, on some PCs. Tried twice more, two
+// seconds apart, before the build fails; and the failure then names the antivirus.
+static bool spawn_refused(const char *log_path) {
+    FILE *f = fopen(log_path, "rb");
+    if (!f) return false;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return strstr(buf, "failed to spawn") || strstr(buf, "AccessDenied") || strstr(buf, "Access is denied");
+}
 
 typedef struct {
     Unit *u;
@@ -1145,11 +1159,20 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
             int r = finished(run[k].p);
             if (r < 0) continue;
             Unit *u = &units.u[run[k].unit];
+            if (r != 0 && spawn_refused(u->log) && ++u->tries < 3) {
+                LOG("[gamebuild] compiling %s: the compiler couldn't start a process (antivirus?) - trying again\n", u->src);
+                sleep_ms(2000);
+                u->started = false;  // (picked again by the loop above)
+                next--;
+                run[k--] = run[--nrun];
+                continue;
+            }
             if (r != 0) {
                 char last[300];
                 log_tail(u->log, last, sizeof last);
                 LOG("[gamebuild] compiling %s failed (exit %d): %s\n", u->src, r, last);
-                snprintf(why, why_size, "the game code didn't compile");
+                snprintf(why, why_size, spawn_refused(u->log) ? "the game code didn't compile: the compiler was refused "
+                         "access (antivirus)" : "the game code didn't compile");
                 ok = false;
             }
             done_bytes += u->bytes;

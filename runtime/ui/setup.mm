@@ -433,6 +433,11 @@ static void *work(void *) {
             fail("The game code builder can't run", "Its compiler (zig\\zig.exe) is probably damaged. Download the "
                  "release again, extract it with Windows' Extract All or 7-Zip, and check that your antivirus didn't "
                  "quarantine or change the zig folder.");
+        else if (strstr(why, "refused access (antivirus)"))  // (#244: gamebuild.c spawn_refused, three tries)
+            fail("The game code didn't build", "Windows refused the compiler access (zig\\zig.exe): usually an antivirus "
+                 "scanning or blocking it. Add the game's folder to your antivirus' exclusions (Windows Security: Virus & "
+                 "threat protection > Manage settings > Exclusions; also Controlled folder access, if it is on) and press "
+                 "Install again.");
         else
             fail("The game code didn't build", "Make sure there's about 2 GB free and try again. If it happens again, "
                  "report it with SuperOdysseyRecomp.log.");

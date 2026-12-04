@@ -820,9 +820,21 @@ static void motion_push(uint64_t now) {
         f[0] = 0, f[1] = flip ? 3.5f : -3.5f, f[2] = -1;
         f[3] = upflick ? up_turn : downflick ? -up_turn : 0, f[4] = upflick || downflick ? 0 : flick ? 4.0f : 0,
         f[5] = upflick || downflick || flick ? 0 : flip ? 1.5f : -1.5f;
-        static int keep_pose = -1;  // (ODYSSEY_SHAKE_KEEP_POSE=1: the real pose kept, as before)
-        if (keep_pose < 0) keep_pose = getenv("ODYSSEY_SHAKE_KEEP_POSE") && atoi(getenv("ODYSSEY_SHAKE_KEEP_POSE"));
-        if (!keep_pose) {
+        // (Tests for #204 / #168 - the Spin throw button with a gyro controller gives fewer spins than the keyboard:
+        // ODYSSEY_SHAKE_KEEP_POSE=1 keeps the controller's real pose while it shakes, where the level one below replaces
+        // it - a flat controller reads (-1, -1, 1) as the game has it, so the pose turns half a turn as the swing begins -
+        // with the turn angles at 0 (ODYSSEY_SHAKE_ZERO_ANGLE=0: the angles kept). Not on by default: measured
+        // 2026-12-04 with ODYSSEY_MOTION_TEST's flat pad, the Spin throw key 10 times at 60 FPS, single runs vary too much
+        // to tell - the real pose 3, 3, 3, 7 and 8 spins, the level one 3 and 6, the keyboard 8 to 9; at 120 FPS 9 either
+        // way. The motion the game got was the same in good and bad runs (ODYSSEY_LOG_SIXAXIS=1); what differed was frame
+        // pacing - frames of 33 ms that hand the game 7 states at once.)
+        static int keep_pose = -1;
+        if (keep_pose < 0) keep_pose = getenv("ODYSSEY_SHAKE_KEEP_POSE") && atoi(getenv("ODYSSEY_SHAKE_KEEP_POSE")) != 0;
+        bool keep = keep_pose != 0;
+        static int zero_angle = -1;
+        if (zero_angle < 0) zero_angle = !getenv("ODYSSEY_SHAKE_ZERO_ANGLE") || atoi(getenv("ODYSSEY_SHAKE_ZERO_ANGLE")) != 0;
+        if (keep && zero_angle) f[6] = f[7] = f[8] = 0;
+        if (!keep) {
             f[6] = f[7] = f[8] = 0;
             for (int i = 0; i < 9; i++) f[9 + i] = i % 4 == 0 ? 1.0f : 0.0f;
             f[10] = 1e-6f, f[12] = -1e-6f;  // (exactly the identity reads as "no data": see above)
@@ -1119,6 +1131,23 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
     }
     // newest first, as many as asked for and kept
     int want = (int)c->x[1], n = want < mot.hist_n ? want : mot.hist_n;
+    {   // ODYSSEY_LOG_SIXAXIS=1 (tests): the motion states the game gets, from 300 ms before a Spin throw flick to after it
+        static int lg = -1;
+        static uint64_t last_s;
+        if (lg < 0) lg = getenv("ODYSSEY_LOG_SIXAXIS") != NULL;
+        uint64_t fl = atomic_load(&flick_inject_until_ns);
+        if (lg && fl && now + 300000000ull > fl && now < fl + 300000000ull) {
+            for (int i = n - 1; i >= 0; i--) {
+                int k = (mot.hist_head - i + 32) % 32;
+                if (mot.hist[k].sampling <= last_s) continue;
+                last_s = mot.hist[k].sampling;
+                const float *f = mot.hist[k].f;
+                LOG("[sixaxis] t%+.0f s%llu a %.2f %.2f %.2f w %.2f %.2f %.2f dir %.2f %.2f %.2f live %d\n",
+                    ((double)now - (double)fl) / 1e6, (unsigned long long)mot.hist[k].sampling, f[0], f[1], f[2], f[3], f[4], f[5],
+                    f[9], f[13], f[17], (int)sensor_live);
+            }
+        }
+    }
     for (int i = 0; i < n; i++) {
         uint8_t *o = s + 0x60 * i;
         int k = (mot.hist_head - i + 32) % 32;
