@@ -2923,6 +2923,22 @@ static void begin_pass(void) {
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
     vk_checkpoint(cb, "pass %d color, %ux%u, depth %p", pass_ncolor, minw, minh, (void *)st.rt.depth);
+    {   // ODYSSEY_LOG_CLAMP_PASSES=1 (#163 / #199 / #234: Intel's driver crashes in the pass begun after the game's first
+        // nvnCommandBufferSetDepthClamp): the attachments of the first 12 passes once depth clamp was set
+        static int lg = -1, n;
+        if (lg < 0) lg = getenv("ODYSSEY_LOG_CLAMP_PASSES") != NULL;
+        if (lg && st.depth_clamp && n < 12) {
+            n++;
+            char cs[200] = "";
+            size_t o = 0;
+            for (uint32_t i = 0; i < pass_ncolor && o < sizeof cs - 40; i++)
+                o += (size_t)snprintf(cs + o, sizeof cs - o, " c%u:%s/%d", i, ca[i].imageView ? "view" : "NULL", (int)pass_color[i]);
+            LOG("[clamp-pass] %ux%u colors %u%s depth %s (fmt %d, has_d %d has_s %d, rt.depth %p f%#x dview %d) frame %llu\n",
+                minw, minh, pass_ncolor, cs, has_d || has_s ? "view" : "none", (int)pass_depth, has_d, has_s,
+                (void *)st.rt.depth, st.rt.depth ? st.rt.depth->format : 0, (int)st.rt.has_dview,
+                (unsigned long long)renderer_present_count());
+        }
+    }
     vkCmdBeginRendering(cb, &ri);
     ss_forget();  // (whatever ran between the passes may have set its own state)
     pass_nlin = 0;

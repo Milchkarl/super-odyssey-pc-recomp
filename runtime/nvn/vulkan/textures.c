@@ -425,14 +425,40 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // image. 1.0.11 asked for blit destination too, which a format the driver can't draw into doesn't have either:
         // the substitution never happened on the drivers it was for, and #163 / #199 / #234 still crashed. A CPU
         // readback converts back only where the driver allows blitting into SNORM: exec.c copy_texture_to_buffer.)
+        // (1.2.2 still crashed there on the UHD / HD 620 with no substitution in the log: the driver says it can draw
+        // into SNORM and then crashes beginning the pass. On Intel's Windows drivers SNORM targets are now always
+        // substituted, and without the blit source too - uploads into them are then skipped (vk_copy_buffer_to_image).
+        // ODYSSEY_SNORM_SUB=1 / 0: substituted on any GPU (tests) / never.)
+        static int sub_mode = -2;
+        if (sub_mode == -2) {
+            const char *e = getenv("ODYSSEY_SNORM_SUB");
+#ifdef _WIN32
+            sub_mode = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x8086 ? 1 : -1;
+#else
+            sub_mode = e ? atoi(e) != 0 : -1;
+#endif
+        }
         const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-        if (sub && !b->guest_format && samples == 1 &&
-            ((int)vf == test_fmt || !format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) &&
-            format_supports(vf, VK_FORMAT_FEATURE_BLIT_SRC_BIT) && format_supports(sub, need | blit | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+        // (forced: render targets only - NVN's COMPRESSIBLE flag, 0x8, which the game's targets carry and its normal
+        // maps, SNORM too and uploaded, don't: Cap Kingdom 1.4.1, the G-buffer's normals 0x8, the 128x128 / 64x64
+        // SNORM textures 0)
+        bool want = sub && !b->guest_format && samples == 1 && sub_mode != 0 &&
+                    ((sub_mode == 1 && (t->flags & 0x8)) || (int)vf == test_fmt || !format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
+        if (want && ((sub_mode == 1 && (t->flags & 0x8)) || format_supports(vf, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) &&
+            format_supports(sub, need | blit | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
             static int nlog;
-            if (nlog++ < 10) LOG("[vk] format %d (nvn %#x) can't be drawn into here: %d instead (%ux%u)\n", vf, t->format, sub, tw, th);
+            if (nlog++ < 10) LOG("[vk] format %d (nvn %#x, flags %#x) %s: %d instead (%ux%u)\n", vf, t->format, t->flags,
+                                 sub_mode == 1 && (t->flags & 0x8) ? "not drawn into on this driver" : "can't be drawn into here", sub, tw, th);
             b->guest_format = vf;
             vf = sub;
+        } else if (want) {  // (why not: the next report says)
+            static int nlog;
+            VkFormatProperties pv, ps;
+            vkGetPhysicalDeviceFormatProperties(g_vk.phys, vf, &pv);
+            vkGetPhysicalDeviceFormatProperties(g_vk.phys, sub, &ps);
+            if (nlog++ < 5)
+                LOG("[vk] format %d (nvn %#x) not substituted: its features %#x, %d's %#x (%ux%u)\n", vf, t->format,
+                    pv.optimalTilingFeatures, sub, ps.optimalTilingFeatures, tw, th);
         }
     }
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -800,6 +826,13 @@ void vk_copy_buffer_to_image(VkCommandBuffer cb, TexBackend *b, VkBuffer buf, co
     if (!b->guest_format && (!tex_scaled(b) || b->depth > 1 || (b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
                              !format_supports(b->format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))) {
         vkCmdCopyBufferToImage(cb, buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, rg);
+        return;
+    }
+    if (b->guest_format && !format_supports(b->guest_format, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+        // (an SNORM target substituted on a driver that can't blit from SNORM - create_image, Intel: the game's bytes
+        // can't be converted here; the target keeps what was drawn into it)
+        static int n;
+        if (n++ < 3) LOG("[vk] upload into a substituted format %d skipped: the driver can't convert it\n", b->guest_format);
         return;
     }
     uint32_t w = rg->imageExtent.width, h = rg->imageExtent.height, nl = rg->imageSubresource.layerCount, lv = rg->imageSubresource.mipLevel;
