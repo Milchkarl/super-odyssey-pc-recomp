@@ -219,6 +219,28 @@ static bool chosen_gpu_is_nvidia(void) {
     if (vendor && vendor != 0x10de) LOG("[streamline] not used: the card that draws isn't NVIDIA's\n");
     return !vendor || vendor == 0x10de;
 }
+// The VkPhysicalDeviceType of the card gpu_score will pick, -1 without one: for a first start's settings, before any
+// window or device (runtime/settings.c settings_low_end) - a short-lived instance, as chosen_gpu_is_nvidia's
+int vk_first_start_gpu_type(void) {
+    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
+    VkInstance inst;
+    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return -1;
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, NULL);
+    VkPhysicalDevice pd[16];
+    if (n > 16) n = 16;
+    vkEnumeratePhysicalDevices(inst, &n, pd);
+    int best = -1, type = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(pd[i], &p);
+        int sc = gpu_score(i, &p);
+        if (sc > best) best = sc, type = (int)p.deviceType;
+    }
+    vkDestroyInstance(inst, NULL);
+    return best < 0 ? -1 : type;
+}
 // (the menu's Graphics card list: the Vulkan 1.3 cards found at start, by name)
 static char g_gpu_names[8][VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 static int g_gpu_count;

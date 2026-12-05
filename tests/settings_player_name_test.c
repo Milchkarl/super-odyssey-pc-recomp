@@ -25,6 +25,7 @@ bool bind_settings_load(const char *key, const char *val) { (void)key, (void)val
 void bind_settings_save(FILE *f) { (void)f; }
 bool plat_is_steam_deck(void) { return false; }
 uint64_t plat_total_ram(void) { return 16ull << 30; }
+int vk_first_start_gpu_type(void) { return 2; }  // (a discrete card: no low-end first start)
 
 // ---- the checks
 static char g_dir[1024], g_file[1200];
