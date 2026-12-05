@@ -433,6 +433,11 @@ static void *work(void *) {
             fail("The game code builder can't run", "Its compiler (zig\\zig.exe) is probably damaged. Download the "
                  "release again, extract it with Windows' Extract All or 7-Zip, and check that your antivirus didn't "
                  "quarantine or change the zig folder.");
+        else if (strstr(why, "refused access (antivirus)"))  // (#244: gamebuild.c spawn_refused, three tries)
+            fail("The game code didn't build", "Windows refused the compiler access (zig\\zig.exe): usually an antivirus "
+                 "scanning or blocking it. Add the game's folder to your antivirus' exclusions (Windows Security: Virus & "
+                 "threat protection > Manage settings > Exclusions; also Controlled folder access, if it is on) and press "
+                 "Install again.");
         else
             fail("The game code didn't build", "Make sure there's about 2 GB free and try again. If it happens again, "
                  "report it with SuperOdysseyRecomp.log.");
@@ -853,6 +858,35 @@ static void crash_notice(float scale, float w) {
     if (dismiss) g_crash_notice = false;
 }
 
+// A low-end PC's first start (runtime/settings.c settings_low_end): which lighter settings were chosen, until dismissed
+static bool g_low_end_dismissed;
+static bool low_end_shown(void) { return !g_low_end_dismissed && settings_low_end_note()[0]; }
+static void low_end_notice(float scale, float w) {
+    if (!low_end_shown()) return;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    float in = 20 * scale;
+    dl->ChannelsSplit(2);
+    dl->ChannelsSetCurrent(1);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + in, p0.y + in * 0.8f));
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(p0.x + w - in);
+    ImGui::TextColored(kAccentV, "%s", tr("LIGHTER SETTINGS FOR THIS PC"));
+    ImGui::TextWrapped("%s", settings_low_end_note());
+    ImGui::Dummy(ImVec2(0, 4 * scale));
+    bool dismiss = small_button("OK", scale);
+    ImGui::PopTextWrapPos();
+    ImGui::EndGroup();
+    float y1 = ImGui::GetItemRectMax().y + in * 0.8f;
+    dl->ChannelsSetCurrent(0);
+    dl->AddRectFilled(p0, ImVec2(p0.x + w, y1), theme_u32(kSidebarV), 14 * scale);
+    dl->AddRect(p0, ImVec2(p0.x + w, y1), theme_u32(kAccentV, 0.6f), 14 * scale, 0, fmaxf(1, 1.5f * scale));
+    dl->ChannelsMerge();
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, y1 + 14 * scale));
+    ImGui::Dummy(ImVec2(w, 0));
+    if (dismiss) g_low_end_dismissed = true;
+}
+
 static bool g_cfg_settings;      // the Settings view (else Home)
 static int g_cfg_focus = 1;      // put the cursor on Play (1) / Settings (2) next frame; 0: leave it
 static void home_view(float scale, ImFont *big, ImVec2 c0, float cardw, float cardh, float pad) {
@@ -905,9 +939,10 @@ static void home_view(float scale, ImFont *big, ImVec2 c0, float cardw, float ca
     // the right column: the settings that matter most, at a glance (Settings changes them)
     float rx = c0.x + pad * 1.6f + colw + pad * 2.2f, rw = c0.x + cardw - pad * 1.6f - rx;
     if (rw > 260 * scale) {
-        ImGui::SetCursorScreenPos(ImVec2(rx, g_crash_notice ? fminf(y0, c0.y + pad * 3.2f) : y0));
+        ImGui::SetCursorScreenPos(ImVec2(rx, g_crash_notice || low_end_shown() ? fminf(y0, c0.y + pad * 3.2f) : y0));
         ImGui::BeginGroup();
         crash_notice(scale, rw);
+        low_end_notice(scale, rw);
         ImDrawList *dl = ImGui::GetWindowDrawList();
         ImVec2 b0 = ImGui::GetCursorScreenPos();
         float lh = ImGui::GetFontSize() * 1.75f;

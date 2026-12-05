@@ -137,6 +137,60 @@ static void settings_steam_deck(void) {
     g_settings.aspect = ASPECT_FILL;
     g_settings.hud_edges = 1;
 }
+
+// A low-end PC's first start (owner 2026-12-04): the open crash and slowness reports come from integrated graphics
+// (Intel HD / UHD) and 8 GB of RAM on the full defaults, so there the menu's low-end choices are made from the start
+// instead of after a crash - integrated graphics: internal resolution 75%, the game's dynamic resolution and its
+// Handheld rendering (the "Apply low-end PC preset" button's picture part); under 12 GB of RAM: Memory use Low; both:
+// Low GPU memory mode too (#99, #120: "Out of graphics memory" a few seconds in). Not the Steam Deck (its own, above)
+// nor a Mac. The start page says what was chosen (settings_low_end_note). ODYSSEY_LOW_END=igpu / ram / both / 0
+// stands in for the PC's own for tests.
+static char g_low_end_note[400];
+const char *settings_low_end_note(void) { return g_low_end_note; }
+#ifndef __APPLE__
+int vk_first_start_gpu_type(void);  // (nvn/vulkan/device.c: the type of the card the renderer will pick, -1 none)
+#endif
+static void settings_low_end(bool note) {
+#ifdef __APPLE__
+    (void)note;
+#else
+    if (plat_is_steam_deck()) return;
+    const char *e = getenv("ODYSSEY_LOW_END");
+    uint64_t ram = plat_total_ram();
+    bool igpu, low_ram;
+    if (e && *e) {
+        igpu = !strcmp(e, "igpu") || !strcmp(e, "both");
+        low_ram = !strcmp(e, "ram") || !strcmp(e, "both");
+    } else {
+        low_ram = ram && ram < (12ull << 30);
+        igpu = vk_first_start_gpu_type() == 1;  // (VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+    }
+    if (!igpu && !low_ram) return;
+    char what[200] = "";
+    if (igpu) {
+        g_settings.res_mode = RES_Q75, g_settings.game_dynres = true, g_settings.console_mode = CONSOLE_HANDHELD;
+        snprintf(what, sizeof what, "internal resolution 75%%, dynamic resolution, Handheld console mode");
+    }
+    if (low_ram) {
+        g_settings.memory = MEMORY_LOW;
+        size_t l = strlen(what);
+        snprintf(what + l, sizeof what - l, "%sMemory use Low", l ? ", " : "");
+    }
+    if (igpu && low_ram) {
+        g_settings.low_gpu_memory = true;
+        size_t l = strlen(what);
+        snprintf(what + l, sizeof what - l, ", Low GPU memory mode");
+    }
+    char pc[80];  // (RAM rounded to whole GB: Windows counts an 8 GB laptop's as 7.8 or so)
+    snprintf(pc, sizeof pc, "%s%s", igpu ? "integrated graphics" : "", igpu && low_ram ? " and " : "");
+    if (low_ram)
+        snprintf(pc + strlen(pc), sizeof pc - strlen(pc), "%llu GB of RAM", (unsigned long long)((ram + (512ull << 20)) >> 30));
+    if (note)
+        snprintf(g_low_end_note, sizeof g_low_end_note, "This PC has %s, so lighter settings were chosen: %s. You can change "
+                 "any of them in Settings.", pc, what);
+    LOG("[settings] low-end PC (%s): %s\n", pc, what);
+#endif
+}
 bool settings_game_dynres(void) {
     static int v = -1;
     if (v < 0) {
@@ -332,7 +386,10 @@ void settings_load(void) {
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f && !getenv("ODYSSEY_SETTINGS")) f = fopen("odyssey.ini", "r");  // (the settings of the earlier builds)
     if (!f && !getenv("ODYSSEY_SETTINGS")) f = fopen("larecomp.ini", "r");
-    if (!f) return;
+    if (!f) {  // (a first start)
+        settings_low_end(true);
+        return;
+    }
     char line[700];
     bool mouse_vertical_set = false;
     bool walk_key_saved = false;  // (the file has the walk modifier's key: the player has been through its binding)
@@ -848,6 +905,7 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     Settings keep = g_settings;
     g_settings = g_first_start;
     if (plat_is_steam_deck()) settings_steam_deck();
+    settings_low_end(false);  // (a low-end PC's first-start choices again)
     g_settings.deband = false;
     g_settings.skip_intro = false;
     g_settings.early_fences = 0;

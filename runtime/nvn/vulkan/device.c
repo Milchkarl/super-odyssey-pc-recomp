@@ -219,6 +219,28 @@ static bool chosen_gpu_is_nvidia(void) {
     if (vendor && vendor != 0x10de) LOG("[streamline] not used: the card that draws isn't NVIDIA's\n");
     return !vendor || vendor == 0x10de;
 }
+// The VkPhysicalDeviceType of the card gpu_score will pick, -1 without one: for a first start's settings, before any
+// window or device (runtime/settings.c settings_low_end) - a short-lived instance, as chosen_gpu_is_nvidia's
+int vk_first_start_gpu_type(void) {
+    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
+    VkInstance inst;
+    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return -1;
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, NULL);
+    VkPhysicalDevice pd[16];
+    if (n > 16) n = 16;
+    vkEnumeratePhysicalDevices(inst, &n, pd);
+    int best = -1, type = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(pd[i], &p);
+        int sc = gpu_score(i, &p);
+        if (sc > best) best = sc, type = (int)p.deviceType;
+    }
+    vkDestroyInstance(inst, NULL);
+    return best < 0 ? -1 : type;
+}
 // (the menu's Graphics card list: the Vulkan 1.3 cards found at start, by name)
 static char g_gpu_names[8][VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 static int g_gpu_count;
@@ -581,6 +603,19 @@ static void create_device(void) {
             VK_API_VERSION_MAJOR(g_vk.props.apiVersion), VK_API_VERSION_MINOR(g_vk.props.apiVersion), VK_API_VERSION_PATCH(g_vk.props.apiVersion));
     }
 #endif
+    {   // (what the driver says of the game's G-buffer formats - the pass Intel's driver crashes beginning, #163 / #234:
+        // optimal-tiling features, hex)
+        static const VkFormat gf[] = {VK_FORMAT_R16G16_SNORM, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                                      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT};
+        char s[200];
+        size_t o = 0;
+        for (size_t i = 0; i < sizeof gf / sizeof *gf && o < sizeof s - 24; i++) {
+            VkFormatProperties p;
+            vkGetPhysicalDeviceFormatProperties(g_vk.phys, gf[i], &p);
+            o += (size_t)snprintf(s + o, sizeof s - o, " %d:%#x", (int)gf[i], p.optimalTilingFeatures);
+        }
+        LOG("[vk] G-buffer formats:%s\n", s);
+    }
     b->largePoints = h->largePoints;
     b->wideLines = h->wideLines;
     b->imageCubeArray = h->imageCubeArray;

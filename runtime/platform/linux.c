@@ -320,12 +320,64 @@ void plat_exec(char *const argv[]) {
 }
 
 // ---- diagnostics
-// Exported symbols only (the Makefile links with -rdynamic); frames in the generated code are left to the caller,
-// which maps them to guest functions (runtime/dispatch.c). Static runtime functions come out as the nearest guest
-// function, so backtrace lines also give the offset in the executable (addr2line -fe SuperOdysseyRecomp <offset>).
+// Our own functions by the binary's .symtab: release builds lose only their debug information (package.sh:
+// --strip-debug), so it names every function, statics too - dladdr sees only the exported ones (-rdynamic) and named a
+// static function after whichever exported one came before it. /proc/self/exe is mapped on first use (no heap: this
+// runs in the crash handler).
+static const char *self_function(uint64_t off, uint64_t *offset) {
+    static atomic_int state;  // 0 not tried, 1 opening, 2 mapped, 3 not available
+    static const uint8_t *file;
+    static uint64_t size;
+    int zero = 0;
+    if (atomic_load(&state) == 0 && atomic_compare_exchange_strong(&state, &zero, 1)) {
+        int st = 3, fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+        struct stat sb;
+        if (fd >= 0 && !fstat(fd, &sb) && sb.st_size > 64) {
+            void *p = mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (p != MAP_FAILED) file = p, size = (uint64_t)sb.st_size, st = 2;
+        }
+        if (fd >= 0) close(fd);
+        atomic_store(&state, st);
+    }
+    if (atomic_load(&state) != 2 || memcmp(file, "\x7f" "ELF\x02", 5)) return NULL;
+    uint64_t shoff = *(const uint64_t *)(file + 0x28), shent = *(const uint16_t *)(file + 0x3a),
+             shnum = *(const uint16_t *)(file + 0x3c);
+    if (shent < 64 || shoff + shent * shnum > size) return NULL;
+    const char *best = NULL;
+    uint64_t best_at = 0;
+    for (uint64_t i = 0; i < shnum; i++) {
+        const uint8_t *sh = file + shoff + shent * i;
+        if (*(const uint32_t *)(sh + 4) != 2) continue;  // SHT_SYMTAB
+        uint64_t symo = *(const uint64_t *)(sh + 24), syms = *(const uint64_t *)(sh + 32), link = *(const uint32_t *)(sh + 40);
+        if (link >= shnum || symo + syms > size) continue;
+        const uint8_t *strsh = file + shoff + shent * link;
+        uint64_t stro = *(const uint64_t *)(strsh + 24), strs = *(const uint64_t *)(strsh + 32);
+        if (stro + strs > size) continue;
+        for (uint64_t k = 0; k + 24 <= syms; k += 24) {
+            const uint8_t *s = file + symo + k;
+            uint64_t at = *(const uint64_t *)(s + 8);
+            uint32_t nm = *(const uint32_t *)s;
+            if ((s[4] & 0xf) != 2 || !at || at > off || at <= best_at || nm >= strs) continue;  // (STT_FUNC, defined)
+            best = (const char *)file + stro + nm;
+            best_at = at;
+        }
+    }
+    if (!best) return NULL;
+    if (offset) *offset = off - best_at;  // (PIE: the symbol's address is its offset from the load base)
+    return best;
+}
+
+// Frames in the generated code are left to the caller, which maps them to guest functions (runtime/dispatch.c);
+// backtrace lines also give the offset in the executable (tools/symbolize.py, addr2line -fe SuperOdysseyRecomp <offset>).
 const char *plat_symbol(uint64_t pc, uint64_t *offset) {
     Dl_info di = {0};
     if (!dladdr((void *)(uintptr_t)pc, &di)) return NULL;
+    static Dl_info self;
+    if (!self.dli_fbase) dladdr((void *)plat_symbol, &self);
+    if (di.dli_fbase && di.dli_fbase == self.dli_fbase) {
+        const char *s = self_function(pc - (uint64_t)(uintptr_t)di.dli_fbase, offset);
+        if (s) return s;
+    }
     if (!di.dli_sname) {
         // A library without symbol names (a graphics driver's .so is stripped): its file name and the offset in it, as
         // Windows reports "igvk64.dll+0x5cfab2" - before 1.2.2 these were "?+0", the crash report's "the PC port's own

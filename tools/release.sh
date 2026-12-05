@@ -217,6 +217,16 @@ say "6/7  publishing v$VERSION"
 git push -q origin "$SHA:refs/heads/main"
 gh release create "v$VERSION" "$ZIP" "$APP" --repo "$REPO" --target "$SHA" \
     --title "$VERSION" --notes-file "$NOTES"
+# The published binaries kept (release-binaries/<version>/, git-ignored; KEEP_BINARIES in release.local.sh for another
+# place): a crash report's "SuperOdysseyRecomp+offset" lines are named from exactly that release's file
+# (tools/symbolize.py <report> <binary>). The work folder is in Temp, which Windows clears.
+KEEP="${KEEP_BINARIES:-release-binaries}/$VERSION"
+if mkdir -p "$KEEP" && cp "$WORK/win/Super Odyssey PC Recomp/SuperOdysseyRecomp.exe" "$KEEP/" &&
+    python tools/symbolize.py --extract "$APP" "$KEEP/SuperOdysseyRecomp"; then
+    echo "binaries kept in $KEEP"
+else
+    echo "WARNING: the binaries weren't kept in $KEEP - copy them from $WORK by hand"
+fi
 # The macOS DMG (Apple Silicon, ad-hoc signed - no Apple developer account, so not notarized) from the same commit:
 # .github/workflows/macos-build.yml on GitHub's Mac builds it and adds it to this release (~1-2 h, in the background).
 # Not tested before publishing: there's no Mac here, and the Mac build stays experimental.

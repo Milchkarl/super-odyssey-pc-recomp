@@ -2923,6 +2923,22 @@ static void begin_pass(void) {
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
     vk_checkpoint(cb, "pass %d color, %ux%u, depth %p", pass_ncolor, minw, minh, (void *)st.rt.depth);
+    {   // ODYSSEY_LOG_CLAMP_PASSES=1 (#163 / #199 / #234: Intel's driver crashes in the pass begun after the game's first
+        // nvnCommandBufferSetDepthClamp): the attachments of the first 12 passes once depth clamp was set
+        static int lg = -1, n;
+        if (lg < 0) lg = getenv("ODYSSEY_LOG_CLAMP_PASSES") != NULL;
+        if (lg && st.depth_clamp && n < 12) {
+            n++;
+            char cs[200] = "";
+            size_t o = 0;
+            for (uint32_t i = 0; i < pass_ncolor && o < sizeof cs - 40; i++)
+                o += (size_t)snprintf(cs + o, sizeof cs - o, " c%u:%s/%d", i, ca[i].imageView ? "view" : "NULL", (int)pass_color[i]);
+            LOG("[clamp-pass] %ux%u colors %u%s depth %s (fmt %d, has_d %d has_s %d, rt.depth %p f%#x dview %d) frame %llu\n",
+                minw, minh, pass_ncolor, cs, has_d || has_s ? "view" : "none", (int)pass_depth, has_d, has_s,
+                (void *)st.rt.depth, st.rt.depth ? st.rt.depth->format : 0, (int)st.rt.has_dview,
+                (unsigned long long)renderer_present_count());
+        }
+    }
     vkCmdBeginRendering(cb, &ri);
     ss_forget();  // (whatever ran between the passes may have set its own state)
     pass_nlin = 0;
@@ -10872,7 +10888,7 @@ static bool paint_write_overlaps(const PaintShared *p, uint64_t addr, uint64_t s
 // The copy is the map as long as nothing has written it since (gpu_wgen), the last write was not the compute
 // queue's (its order to this queue's copy is not known here), and no CPU edit waits to be uploaded.
 // ODYSSEY_PAINT_COPY_AT_WRITE=0: off, a copy at each read as before.
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t cap, size, seq; uint32_t wgen; } PaintCopySlot;
+typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t cap, size, seq, frame; uint32_t wgen; } PaintCopySlot;
 typedef struct { uint64_t id; uint32_t copied_wgen; bool any; PaintCopySlot slot[3]; } PaintCopy;
 static PaintCopy paint_copy[8];
 static unsigned paint_copy_next;
@@ -10925,26 +10941,59 @@ void paint_copy_at_submit(void) {
         vk_full_barrier(cb);
         VkBufferImageCopy cp = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {b->width, b->height, 1}};
         vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, sl->buf, 1, &cp);
-        sl->seq = vk_pending_seq(), sl->size = size, sl->wgen = b->gpu_wgen;
+        sl->seq = vk_pending_seq(), sl->size = size, sl->wgen = b->gpu_wgen, sl->frame = renderer_present_count();
         pc->copied_wgen = b->gpu_wgen;
         paint_copy_made++;
     }
 }
 // The copy of the map as it is now, if one was made at its last write: waited for (its submission only) and returned.
+static int paint_copy_miss;  // (ODYSSEY_LOG_PAINT_SYNC: why the last call found none - 1 off / not readable, 2 compute queue, 3 never copied, 4 not sent yet, 5 none of this write)
 static const uint8_t *paint_copy_current(const NvnTexture *t, const TexBackend *b, uint64_t size) {
-    if (!paint_copy_on() || !paint_copy_ok(t, b) || b->cq_wgen == b->gpu_wgen) return NULL;
+    paint_copy_miss = 1;
+    if (!paint_copy_on() || !paint_copy_ok(t, b)) return NULL;
+    paint_copy_miss = 2;
+    if (b->cq_wgen == b->gpu_wgen) return NULL;
+    paint_copy_miss = 3;
     PaintCopy *pc = paint_copy_of(t->debug_id, false);
     if (!pc) return NULL;
+    paint_copy_miss = 5;
     for (int k = 0; k < 3; k++) {
         PaintCopySlot *sl = &pc->slot[k];
         if (!sl->seq || sl->wgen != b->gpu_wgen || sl->size != size || !sl->buf) continue;
-        if (sl->seq >= vk_pending_seq()) return NULL;  // (in the submission still being recorded: the read flushes, as before)
+        if (sl->seq >= vk_pending_seq()) { paint_copy_miss = 4; return NULL; }  // (in the submission still being recorded: the read flushes, as before)
         if (sl->seq > vk_completed_seq()) { paint_copy_waited++; wait_why = "paint map copy"; vk_wait_seq(sl->seq); }
         vmaInvalidateAllocation(g_vk.vma, sl->mem, 0, VK_WHOLE_SIZE);
         paint_copy_used++;
         return sl->ptr;
     }
     return NULL;
+}
+// The newest copy at a write the GPU has finished, made at most PAINT_LAG_FRAMES ago (cpu_texel_locked's lagged
+// answer), with the write count it holds. None finished: the oldest one handed to the GPU, waited for (that
+// submission only - the shortest wait). It may be from before the game's last CPU edits went up: those are on the
+// GPU already, and the labeling pass refreshes the rows from the map as of its ask before it edits again, so the
+// older bytes reach only the reads that look (a guard against it left only this frame's copies - the labeling pass
+// hands edits back about once a frame - and Docked on the Deck fell back from 59.5 to 56.8 FPS).
+#define PAINT_LAG_FRAMES 3
+static const uint8_t *paint_copy_sent(const NvnTexture *t, const TexBackend *b, uint64_t size, uint64_t frame, uint32_t *wgen, uint64_t *age) {
+    if (!paint_copy_on() || !paint_copy_ok(t, b) || b->cq_wgen == b->gpu_wgen) return NULL;
+    PaintCopy *pc = paint_copy_of(t->debug_id, false);
+    if (!pc) return NULL;
+    PaintCopySlot *best = NULL;
+    uint64_t pending = vk_pending_seq(), done = vk_completed_seq();
+    for (int pass = 0; pass < 2 && !best; pass++)  // (finished ones first: the newest; then sent ones: the oldest)
+        for (int k = 0; k < 3; k++) {
+            PaintCopySlot *sl = &pc->slot[k];
+            if (!sl->seq || sl->size != size || !sl->buf || sl->seq >= pending || (pass == 0 && sl->seq > done)) continue;
+            if (sl->frame + PAINT_LAG_FRAMES < frame || (uint32_t)(b->gpu_wgen - sl->wgen) > 16) continue;
+            if (!best || (pass == 0 ? (int32_t)(sl->wgen - best->wgen) > 0 : sl->seq < best->seq)) best = sl;
+        }
+    if (!best) return NULL;
+    *age = frame - best->frame;
+    if (best->seq > done) { paint_copy_waited++; wait_why = "paint map copy (lagged)"; vk_wait_seq(best->seq); }
+    vmaInvalidateAllocation(g_vk.vma, best->mem, 0, VK_WHOLE_SIZE);
+    *wgen = best->wgen;
+    return best->ptr;
 }
 
 static bool paint_tex_is(const NvnTexture *t) {
@@ -10995,8 +11044,25 @@ void renderer_paint_cpu_written(uint64_t addr, uint64_t size) {
     for (size_t i = 0; i < paint_shared_count; i++) any |= paint_write_overlaps(&paint_shared[i], addr, size);
     if (!any) return;
     vk_end_pass();
-    wait_why = "paint CPU edits";
-    renderer_flush();
+    // The upload of the edits goes into a submission after this one (vk_upload_cmd: a submission's uploads run first,
+    // behind a full barrier, after everything submitted before), so the GPU's earlier writes to the map land first and
+    // the edits over them: ending the submission is what the order needs. It also waited for the GPU to finish all of
+    // it - in the Wooded Kingdom's poison, Docked on a Steam Deck (the game's 1600x900 scene ahead of it), ~5 ms at each
+    // of ~35 hand-backs a second, the render thread idle meanwhile and the game thread's paint asks waiting behind it:
+    // the owner's recording 54.5 FPS on average, 40 at the least. A map last written on the compute queue still waits
+    // (that queue's order to this one is not known here). ODYSSEY_PAINT_EDIT_WAIT=1: always waits, as before.
+    static int edit_wait = -1;
+    if (edit_wait < 0) edit_wait = ENV_ON("ODYSSEY_PAINT_EDIT_WAIT");
+    bool cq = false;
+    for (size_t i = 0; i < paint_shared_count; i++)
+        if (paint_write_overlaps(&paint_shared[i], addr, size)) {
+            const TexBackend *b = paint_shared[i].tex->backend;
+            cq |= b->cq_wgen && b->cq_wgen == b->gpu_wgen;
+        }
+    if (edit_wait || cq) {
+        wait_why = "paint CPU edits";
+        renderer_flush();
+    } else renderer_submit();
     for (size_t i = 0; i < paint_shared_count; i++) if (paint_write_overlaps(&paint_shared[i], addr, size)) {
         TexBackend *b = paint_shared[i].tex->backend;
         b->gpu_owned = false; b->dynamic = true; b->uploaded = false;
@@ -11283,8 +11349,58 @@ static void cpu_texel_locked(RqCpuTexel *q) {
     static uint64_t paint_gens;
     bool need = q->refresh_snapshot || stale || e->size != size || (bytes == 4 && e->epoch != paint_cpu_epoch);
     q->dbg_path = 1, q->dbg_wgen = b->gpu_wgen, q->dbg_wseq = (uint32_t)e->wseq, q->dbg_frame = frame;
+    // Reads that only look at the map - the damage check's rows (PaintObj::attackSensor) and the single texels
+    // (getColorFromLinearTexture) - while the GPU has not finished the map's newest write: the newest copy it has
+    // finished (paint_copy_sent: at most PAINT_LAG_FRAMES old) instead of waiting for it. Docked on a Steam Deck the
+    // game redraws that 372x372 map about once a frame in the Wooded Kingdom's poison and reads it just after: ~2.5 ms
+    // waited behind the 1600x900 scene, ~50 times a second for the rows and ~50 for the texels (the owner's recording:
+    // 55.9 FPS on average, 41 at the least), and where the scene is busiest the GPU is over a frame behind, so even last
+    // frame's copy waited ~4 ms. The fog map is read the same way. The labeling pass, which edits the map and hands it
+    // back, asks with a refresh first and still gets the map as of the ask, so no lagged byte reaches the GPU again.
+    // ODYSSEY_PAINT_LAG=0: off. ODYSSEY_PAINT_SYNC_VERIFY=1: the exact one is made all the same and answered;
+    // "[paint-verify] lagged" counts how often the lagged one differed.
+    static int lag = -1;
+    if (lag < 0) { const char *v = getenv("ODYSSEY_PAINT_LAG"); lag = (!v || atoi(v) != 0) && !getenv("ODYSSEY_PAINT_MID_VERIFY"); }
+    uint8_t *lag_check = NULL;
+    if (need && lag && bytes == 4 && !paint_always && !q->refresh_snapshot && b->gfx_wseq > vk_completed_seq()) {
+        uint32_t lw = 0;
+        uint64_t age = 0;
+        const uint8_t *lp = paint_copy_sent(t, b, size, frame, &lw, &age);
+        if (lp && paint_verify) { if ((lag_check = malloc(size))) memcpy(lag_check, lp, size); }
+        else if (lp) {
+            if (!(e->bytes && e->size == size && e->frame != UINT64_MAX && e->wseq == lw)) {  // (not the copy kept already)
+                if (e->size != size) { free(e->bytes); e->bytes = malloc(size); e->size = size; }
+                if (!e->bytes) { e->size = 0; return; }
+                memcpy(e->bytes, lp, size);
+                e->wseq = lw, e->epoch = paint_cpu_epoch, e->gen = ++paint_gens;
+            }
+            e->frame = frame;
+            need = false;
+            q->dbg_path = 4;
+            static uint64_t n_age[PAINT_LAG_FRAMES + 1], ll;
+            n_age[age <= PAINT_LAG_FRAMES ? age : PAINT_LAG_FRAMES]++;
+            if (ENV_ON("ODYSSEY_LOG_PAINT_SYNC") && frame - ll >= 240) {
+                ll = frame;
+                LOG("[paint-sync] reads answered from a finished copy: made this frame %llu, 1 frame before %llu, 2 %llu, 3 %llu\n",
+                    (unsigned long long)n_age[0], (unsigned long long)n_age[1], (unsigned long long)n_age[2], (unsigned long long)n_age[3]);
+                memset(n_age, 0, sizeof n_age);
+            }
+        }
+    }
     if (need && bytes == 4 && !paint_always) {
+        uint64_t cw0 = paint_copy_waited, ct0 = ENV_ON("ODYSSEY_LOG_PAINT_SYNC") ? SDL_GetTicksNS() : 0;
         const uint8_t *cp = paint_copy_current(t, b, size);
+        if (ct0 && paint_copy_waited != cw0) {  // (ODYSSEY_LOG_PAINT_SYNC: which reads waited for a copy at the write)
+            static uint64_t n[3], ns[3], wl;
+            int k = !q->snapshot ? 0 : q->refresh_snapshot ? 2 : 1;
+            n[k]++, ns[k] += SDL_GetTicksNS() - ct0;
+            if (frame - wl >= 240) {
+                wl = frame;
+                LOG("[paint-sync] reads that waited for a copy at the write: texels %llu (%.1f ms), rows %llu (%.1f ms), rows refreshed %llu (%.1f ms)\n",
+                    (unsigned long long)n[0], ns[0] / 1e6, (unsigned long long)n[1], ns[1] / 1e6, (unsigned long long)n[2], ns[2] / 1e6);
+                memset(n, 0, sizeof n), memset(ns, 0, sizeof ns);
+            }
+        }
         if (cp) {
             if (e->size != size) { free(e->bytes); e->bytes = malloc(size); e->size = size; }
             if (!e->bytes) { e->size = 0; return; }
@@ -11324,6 +11440,9 @@ static void cpu_texel_locked(RqCpuTexel *q) {
     }
     if (need) {
         q->dbg_path = 3;
+        static int lg = -1;
+        if (lg < 0) lg = ENV_ON("ODYSSEY_LOG_PAINT_SYNC");
+        uint64_t w0 = lg && bytes == 4 ? SDL_GetTicksNS() : 0;
         vk_end_pass();
         st.rt_dirty = true;
         VkCommandBuffer cb = vk_cmd();
@@ -11335,6 +11454,19 @@ static void cpu_texel_locked(RqCpuTexel *q) {
         vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &cp);
         wait_why = bytes == 4 ? "paint CPU feedback probe" : "fog CPU feedback probe";
         renderer_flush();
+        if (w0) {  // (ODYSSEY_LOG_PAINT_SYNC: which reads waited for the GPU, how long, and why no copy at the write was there)
+            static uint64_t n[3], ns[3], why[8], wl;
+            int k = !q->snapshot ? 0 : q->refresh_snapshot ? 2 : 1;
+            n[k]++, ns[k] += SDL_GetTicksNS() - w0;
+            if (!paint_always) why[paint_copy_miss & 7]++;
+            if (frame - wl >= 240) {
+                wl = frame;
+                LOG("[paint-sync] reads that waited for the GPU: texels %llu (%.1f ms), rows %llu (%.1f ms), rows refreshed %llu (%.1f ms); no copy at the write: off/unreadable %llu, compute queue %llu, never copied %llu, not sent yet %llu, none of this write %llu\n",
+                    (unsigned long long)n[0], ns[0] / 1e6, (unsigned long long)n[1], ns[1] / 1e6, (unsigned long long)n[2], ns[2] / 1e6,
+                    (unsigned long long)why[1], (unsigned long long)why[2], (unsigned long long)why[3], (unsigned long long)why[4], (unsigned long long)why[5]);
+                memset(n, 0, sizeof n), memset(ns, 0, sizeof ns), memset(why, 0, sizeof why);
+            }
+        }
         if (e->size != size) { free(e->bytes); e->bytes = malloc(size); e->size = size; }
         if (!e->bytes) { e->size = 0; return; }
         memcpy(e->bytes, out.ptr, size);
@@ -11342,6 +11474,19 @@ static void cpu_texel_locked(RqCpuTexel *q) {
         e->epoch = paint_cpu_epoch;
         e->gen = ++paint_gens;
     }
+    if (lag_check && e->bytes && e->size == size) {  // (ODYSSEY_PAINT_SYNC_VERIFY: the lagged answer against the exact one)
+        static uint64_t l_same, l_diff, l_bytes, l_log;
+        uint64_t nd = 0;
+        for (uint64_t i = 0; i < size; i++) nd += lag_check[i] != e->bytes[i];
+        if (!nd) l_same++;
+        else l_diff++, l_bytes += nd;
+        if (frame - l_log >= 600) {
+            l_log = frame;
+            LOG("[paint-verify] lagged answers: %llu the same as the map now, %llu different (%llu bytes differed in all)\n",
+                (unsigned long long)l_same, (unsigned long long)l_diff, (unsigned long long)l_bytes);
+        }
+    }
+    free(lag_check);
     if (q->snapshot) {
         uint64_t span = q->guest_pitch * (b->height - 1) + row_bytes;
         if (!paint_register_shared(t, span)) return;
