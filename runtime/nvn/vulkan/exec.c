@@ -2359,6 +2359,7 @@ static bool hud_want, pass_hud;  // the draw being made goes to the layer / the 
 static struct {
     bool on;                     // (decided at each present, for the frames after it)
     uint32_t w, h;               // the layer's size: the picture's in the window
+    float cw, ch;                // the part of it the game's picture covers (handheld: 0.8 - see hud_composite)
     NvnTexture *target;          // the game's picture the layouts draw into
     uint64_t epoch;              // presents so far
     uint64_t written, drawn;     // the epoch the layer / the target (a draw not to the layer) was last drawn in (+1)
@@ -2976,8 +2977,8 @@ static void begin_hud_pass(VkCommandBuffer cb) {
     pass_color[0] = d->format;
     pass_depth = pass_stencil = VK_FORMAT_UNDEFINED;
     pass_samples = 1;
-    pass_sx = (float)d->width / (float)t->width;
-    pass_sy = (float)d->height / (float)t->height;
+    pass_sx = (float)d->width * hud.cw / (float)t->width;
+    pass_sy = (float)d->height * hud.ch / (float)t->height;
     pass_w = d->width, pass_h = d->height;
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {d->width, d->height}}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
@@ -11914,7 +11915,7 @@ static void hud_flush(VkCommandBuffer cb, NvnTexture *t) {
     VkRect2D sc = {{0, 0}, {b->width, b->height}};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
-    float pc[8] = {1.0f / b->width, 1.0f / b->height};
+    float pc[8] = {hud.cw / b->width, hud.ch / b->height};  // (the picture's part of the layer)
     vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRendering(cb);
@@ -12128,7 +12129,8 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
 // The HUD layer over the (upscaled) picture, at the layer's size (begin_hud_pass); then whether the next frames use it.
 // The picture is the window texture's bytes (sRGB: the game copies its picture in through an sRGB view), the layer
 // linear (as the game's picture): mixed in linear light.
-static VkImageView hud_composite(VkCommandBuffer cb, TexBackend *b, VkImageView src, double ow_d, double oh_d) {
+static VkImageView hud_composite(VkCommandBuffer cb, TexBackend *b, VkImageView src, double ow_d, double oh_d, float cw,
+                                 float ch) {
     uint32_t ow = (uint32_t)lround(fmin(ow_d, 16384)), oh = (uint32_t)lround(fmin(oh_d, 16384));
     if (hud.written && hud.written >= hud.drawn && hud.w && hud.h && ow && oh) {
         TexBackend *layer = post_image(7, hud.w, hud.h);
@@ -12153,11 +12155,18 @@ static VkImageView hud_composite(VkCommandBuffer cb, TexBackend *b, VkImageView 
     // turned the layer on for itself, also in handheld mode - the window showing the 1280x720 corner of a 1600x900
     // texture - where the layer is not placed for that crop: the pause menu lost its blurred scene and its footer on
     // a Steam Deck, 0.4.4 / 0.4.5.)
+    // (#243: and so it was below 100% in handheld mode, where the layer is on: the HUD drawn 1.25 times too large, its
+    // right side - the life meter, the compass - off the picture. The layer covers the window texture, the game's
+    // picture only its crop (cw x ch, the 1280x720 corner): the layouts are drawn into that part (begin_hud_pass) and
+    // flattened from it (hud_flush).)
     bool on = env && ow && oh && (temporal || ow > b->width + 1 || oh > b->height + 1);
-    if (on != hud.on || (on && (ow != hud.w || oh != hud.h)))
-        LOG("[hud] layer %s (%ux%u, the picture %ux%u%s)\n", on ? "on" : "off", ow, oh, b->width, b->height, temporal ? ", temporal" : "");
+    if (!(cw > 0 && cw <= 1)) cw = 1;
+    if (!(ch > 0 && ch <= 1)) ch = 1;
+    if (on != hud.on || (on && (ow != hud.w || oh != hud.h || cw != hud.cw || ch != hud.ch)))
+        LOG("[hud] layer %s (%ux%u, the picture %ux%u, its part %.3fx%.3f%s)\n", on ? "on" : "off", ow, oh, b->width, b->height,
+            cw, ch, temporal ? ", temporal" : "");
     hud.on = on;
-    if (on) hud.w = ow, hud.h = oh;
+    if (on) hud.w = ow, hud.h = oh, hud.cw = cw, hud.ch = ch;
     hud.epoch++;
     return src;
 }
@@ -12171,7 +12180,8 @@ bool g_present_hidden;  // (device.c: the settings menu covers the window - only
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
     VkImageView src = post_process(cb, b, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh);
-    src = hud_composite(cb, b, src, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh);
+    src = hud_composite(cb, b, src, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh, pv[6] > 0 ? pv[6] : 1,
+                        pv[7] > 0 ? pv[7] : 1);
     g_present_last = src;
     memcpy(g_present_last_pv, pv, sizeof g_present_last_pv);
     if (!g_present_hidden) present_view(cb, src, vx, vy, vw, vh, pv);
