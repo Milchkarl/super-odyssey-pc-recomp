@@ -482,15 +482,84 @@ void plat_exec(char *const argv[]) {
 }
 
 // ---- diagnostics
-// DLL frames are named module+offset; frames in our own executable are left to the caller, which maps
-// them to guest functions (runtime/dispatch.c) - mingw builds carry DWARF, not PDB symbols.
+// Our own executable's functions by name. Release builds lose only their debug information (Makefile dist:
+// --strip-debug), so the exe's COFF symbol table still names every function, statics too; up to 1.2.3 crash reports
+// gave only "SuperOdysseyRecomp+c2a48" and each had to be looked up by hand in that release's exe (tools/symbolize.py).
+// The file is mapped on first use - no heap, as this runs in the crash handler.
+static const char *exe_function(uint64_t rva, uint64_t *offset, char *out, size_t outsz) {
+    static volatile LONG state;  // 0 not tried, 1 opening, 2 mapped, 3 not available
+    static const uint8_t *file;
+    static uint64_t size;
+    if (state == 0 && InterlockedCompareExchange(&state, 1, 0) == 0) {
+        LONG st = 3;
+        WCHAR path[MAX_PATH];
+        DWORD pl = GetModuleFileNameW(NULL, path, MAX_PATH);
+        HANDLE f = pl && pl < MAX_PATH ? CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                                                     OPEN_EXISTING, 0, NULL)
+                                       : INVALID_HANDLE_VALUE;
+        if (f != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz;
+            HANDLE fm = GetFileSizeEx(f, &sz) ? CreateFileMappingW(f, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+            if (fm) {
+                file = MapViewOfFile(fm, FILE_MAP_READ, 0, 0, 0);
+                size = (uint64_t)sz.QuadPart;
+                if (file) st = 2;
+                CloseHandle(fm);
+            }
+            CloseHandle(f);
+        }
+        state = st;
+    }
+    if (state != 2 || size < 0x40) return NULL;
+#define RD16(o) (*(const uint16_t *)(file + (o)))
+#define RD32(o) (*(const uint32_t *)(file + (o)))
+    uint64_t pe = RD32(0x3c);
+    if (pe + 24 > size || memcmp(file + pe, "PE\0\0", 4)) return NULL;
+    uint64_t nsect = RD16(pe + 6), optsize = RD16(pe + 20), symptr = RD32(pe + 12), nsyms = RD32(pe + 16);
+    uint64_t sect = pe + 24 + optsize, strtab = symptr + 18 * nsyms;
+    if (!symptr || !nsyms || strtab > size || sect + 40 * nsect > size) return NULL;
+    uint64_t best = 0, best_at = 0;
+    for (uint64_t i = 0, step; i < nsyms; i += step) {
+        uint64_t o = symptr + 18 * i;
+        step = 1 + (uint64_t)file[o + 17];  // (aux records follow)
+        int16_t sec = (int16_t)RD16(o + 12);
+        uint8_t cls = file[o + 16];
+        if (sec <= 0 || (uint64_t)sec > nsect || (cls != 2 && cls != 3 && cls != 6)) continue;  // (extern, static, label)
+        uint64_t h = sect + 40 * (uint64_t)(sec - 1);
+        if (!(RD32(h + 36) & IMAGE_SCN_MEM_EXECUTE)) continue;
+        uint64_t at = (uint64_t)RD32(h + 12) + RD32(o + 8);
+        if (at > rva || (best && at <= best_at)) continue;
+        const char *nm = (const char *)file + o;  // (short name in place, else an offset into the string table)
+        if (!RD32(o)) {
+            if (strtab + RD32(o + 4) >= size) continue;
+            nm = (const char *)file + strtab + RD32(o + 4);
+        }
+        if (nm[0] == '.' || !nm[0]) continue;  // (section names, local labels)
+        best = o + 1;
+        best_at = at;
+    }
+    if (!best) return NULL;
+    uint64_t o = best - 1;
+    if (RD32(o)) snprintf(out, outsz, "%.8s", (const char *)file + o);
+    else {
+        const char *nm = (const char *)file + strtab + RD32(o + 4);  // (bounded by the file's end)
+        snprintf(out, outsz, "%.*s", (int)strnlen(nm, size - (strtab + RD32(o + 4))), nm);
+    }
+#undef RD16
+#undef RD32
+    if (offset) *offset = rva - best_at;
+    return out;
+}
+
+// DLL frames are named module+offset; frames in our own executable by the exe's symbol table (exe_function) - mingw
+// builds carry DWARF, not PDB symbols, so Windows' own lookup can't name them.
 const char *plat_symbol(uint64_t pc, uint64_t *offset) {
     static __thread char name[MAX_PATH];
     HMODULE m;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             (LPCSTR)(uintptr_t)pc, &m))
         return NULL;
-    if (m == GetModuleHandleA(NULL)) return NULL;
+    if (m == GetModuleHandleA(NULL)) return exe_function(pc - (uint64_t)(uintptr_t)m, offset, name, sizeof name);
     char path[MAX_PATH];
     if (!GetModuleFileNameA(m, path, sizeof path)) return NULL;
     const char *b = strrchr(path, '\\');
@@ -509,7 +578,13 @@ void plat_print_backtrace(void) {
         uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
         const char *s = rt_host_fn_name(pc, &off);  // (game functions first: the OS can only name odyssey_game.dll as a whole)
         if (!s) s = plat_symbol(pc, &off);
-        if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
+        HMODULE m = NULL;
+        bool ours = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCSTR)(uintptr_t)pc, &m) && (uint64_t)(uintptr_t)m == exe;
+        if (s && ours)  // (the exe offset too: tools/symbolize.py, and a check of the name against that release's exe)
+            fprintf(stderr, "  #%-2d %016llx %s+%llx (SuperOdysseyRecomp+%llx)\n", i, (unsigned long long)pc, s,
+                    (unsigned long long)off, (unsigned long long)(pc - exe));
+        else if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
         else fprintf(stderr, "  #%-2d %016llx SuperOdysseyRecomp+%llx\n", i, (unsigned long long)pc,
                      (unsigned long long)(pc - exe));
     }
