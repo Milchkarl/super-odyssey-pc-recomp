@@ -243,6 +243,15 @@ Deck's own. On the Deck it works with Steam Input on; leave the gyro unmapped in
 doesn't also move the camera with it. Menu > Controls has the gyro's sensitivity, inversion and calibration, a
 **Shake button** (throw Cappy with a button instead of shaking) and *Motion controls* to turn them off.
 
+**DualSense HD haptics** on Windows (#247): put the official [RenHDrum 0.7.2 DLL](https://github.com/trzz1214/RenHDrum/releases/tag/v0.7.2)
+beside `SuperOdysseyRecomp.exe` and make the DualSense or DualSense Edge Mario's controller. Connect directly by
+USB (Windows must expose its four-channel audio output) or pair it in Windows over Bluetooth. The game feeds its
+original left/right HD Rumble bands to RenHDrum. Use **Controls > Vibration strength** to adjust intensity
+from 25% to 100%, or turn **Vibration** off. Standard SDL rumble is available when the DLL or the haptics
+transport is unavailable. To force standard rumble, start with `ODYSSEY_RENHDRUM=0`. If Steam Input or another
+controller mapper presents a virtual pad, use the controller directly so the game can see the physical DualSense.
+HD rumble by [RenHDrum (Three-Dola)](https://github.com/trzz1214/RenHDrum).
+
 **Switch 2 controllers** (Pro Controller 2, Joy-Con 2) over Bluetooth, on Windows: turn on menu > Controls >
 *Switch 2 controllers (Bluetooth)* (`switch2 = 1` in settings.ini) and start the game again. Then hold the small Sync
 button on the controller until its lights sweep: the log says `Pro Controller 2 ... paired with this PC`, and from then

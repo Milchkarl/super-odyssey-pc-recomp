@@ -23,6 +23,7 @@
 #include "../nvn/kbprompts.h"
 #include "motion_gate.h"
 #include "dsu.h"
+#include "dualsense_haptics.h"
 #include "../switch2.h"
 #include "../xinput_fallback.h"
 
@@ -48,6 +49,18 @@ static _Atomic bool up_pad_pressed, up_key_pressed, down_pad_pressed, down_key_p
 static SDL_Gamepad *pad;
 static _Atomic bool pad_is_fine;  // (Switch Pro / Joy-Con / DualSense: cached on event thread for input_vibration)
 static pthread_mutex_t pad_rumble_lock = PTHREAD_MUTEX_INITIALIZER;  // guards pad close vs SDL_RumbleGamepad
+#ifdef _WIN32
+static bool haptics_shutdown;
+
+void input_haptics_shutdown(void) {
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (!haptics_shutdown) {
+        haptics_shutdown = true;
+        dualsense_haptics_shutdown();
+    }
+    pthread_mutex_unlock(&pad_rumble_lock);
+}
+#endif
 // ---- The Steam Deck's gyro with Steam Input on (#68, #89, #100). Steam gives the game its virtual controller
 // (0x28de/0x11ff: buttons and sticks as the player set them up in Steam) and hides the Deck's own controller
 // (0x28de/0x1205) through SDL_GAMECONTROLLER_IGNORE_DEVICES - and the virtual one has no motion sensors, so the game
@@ -1204,6 +1217,9 @@ static void use_pad(SDL_Gamepad *p) {
                 gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
                 gt == SDL_GAMEPAD_TYPE_PS5;
     pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+    if (!haptics_shutdown) dualsense_haptics_set_pad(p);
+#endif
     pad = p;
     atomic_store(&pad_is_fine, fine);
     atomic_store(&primary_id, SDL_GetGamepadID(p));
@@ -1267,6 +1283,9 @@ void input_handle_event(const SDL_Event *e) {
     case SDL_EVENT_GAMEPAD_REMOVED:
         if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
             pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+            dualsense_haptics_set_pad(NULL);
+#endif
             SDL_CloseGamepad(pad);
             pad = NULL;
             atomic_store(&pad_is_fine, false);
@@ -1991,15 +2010,21 @@ HLE_FUNC("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS
     LOG("[input] style set update event bound\n");
 }
 
-// Vibration: the SDK's vibration node graph and sead's vibration thread stay recompiled and send the game's HD rumble -
-// a low and a high band's amplitude for each device (left / right Joy-Con, or the two sides of a Pro Controller) -
+static void vibration_hd_sample(float out[4], const float value[4], float strength) {
+    for (int b = 0; b < 2; b++) {
+        float amp = value[2 * b], freq = value[2 * b + 1];
+        out[2 * b] = isfinite(amp) ? fminf(fmaxf(amp, 0), 1) * strength : 0;
+        out[2 * b + 1] = isfinite(freq) && freq > 0 ? freq : (b ? 320 : 160);
+    }
+}
+
+// Vibration: the SDK's recompiled vibration thread sends the game's HD rumble -
+// a low and a high band's amplitude and frequency for each side of the controller -
 // through the hid service (services/hid_set.c: SendVibrationValue(s)) to here: onto the gamepad's two motors, the
 // stronger side per band (low band: the low-frequency motor). Sent again while it lasts, so a value runs 250 ms at most:
 // a game that stops sending stops the rumble. Controls tab "Vibration" (`vibration` in settings.ini).
-// A Switch 2 controller over Bluetooth (runtime/switch2.c, settings.ini `switch2`) takes the value itself instead: both
-// bands' amplitude and frequency for each side, every value as the game sets it, played on its actuators at their 5 ms
-// sample rate - the HD rumble as on the console. value: the VibrationValue (low amplitude, low frequency, high
-// amplitude, high frequency).
+// Switch 2 controllers over Bluetooth and the primary DualSense with RenHDrum take both bands per side,
+// before the two-motor mix. The VibrationValue is low amplitude, low frequency, high amplitude, high frequency.
 void input_vibration(uint32_t handle, const float value[4]) {
     static float lo[2][2], hi[2][2];
     static float hd[2][2][4] = {{{0, 160, 0, 320}, {0, 160, 0, 320}}, {{0, 160, 0, 320}, {0, 160, 0, 320}}};
@@ -2012,23 +2037,36 @@ void input_vibration(uint32_t handle, const float value[4]) {
     if (player > 1) return;
     float amp_low = value[0], amp_high = value[2];
     lo[player][side] = isfinite(amp_low) ? amp_low : 0, hi[player][side] = isfinite(amp_high) ? amp_high : 0;
+    float strength = g_settings.rumble_strength > 0 && g_settings.rumble_strength <= 100 ? g_settings.rumble_strength / 100.0f : 1.0f;
     {   // (a Switch 2 controller over Bluetooth: the game's own values, both sides, as they come)
         uint32_t id = player == 1 ? input_cappy_id() : input_primary_id();
         if (id && switch2_owns(id)) {
             float *o = hd[player][side];
-            float strength = g_settings.rumble_strength > 0 && g_settings.rumble_strength <= 100 ? g_settings.rumble_strength / 100.0f : 1.0f;
-            if (!g_settings.rumble) strength = 0;
-            for (int b = 0; b < 2; b++) {
-                float a = value[2 * b], f = value[2 * b + 1];
-                o[2 * b] = isfinite(a) ? fminf(fmaxf(a, 0), 1) * strength : 0;
-                o[2 * b + 1] = isfinite(f) && f > 0 ? f : b ? 320 : 160;  // (the bands' neutral frequencies)
-            }
+            vibration_hd_sample(o, value, g_settings.rumble ? strength : 0);
             if (log) LOG("[input] rumble player %u side %d: %.2f @ %.0f Hz, %.2f @ %.0f Hz (Switch 2 controller)\n", player + 1,
                          side, o[0], o[1], o[2], o[3]);
             switch2_rumble_hd(id, (const float (*)[4])hd[player]);
             return;
         }
     }
+#ifdef _WIN32
+    if (player == 0 && dualsense_haptics_has_pad()) {
+        float sample[4];
+        vibration_hd_sample(sample, value, g_settings.rumble ? strength : 0);
+        pthread_mutex_lock(&pad_rumble_lock);
+        bool handled = dualsense_haptics_vibration(side, sample);
+        if (handled && (last_l[0] || last_h[0])) {
+            SDL_RumbleGamepad(pad, 0, 0, 0);
+            last_l[0] = last_h[0] = 0;
+        }
+        pthread_mutex_unlock(&pad_rumble_lock);
+        if (handled) {
+            if (log) LOG("[haptics] side %d: %.2f @ %.0f Hz, %.2f @ %.0f Hz\n",
+                         side, sample[0], sample[1], sample[2], sample[3]);
+            return;
+        }
+    }
+#endif
     float l = fmaxf(lo[player][0], lo[player][1]), h = fmaxf(hi[player][0], hi[player][1]);
     if (!g_settings.rumble) l = h = 0;
     // (the Joy-Cons' actuators are strong: the game's amplitudes are mostly 0.02-0.2, which an Xbox-style gamepad's
@@ -2044,7 +2082,6 @@ void input_vibration(uint32_t handle, const float value[4]) {
         l = l < 0.015f ? 0 : (fminf(l, 1) + powf(fminf(l, 1), 0.4f)) * 0.5f;
         h = h < 0.015f ? 0 : (fminf(h, 1) + powf(fminf(h, 1), 0.4f)) * 0.5f;
     }
-    float strength = g_settings.rumble_strength > 0 && g_settings.rumble_strength <= 100 ? g_settings.rumble_strength / 100.0f : 1.0f;
     l *= strength, h *= strength;
     uint16_t L = (uint16_t)(l * 65535.0f), H = (uint16_t)(h * 65535.0f);
     uint64_t now = plat_now_ns();
