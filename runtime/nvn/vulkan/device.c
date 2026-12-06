@@ -905,14 +905,14 @@ static void pcache_autosave(void) {
     unsigned pdirty = atomic_load(&g_pcache_dirty);
     unsigned ldirty = atomic_load(&g_lists_dirty);
     if (!pdirty && !ldirty) return;
-    // Defer the heavy vkGetPipelineCacheData() dump (hundreds of MB) to menus/loading screens or >=120 s intervals
-    // so it doesn't spike RAM and contend on driver locks during active gameplay; small recipe/drawn lists still save every 30 s.
-    extern bool odyssey_scene_warming(void);
-    bool quiet = !menu_overlay_lockfree() || odyssey_scene_warming();
-    uint64_t pcache_every = 120000000000ull;
-    if (atomic_load(&autosave_ns) * 40 > pcache_every) pcache_every = atomic_load(&autosave_ns) * 40;
+    // Defer the heavy vkGetPipelineCacheData() dump (hundreds of MB) to when the menu is open or >=180 s intervals
+    // with >=32 real shader compiles (never during kingdom arrival/warming, which is the busiest CPU/RAM moment);
+    // small recipe/drawn lists still save every 30 s.
+    bool quiet = !menu_overlay_lockfree();
+    uint64_t pcache_every = 180000000000ull;
+    if (atomic_load(&autosave_ns) * 60 > pcache_every) pcache_every = atomic_load(&autosave_ns) * 60;
     bool want_pcache = pdirty > 0 && ((quiet && now - last_pcache >= 15000000000ull) ||
-                                      (pdirty >= 16 && now - last_pcache >= pcache_every));
+                                      (pdirty >= 32 && now - last_pcache >= pcache_every));
     bool want_lists = ldirty > 0 && now - last_list >= 30000000000ull;
     if (!want_pcache && !want_lists) return;
     if (want_pcache) {

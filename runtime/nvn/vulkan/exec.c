@@ -2174,22 +2174,30 @@ uint32_t nvn_window_origin(void);
 uint32_t nvn_depth_mode(void);
 bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 
-// (ODYSSEY_VK_PROF) called once per presented frame: frames over 50 ms are logged with where their time went.
+// Called once per presented frame: logs frames over ODYSSEY_HITCH_MS (50 ms with ODYSSEY_VK_PROF=1, or 30 ms
+// in active play by default, capped to 25 lines/session) with where the frame's time went.
 // present_ns: time in backend_present's acquire/blit/present.
 extern uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (device.c: the last present's parts)
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
-    if (!prof) return;
     static uint64_t last_t, l_exec, l_wait, l_draws, l_subs;
+    static int nauto;
     uint64_t now = SDL_GetTicksNS();
-    static uint64_t hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: the threshold, 50 by default)
-    if (!hitch_ns) hitch_ns = getenv("ODYSSEY_HITCH_MS") ? (uint64_t)(atof(getenv("ODYSSEY_HITCH_MS")) * 1e6) : 50000000;
+    static uint64_t hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: the threshold; 50 when prof=1, 30 auto)
+    if (!hitch_ns) {
+        const char *e = getenv("ODYSSEY_HITCH_MS");
+        hitch_ns = e ? (uint64_t)(atof(e) * 1e6) : (prof ? 50000000ull : 30000000ull);
+    }
     if (last_t && now - last_t > hitch_ns) {
-        uint64_t dt = now - last_t, ex = cum_exec - l_exec, wt = cum_wait - l_wait;
-        LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (of which GPU waits %.1f) + present %.1f + other %.1f; %llu draws, "
-            "%llu submits, compiles %d pending; present: GPU wait %.1f, acquire %.1f, present call %.1f\n", (unsigned long long)frame,
-            dt / 1e6, ex / 1e6, wt / 1e6, present_ns / 1e6,
-            ((double)dt - ex - present_ns) / 1e6, (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
-            atomic_load(&stat_compiles), g_pw_wait_ns / 1e6, g_pw_acquire_ns / 1e6, g_pw_present_ns / 1e6);
+        extern bool odyssey_scene_warming(void);
+        if (prof || (!odyssey_scene_warming() && nauto < 25)) {
+            if (!prof) nauto++;
+            uint64_t dt = now - last_t, ex = cum_exec - l_exec, wt = cum_wait - l_wait;
+            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (of which GPU waits %.1f) + present %.1f + other %.1f; %llu draws, "
+                "%llu submits, compiles %d, links %d; present: GPU wait %.1f, acquire %.1f, present call %.1f\n",
+                (unsigned long long)frame, dt / 1e6, ex / 1e6, wt / 1e6, present_ns / 1e6,
+                ((double)dt - ex - present_ns) / 1e6, (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
+                atomic_load(&stat_compiles), atomic_load(&stat_links), g_pw_wait_ns / 1e6, g_pw_acquire_ns / 1e6, g_pw_present_ns / 1e6);
+        }
     }
     last_t = now; l_exec = cum_exec; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
 }
@@ -5304,7 +5312,9 @@ static VkPipeline create_lib_in(VkPipelineCache cache, VkGraphicsPipelineCreateI
         if (r != VK_PIPELINE_COMPILE_REQUIRED && n++ < 10) LOG("[vk] pipeline library (part %#x) failed: %d\n", part, r);
         return VK_NULL_HANDLE;
     }
-    if (cache) pcache_note(&fb);
+    bool is_shader_part = (part & (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                                   VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) != 0;
+    if (cache && is_shader_part) pcache_note(&fb);
     {   // ODYSSEY_LOG_LIBCACHE=1: each library made - from the game's pipeline cache (hit) or compiled by the driver -,
         // its part, flags and time; the totals with the census
         static int lc = -1;
@@ -5314,8 +5324,10 @@ static VkPipeline create_lib_in(VkPipelineCache cache, VkGraphicsPipelineCreateI
         extern _Atomic uint32_t g_lib_hits, g_lib_miss;
         extern _Atomic uint64_t g_lib_miss_us;
         t_lib_hit = hit;
-        if (hit) atomic_fetch_add(&g_lib_hits, 1);
-        else atomic_fetch_add(&g_lib_miss, 1), atomic_fetch_add(&g_lib_miss_us, fb.duration / 1000);
+        if (is_shader_part) {
+            if (hit) atomic_fetch_add(&g_lib_hits, 1);
+            else atomic_fetch_add(&g_lib_miss, 1), atomic_fetch_add(&g_lib_miss_us, fb.duration / 1000);
+        }
         if (lc)
             LOG("[libcache] %s part %#x flags %#x cache %s: %s, %.1f ms\n", hit ? "hit " : "miss", part, flags,
                 cache ? "game" : "none", valid ? "" : "(no feedback)", fb.duration / 1e6);
@@ -6865,7 +6877,7 @@ static VkPipeline vertex_input_lib(const PipeKey *k) {
                                            .dynamicStateCount = fill_dyn_vi(dyn_vi), .pDynamicStates = dyn_vi};
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pVertexInputState = &vi,
                                        .pInputAssemblyState = &ia, .pDynamicState = &dy};
-    VkPipeline lib = create_lib(&pi, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
+    VkPipeline lib = create_lib_in(VK_NULL_HANDLE, &pi, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
     lib_publish(vi_tab, slot, lib);
     return lib;
 }
@@ -6908,7 +6920,7 @@ static VkPipeline fragment_output_lib(const PipeKey *k) {
                                            .dynamicStateCount = fill_dyn_fo(dyn_fo), .pDynamicStates = dyn_fo};
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .pColorBlendState = &cb,
                                        .pMultisampleState = &ms, .pDynamicState = &dy};
-    VkPipeline lib = create_lib(&pi, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
+    VkPipeline lib = create_lib_in(VK_NULL_HANDLE, &pi, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
     lib_publish(fo_tab, slot, lib);
     return lib;
 }
@@ -13527,6 +13539,7 @@ void backend_execute(uint64_t handle) {
     vk_render_lock();
     plat_sample_this_thread(SDL_GetTicks());  // (ODYSSEY_SAMPLE: profiling, stamped as the [vk] stats lines)
     if (interp_list_submitted(handle)) interp_frame_state_save(&st, sizeof st);
+    uint64_t exec_t0 = SDL_GetTicksNS();
     PROF_T0();
     static int prefetch = -1;  // ODYSSEY_PREFETCH=0: off
     if (prefetch < 0) { const char *e = getenv("ODYSSEY_PREFETCH"); prefetch = !e || atoi(e) != 0; }
@@ -13542,7 +13555,7 @@ void backend_execute(uint64_t handle) {
     g_item_active = false;
     if (dq_on) dq_publish();  // (the frame's last packets: nothing waits unpublished between frames)
     PROF_ADD(prof_exec);
-    if (prof) cum_exec += SDL_GetTicksNS() - prof_t0_;
+    cum_exec += SDL_GetTicksNS() - exec_t0;
     static int sync_submit = -1;
     if (sync_submit < 0) sync_submit = getenv("ODYSSEY_SYNC_SUBMIT") ? 1 : 0;
     renderer_submit();
