@@ -532,7 +532,10 @@ static void add_cflags(Args *a, const Tools *t, bool cold, int longest) {
                     : (longest > 0 && longest < 1500) ? "-O2" : "-O1";
     for (char *f = strtok_r(buf, " ", &save); f; f = strtok_r(NULL, " ", &save)) {
         if (march && !strncmp(f, "-march=", 7)) snprintf(own, sizeof own, "-march=%s", march), f = own;
-        if (!strcmp(f, "-O1")) f = (char *)opt;
+        // (zig cc's own level stays a release one for files without optimization: its -O0 is a Debug build with
+        // UBSan on, whose runtime the shipped zig (zig_slim.sh) doesn't have - every Windows game code link failed on
+        // __ubsan_handle_*. Their -O0 goes to clang alone, through -Xclang below, as before.)
+        if (!strcmp(f, "-O1") && !cold) f = (char *)opt;
 #ifdef _WIN32
         if (zig_clang(t) && !strncmp(f, "-march=", 7)) {
             add_clang_cpu(a, f + 7);
