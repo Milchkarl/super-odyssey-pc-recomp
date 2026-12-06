@@ -411,14 +411,14 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // ODYSSEY_TEST_NO_RENDER_FMT=<VkFormat>: behave as if that format couldn't be drawn into (tests).
         static int test_fmt = -2;
         if (test_fmt == -2) { const char *e = getenv("ODYSSEY_TEST_NO_RENDER_FMT"); test_fmt = e ? atoi(e) : -1; }
-        VkFormat sub = VK_FORMAT_UNDEFINED;
+        VkFormat sub = VK_FORMAT_UNDEFINED, sub_alt = VK_FORMAT_UNDEFINED;
         switch (vf) {
         case VK_FORMAT_R8_SNORM: sub = VK_FORMAT_R16_SFLOAT; break;
         case VK_FORMAT_R8G8_SNORM: sub = VK_FORMAT_R16G16_SFLOAT; break;
         case VK_FORMAT_R8G8B8A8_SNORM: sub = VK_FORMAT_R16G16B16A16_SFLOAT; break;
-        case VK_FORMAT_R16_SNORM: sub = VK_FORMAT_R32_SFLOAT; break;
-        case VK_FORMAT_R16G16_SNORM: sub = VK_FORMAT_R32G32_SFLOAT; break;
-        case VK_FORMAT_R16G16B16A16_SNORM: sub = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+        case VK_FORMAT_R16_SNORM: sub = VK_FORMAT_R32_SFLOAT; sub_alt = VK_FORMAT_R16_SFLOAT; break;
+        case VK_FORMAT_R16G16_SNORM: sub = VK_FORMAT_R32G32_SFLOAT; sub_alt = VK_FORMAT_R16G16_SFLOAT; break;
+        case VK_FORMAT_R16G16B16A16_SNORM: sub = VK_FORMAT_R32G32B32A32_SFLOAT; sub_alt = VK_FORMAT_R16G16B16A16_SFLOAT; break;
         default: break;
         }
         // (the SNORM format only as a blit source - the game's bytes uploaded into it, then blitted into the float
@@ -427,7 +427,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // readback converts back only where the driver allows blitting into SNORM: exec.c copy_texture_to_buffer.)
         // (1.2.2 still crashed there on the UHD / HD 620 with no substitution in the log: the driver says it can draw
         // into SNORM and then crashes beginning the pass. On Intel's Windows drivers SNORM targets are now always
-        // substituted, and without the blit source too - uploads into them are then skipped (vk_copy_buffer_to_image).
+        // substituted, and without the blit source too - uploads convert SNORM -> float on the CPU.)
         // ODYSSEY_SNORM_SUB=1 / 0: substituted on any GPU (tests) / never.)
         static int sub_mode = -2;
         if (sub_mode == -2) {
@@ -439,13 +439,17 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
         }
         const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        const VkFormatFeatureFlags sub_need = need | blit | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                              VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        if (sub && !format_supports(sub, sub_need) && sub_alt && format_supports(sub_alt, sub_need)) sub = sub_alt;
         // (forced: render targets only - NVN's COMPRESSIBLE flag, 0x8, which the game's targets carry and its normal
         // maps, SNORM too and uploaded, don't: Cap Kingdom 1.4.1, the G-buffer's normals 0x8, the 128x128 / 64x64
         // SNORM textures 0)
         bool want = sub && !b->guest_format && samples == 1 && sub_mode != 0 &&
                     ((sub_mode == 1 && (t->flags & 0x8)) || (int)vf == test_fmt || !format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
         if (want && ((sub_mode == 1 && (t->flags & 0x8)) || format_supports(vf, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) &&
-            format_supports(sub, need | blit | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            format_supports(sub, sub_need)) {
             static int nlog;
             if (nlog++ < 10) LOG("[vk] format %d (nvn %#x, flags %#x) %s: %d instead (%ux%u)\n", vf, t->format, t->flags,
                                  sub_mode == 1 && (t->flags & 0x8) ? "not drawn into on this driver" : "can't be drawn into here", sub, tw, th);
@@ -462,8 +466,12 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         }
     }
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    b->color_attach = false;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        b->color_attach = true;
+    }
     if ((t->flags & 0x4) && !depthfmt && samples == 1 && format_supports(vf, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageCreateFlags flags = 0;
@@ -734,7 +742,9 @@ void backend_texture_destroyed(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
         extern void vk_alias_texture_destroyed(NvnTexture *t);  // (exec.c copy aliases: a source's contents handed over)
+        extern void vk_paint_texture_destroyed(NvnTexture *t);
         vk_alias_texture_destroyed(t);
+        vk_paint_texture_destroyed(t);
         live_remove(b);
         destroy_image(b);
         free(b->pending_rgba);
@@ -755,6 +765,57 @@ void vk_textures_reset(void) {
 }
 
 // ================================================================== uploads (same change detection as metal.m)
+static uint16_t f32_to_f16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof u);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+static bool snorm_cpu_info(VkFormat guest, VkFormat host, uint32_t *comps, uint32_t *src_bpc, uint32_t *dst_bpc) {
+    switch (guest) {
+    case VK_FORMAT_R8_SNORM:           *comps = 1; *src_bpc = 1; break;
+    case VK_FORMAT_R8G8_SNORM:         *comps = 2; *src_bpc = 1; break;
+    case VK_FORMAT_R8G8B8A8_SNORM:     *comps = 4; *src_bpc = 1; break;
+    case VK_FORMAT_R16_SNORM:          *comps = 1; *src_bpc = 2; break;
+    case VK_FORMAT_R16G16_SNORM:       *comps = 2; *src_bpc = 2; break;
+    case VK_FORMAT_R16G16B16A16_SNORM: *comps = 4; *src_bpc = 2; break;
+    default: return false;
+    }
+    switch (host) {
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT: *dst_bpc = 2; return true;
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT: *dst_bpc = 4; return true;
+    default: return false;
+    }
+}
+
+static void snorm_convert_cpu(const uint8_t *src, void *dst, uint64_t npix, uint32_t comps, uint32_t src_bpc, uint32_t dst_bpc) {
+    uint64_t n = npix * comps;
+    uint16_t *d16 = dst;
+    float *d32 = dst;
+    if (src_bpc == 1) {
+        const int8_t *s8 = (const int8_t *)src;
+        for (uint64_t i = 0; i < n; i++) {
+            float v = s8[i] <= -127 ? -1.0f : (float)s8[i] / 127.0f;
+            if (dst_bpc == 2) d16[i] = f32_to_f16(v); else d32[i] = v;
+        }
+    } else {
+        const int16_t *s16 = (const int16_t *)src;
+        for (uint64_t i = 0; i < n; i++) {
+            float v = s16[i] <= -32767 ? -1.0f : (float)s16[i] / 32767.0f;
+            if (dst_bpc == 2) d16[i] = f32_to_f16(v); else d32[i] = v;
+        }
+    }
+}
+
 static uint64_t full_hash_budget, full_hash_budget_frame;
 
 // Four independent lanes (one serial multiply chain ran at ~1.5 bytes/cycle; dynamic textures are hashed every
@@ -822,6 +883,19 @@ static bool tex_scaled(const TexBackend *b) { return b->scalable && (b->sx != 1 
 // a target the game uploads into) gets the region through a temporary guest-sized image, scaled into place - copied
 // directly, the data covered only the guest-sized corner of the image. Depth / stencil can't be blitted: direct.
 // An image in another format than the game's bytes (guest_format) gets them through such an image too, converted.
+void vk_copy_buffer_to_image(VkCommandBuffer cb, TexBackend *b, VkBuffer buf, const VkBufferImageCopy *rg);
+static void vk_copy_buffer_to_image_direct(VkCommandBuffer cb, TexBackend *b, VkBuffer buf, const VkBufferImageCopy *rg) {
+    if (!tex_scaled(b) || b->depth > 1 || (b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
+        !format_supports(b->format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+        vkCmdCopyBufferToImage(cb, buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, rg);
+        return;
+    }
+    VkFormat saved = b->guest_format;
+    b->guest_format = VK_FORMAT_UNDEFINED;
+    vk_copy_buffer_to_image(cb, b, buf, rg);
+    b->guest_format = saved;
+}
+
 void vk_copy_buffer_to_image(VkCommandBuffer cb, TexBackend *b, VkBuffer buf, const VkBufferImageCopy *rg) {
     if (!b->guest_format && (!tex_scaled(b) || b->depth > 1 || (b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
                              !format_supports(b->format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))) {
@@ -1093,18 +1167,21 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             uint32_t row = l.wb * fi->bpb;
             uint64_t sz = (uint64_t)row * l.hb * l.d;
             bool expand = mf.expand_rgb && fi->bpb == 3;
-            uint32_t out_row = expand ? l.wb * 4 : row;
+            uint32_t sn_comps = 0, sn_sbpc = 0, sn_dbpc = 0;
+            bool snorm_cpu = snorm_sub && !format_supports(b->guest_format, VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                             snorm_cpu_info(b->guest_format, b->format, &sn_comps, &sn_sbpc, &sn_dbpc);
+            uint32_t out_row = expand ? l.wb * 4 : snorm_cpu ? l.wb * sn_comps * sn_dbpc : row;
             VkSpan s = vk_transient((uint64_t)out_row * l.hb * l.d, 16);
-            uint8_t *lin = expand ? malloc(sz) : s.ptr;
+            uint8_t *lin = (expand || snorm_cpu) ? malloc(sz) : s.ptr;
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
             // the button icon sheet (or a texture of its shape) is read here, so it is worked on in normal memory and
             // copied in after: lin is the upload buffer, GPU memory that is very slow to read (Resizable BAR) - reading
             // it was 200 ms frames at every kingdom load, where many textures of the sheet's shape arrive
-            uint8_t *cpu = b->kbp > 0 && !expand ? malloc(sz) : NULL;
+            uint8_t *cpu = b->kbp > 0 && !expand && !snorm_cpu ? malloc(sz) : NULL;
             uint8_t *dst = cpu ? cpu : lin;
             if (linear) {
                 if (!nvn_linear_copy_rows(dst, (uint64_t)row * l.hb, src, total, t->stride, row, l.hb)) {
-                    if (expand) free(lin);
+                    if (expand || snorm_cpu) free(lin);
                     free(cpu);
                     return;
                 }
@@ -1130,6 +1207,9 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 uint64_t n = (uint64_t)l.wb * l.hb * l.d;
                 for (uint64_t i = 0; i < n; i++) { o[i * 4] = lin[i * 3]; o[i * 4 + 1] = lin[i * 3 + 1]; o[i * 4 + 2] = lin[i * 3 + 2]; o[i * 4 + 3] = 255; }
                 free(lin);
+            } else if (snorm_cpu) {  // SNORM -> float on CPU when the driver can't blit from SNORM (Intel)
+                snorm_convert_cpu(lin, s.ptr, (uint64_t)l.wb * l.hb * l.d, sn_comps, sn_sbpc, sn_dbpc);
+                free(lin);
             }
             uint32_t w = l.w, hh = l.h, d = l.d;
             // the copy stays inside the image's level: a texture allocated at the internal resolution (16:9, render
@@ -1148,7 +1228,8 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) continue;  // packed D/S: no CPU layout
             vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
     vk_checkpoint(cb, "upload image %p %ux%ux%u lv %u layer %u fmt %d", (void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageExtent.depth, rg.imageSubresource.mipLevel, rg.imageSubresource.baseArrayLayer, (int)b->format);
-                vk_copy_buffer_to_image(cb, b, s.buf, &rg);
+            if (snorm_cpu) vk_copy_buffer_to_image_direct(cb, b, s.buf, &rg);
+            else vk_copy_buffer_to_image(cb, b, s.buf, &rg);
         }
     }
     if (log_up >= 0 && (SDL_GetTicksNS() - up_t0) / 1e6 >= log_up)

@@ -49,6 +49,7 @@ typedef struct {
     bool feat_aniso;  // samplerAnisotropy enabled (textures.c: the Anisotropic filtering setting)
     bool feat_astc;   // textureCompressionASTC_LDR enabled: ASTC images made as such (textures.c; else decoded on the CPU)
     bool features_depth_clamp;  // depthClamp enabled (exec.c: nvnCommandBufferSetDepthClamp)
+    bool feat_fill_non_solid;   // fillModeNonSolid enabled (exec.c: wireframe / recipe_formats_ok)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking: shaders compile per program, pipelines link (exec.c)
     bool pbin;  // VK_KHR_pipeline_binary: shader libraries saved as data and created from it (exec.c lib_binary_*)
     bool headless;  // the shader preparation's process (device.c vk_headless_init)
@@ -130,7 +131,7 @@ typedef struct TexBackend {
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
-    bool gpu_owned, uploaded, dynamic, storage;
+    bool gpu_owned, uploaded, dynamic, storage, color_attach;
     bool prefetched;        // uploaded ahead of its first use (vk_tex_prefetch): looked at again at that use
     bool paint_cpu_pending; // explicit CPU edits must reach the image even if its next use is a render target
     uint64_t data_hash, sample_hash, checked_frame, full_frame;

@@ -117,36 +117,44 @@ static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
 typedef struct { uint64_t addr, size; uint32_t type, perm; } Region;
 static Region regions[1024];
 static int nregions;
+static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t heap_size;
 static uint64_t tls_next = TLS_BASE;
 uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE set by SetHeapSize
 // Writable guest data regions (heap, mapped/physical memory, module .data): for debug/runtime memory scans.
 int kernel_data_regions(uint64_t *addr, uint64_t *size, int max) {
     int n = 0;
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions && n < max; i++)
         if ((regions[i].perm & 2) && regions[i].type != 0xB && regions[i].type != 0xC) {
             addr[n] = regions[i].addr; size[n] = regions[i].size; n++;
         }
+    pthread_mutex_unlock(&g_reg_lock);
     return n;
 }
 
 static void region_insert(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm, bool commit) {
-    if (nregions == 1024) FATAL("too many regions\n");
     if (commit) plat_commit(addr, size);  // back it before the OS writes there (Windows: file reads into the heap)
+    pthread_mutex_lock(&g_reg_lock);
+    if (nregions == 1024) { pthread_mutex_unlock(&g_reg_lock); FATAL("too many regions\n"); }
     int i = nregions++;
     while (i > 0 && regions[i - 1].addr > addr) { regions[i] = regions[i - 1]; i--; }
     regions[i] = (Region){addr, size, type, perm};
+    pthread_mutex_unlock(&g_reg_lock);
 }
 static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) { region_insert(addr, size, type, perm, true); }
 
 static void region_remove(uint64_t addr) {
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions; i++) {
         if (regions[i].addr == addr) {
             memmove(&regions[i], &regions[i + 1], (nregions - i - 1) * sizeof(Region));
             nregions--;
+            pthread_mutex_unlock(&g_reg_lock);
             return;
         }
     }
+    pthread_mutex_unlock(&g_reg_lock);
 }
 
 // A code mod's rtld slot (rt.h RTLD_BASE/RTLD_SIZE: below the window; on macOS at a free 16 MB of its own, 0: none this
@@ -185,6 +193,7 @@ static void query_memory(uint64_t addr, uint64_t out) {
         memcpy((void *)out, info, 0x28);
         return;
     }
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions; i++) {
         Region *r = &regions[i];
         if (addr >= r->addr && addr < r->addr + r->size) {
@@ -192,17 +201,20 @@ static void query_memory(uint64_t addr, uint64_t out) {
             info[1] = r->size;
             info[2] = r->type;
             info[3] = r->perm;
+            pthread_mutex_unlock(&g_reg_lock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         if (addr < r->addr) {
             info[0] = prev_end;
             info[1] = r->addr - prev_end;
+            pthread_mutex_unlock(&g_reg_lock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         prev_end = r->addr + r->size;
     }
+    pthread_mutex_unlock(&g_reg_lock);
     info[0] = prev_end;
     info[1] = (old ? 1ull << 39 : GUEST_HI) - prev_end;
     memcpy((void *)out, info, 0x28);

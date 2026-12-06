@@ -324,7 +324,7 @@ void plat_exec(char *const argv[]) {
 // --strip-debug), so it names every function, statics too - dladdr sees only the exported ones (-rdynamic) and named a
 // static function after whichever exported one came before it. /proc/self/exe is mapped on first use (no heap: this
 // runs in the crash handler).
-static const char *self_function(uint64_t off, uint64_t *offset) {
+static const char *self_function(uint64_t pc, uint64_t fbase, uint64_t *offset) {
     static atomic_int state;  // 0 not tried, 1 opening, 2 mapped, 3 not available
     static const uint8_t *file;
     static uint64_t size;
@@ -339,31 +339,35 @@ static const char *self_function(uint64_t off, uint64_t *offset) {
         if (fd >= 0) close(fd);
         atomic_store(&state, st);
     }
-    if (atomic_load(&state) != 2 || memcmp(file, "\x7f" "ELF\x02", 5)) return NULL;
+    if (atomic_load(&state) != 2 || size < 64 || memcmp(file, "\x7f" "ELF\x02", 5)) return NULL;
+    uint16_t etype = *(const uint16_t *)(file + 16);
+    uint64_t off = (etype == 3) ? (pc - fbase) : pc;  // ET_DYN (PIE): offset from load base; ET_EXEC: virtual addr
     uint64_t shoff = *(const uint64_t *)(file + 0x28), shent = *(const uint16_t *)(file + 0x3a),
              shnum = *(const uint16_t *)(file + 0x3c);
-    if (shent < 64 || shoff + shent * shnum > size) return NULL;
+    if (shent < 64 || shoff > size || shnum > (size - shoff) / shent) return NULL;
     const char *best = NULL;
     uint64_t best_at = 0;
     for (uint64_t i = 0; i < shnum; i++) {
         const uint8_t *sh = file + shoff + shent * i;
         if (*(const uint32_t *)(sh + 4) != 2) continue;  // SHT_SYMTAB
         uint64_t symo = *(const uint64_t *)(sh + 24), syms = *(const uint64_t *)(sh + 32), link = *(const uint32_t *)(sh + 40);
-        if (link >= shnum || symo + syms > size) continue;
+        if (link >= shnum || symo > size || syms > size - symo) continue;
         const uint8_t *strsh = file + shoff + shent * link;
         uint64_t stro = *(const uint64_t *)(strsh + 24), strs = *(const uint64_t *)(strsh + 32);
-        if (stro + strs > size) continue;
+        if (stro > size || strs > size - stro || !strs || file[stro + strs - 1] != 0) continue;  // require NUL-terminated .strtab
         for (uint64_t k = 0; k + 24 <= syms; k += 24) {
             const uint8_t *s = file + symo + k;
             uint64_t at = *(const uint64_t *)(s + 8);
+            uint64_t ssz = *(const uint64_t *)(s + 16);
             uint32_t nm = *(const uint32_t *)s;
             if ((s[4] & 0xf) != 2 || !at || at > off || at <= best_at || nm >= strs) continue;  // (STT_FUNC, defined)
+            if (ssz && off - at >= ssz) continue;
             best = (const char *)file + stro + nm;
             best_at = at;
         }
     }
     if (!best) return NULL;
-    if (offset) *offset = off - best_at;  // (PIE: the symbol's address is its offset from the load base)
+    if (offset) *offset = off - best_at;
     return best;
 }
 
@@ -375,7 +379,7 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset) {
     static Dl_info self;
     if (!self.dli_fbase) dladdr((void *)plat_symbol, &self);
     if (di.dli_fbase && di.dli_fbase == self.dli_fbase) {
-        const char *s = self_function(pc - (uint64_t)(uintptr_t)di.dli_fbase, offset);
+        const char *s = self_function(pc, (uint64_t)(uintptr_t)di.dli_fbase, offset);
         if (s) return s;
     }
     if (!di.dli_sname) {

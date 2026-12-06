@@ -121,6 +121,26 @@ static int module_order(const char *name) {
     return !strcmp(name, "main") ? 0 : !strcmp(name, "subsdk0") ? 1 : !strcmp(name, "subsdk4") ? 2 : !strcmp(name, "sdk") ? 3 : -1;
 }
 
+static uint64_t (*g_byhost)[2];  // {host address, guest address}, sorted by host address (built at dispatch_init)
+static uint64_t g_byhost_n;
+static int cmp_host(const void *a, const void *b);
+static void host_fns_build(void) {
+    uint64_t total = 0, k = 0;
+    for (int t = 0; t < ntables; t++) total += tables[t].count;
+    uint64_t (*v)[2] = total ? malloc(total * sizeof *v) : NULL;
+    if (!v) return;
+    for (int t = 0; t < ntables; t++)
+        for (uint64_t i = 0; i < tables[t].count; i++) {
+            v[k][0] = (uint64_t)(uintptr_t)tables[t].fns[i];
+            v[k++][1] = tables[t].addrs[i];
+        }
+    qsort(v, k, sizeof *v, cmp_host);
+    uint64_t (*old)[2] = g_byhost;
+    g_byhost_n = k;
+    g_byhost = v;
+    free(old);
+}
+
 void dispatch_init(void) {  // (after gamelib_load and loader_load)
     const GameLibTables *g = gamelib_tables();
     ntables = 0;
@@ -150,6 +170,7 @@ void dispatch_init(void) {  // (after gamelib_load and loader_load)
             FATAL("the game code's %s isn't from the loaded %s (rebuild it: make gen && make)\n", gm->name, m->name);
         tables[ntables++] = (FnTable){gm->addrs, gm->fns, n, gm->addrs[0], gm->addrs[n - 1]};
     }
+    host_fns_build();
 }
 
 GuestFn dispatch_lookup(uint64_t addr) {
@@ -340,23 +361,10 @@ void rt_dump_host_fns(const char *path) {
     fclose(f);
 }
 const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
-    static uint64_t (*byhost)[2];  // {host address, guest address}, sorted by host address
-    static uint64_t n;
     static __thread char name[32];
-    if (!byhost) {
-        uint64_t total = 0, k = 0;
-        for (int t = 0; t < ntables; t++) total += tables[t].count;
-        uint64_t (*v)[2] = malloc(total * sizeof *v);
-        if (!v) return NULL;
-        for (int t = 0; t < ntables; t++)
-            for (uint64_t i = 0; i < tables[t].count; i++) {
-                v[k][0] = (uint64_t)(uintptr_t)tables[t].fns[i];
-                v[k++][1] = tables[t].addrs[i];
-            }
-        qsort(v, k, sizeof *v, cmp_host);
-        n = k;
-        byhost = v;
-    }
+    uint64_t (*byhost)[2] = g_byhost;
+    uint64_t n = g_byhost_n;
+    if (!byhost || !n) return NULL;  // prebuilt in dispatch_init so signal handlers never call malloc/qsort
     uint64_t lo = 0, hi = n;  // last entry with host address <= pc
     while (lo < hi) {
         uint64_t mid = (lo + hi) / 2;

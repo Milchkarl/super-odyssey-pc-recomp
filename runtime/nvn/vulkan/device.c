@@ -43,7 +43,7 @@ static bool chosen_gpu_is_nvidia(void);  // (below: Streamline only for NVIDIA's
 VkG g_vk;
 static _Atomic bool g_no_present;  // (quitting: no present to a window going away - ui_run)
 bool vk_image_share_small(VkImageCreateInfo *ci) {
-    static uint32_t fams[2];
+    static _Thread_local uint32_t fams[2];
     if (g_vk.cqfam == UINT32_MAX || g_vk.cqfam == g_vk.qfam || ci->samples != VK_SAMPLE_COUNT_1_BIT) return false;
     if ((uint64_t)ci->extent.width * ci->extent.height * ci->extent.depth * ci->arrayLayers > 65536) return false;  // (e.g. 32x32x32 lookup tables)
     fams[0] = g_vk.qfam, fams[1] = g_vk.cqfam;
@@ -53,7 +53,7 @@ bool vk_image_share_small(VkImageCreateInfo *ci) {
     return true;
 }
 void vk_buffer_share(VkBufferCreateInfo *bi) {
-    static uint32_t fams[2];
+    static _Thread_local uint32_t fams[2];
     if (g_vk.cqfam == UINT32_MAX || g_vk.cqfam == g_vk.qfam) return;
     fams[0] = g_vk.qfam, fams[1] = g_vk.cqfam;
     bi->sharingMode = VK_SHARING_MODE_CONCURRENT;
@@ -159,7 +159,12 @@ static void create_instance(void) {
     if (r != VK_SUCCESS && validate) {
         LOG("[vk] validation layer unavailable (%d); continuing without\n", r);
         ci.enabledLayerCount = 0;
-        ci.enabledExtensionCount--;
+        for (uint32_t i = 0; i < ci.enabledExtensionCount; i++) {
+            if (!strcmp(ext[i], VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+                ext[i] = ext[--ci.enabledExtensionCount];
+                break;
+            }
+        }
         validate = false;
         r = create(&ci, NULL, &g_vk.inst);
     }
@@ -574,6 +579,7 @@ static void create_device(void) {
     b->independentBlend = h->independentBlend;
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
+    g_vk.feat_fill_non_solid = h->fillModeNonSolid != 0;
     b->samplerAnisotropy = h->samplerAnisotropy;
     g_vk.feat_aniso = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
@@ -2525,6 +2531,7 @@ static void quick_exit_handler(void) {
     vk_validation_summary();  // (ODYSSEY_VK_VALIDATION: the distinct messages)
     if (trace) LOG("[vk] exit: waiting for the GPU\n");
     if (g_vk.dev) {
+        vk_fg_wait();
         vk_queue_lock();
         device_wait_idle();
         vk_queue_unlock();

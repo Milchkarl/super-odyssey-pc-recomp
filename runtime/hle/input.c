@@ -46,6 +46,8 @@ static _Atomic bool spin_pad_pressed, shot_pad_pressed;  // (the spin throw's / 
 static _Atomic bool spin_key_pressed, shot_key_pressed;  // (their keys / mouse buttons)
 static _Atomic bool up_pad_pressed, up_key_pressed, down_pad_pressed, down_key_pressed;  // (the up throw's button / key pressed: -> fill_state)
 static SDL_Gamepad *pad;
+static _Atomic bool pad_is_fine;  // (Switch Pro / Joy-Con / DualSense: cached on event thread for input_vibration)
+static pthread_mutex_t pad_rumble_lock = PTHREAD_MUTEX_INITIALIZER;  // guards pad close vs SDL_RumbleGamepad
 // ---- The Steam Deck's gyro with Steam Input on (#68, #89, #100). Steam gives the game its virtual controller
 // (0x28de/0x11ff: buttons and sticks as the player set them up in Steam) and hides the Deck's own controller
 // (0x28de/0x1205) through SDL_GAMECONTROLLER_IGNORE_DEVICES - and the virtual one has no motion sensors, so the game
@@ -1189,8 +1191,15 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
 // takes over at its first press; its icons and motion follow)
 static void use_pad(SDL_Gamepad *p) {
     if (!p || p == pad || SDL_GetGamepadID(p) == input_cappy_id() || motion_only_id(SDL_GetGamepadID(p))) return;
+    SDL_GamepadType gt = SDL_GetGamepadType(p);
+    bool fine = gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
+                gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
+                gt == SDL_GAMEPAD_TYPE_PS5;
+    pthread_mutex_lock(&pad_rumble_lock);
     pad = p;
+    atomic_store(&pad_is_fine, fine);
     atomic_store(&primary_id, SDL_GetGamepadID(p));
+    pthread_mutex_unlock(&pad_rumble_lock);
     LOG("[input] gamepad: %s (%04x:%04x%s)\n", SDL_GetGamepadName(pad), SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad),
         SDL_GetGamepadSteamHandle(pad) ? ", Steam Input" : "");
     if (steam_motion_unhidden) {  // (what SDL lists: Steam's virtual controller and the Deck's own)
@@ -1249,18 +1258,23 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
         if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
+            pthread_mutex_lock(&pad_rumble_lock);
             SDL_CloseGamepad(pad);
             pad = NULL;
-            atomic_store(&shake_pad_down, false);  // (its Shake button held as it went: no release comes - shook on)
+            atomic_store(&pad_is_fine, false);
             atomic_store(&primary_id, 0);
+            pthread_mutex_unlock(&pad_rumble_lock);
+            atomic_store(&shake_pad_down, false);  // (its Shake button held as it went: no release comes - shook on)
             int n = 0;  // (another one still connected takes over)
             SDL_JoystickID *ids = SDL_GetGamepads(&n);
             for (int i = 0; i < n && !pad; i++) if (ids[i] != e->gdevice.which) use_pad(SDL_GetGamepadFromID(ids[i]));
             SDL_free(ids);
             if (!pad) { note_family(); motion_open(); }
         } else {
+            pthread_mutex_lock(&pad_rumble_lock);
             SDL_Gamepad *p = SDL_GetGamepadFromID(e->gdevice.which);
             if (p) SDL_CloseGamepad(p);
+            pthread_mutex_unlock(&pad_rumble_lock);
             if (e->gdevice.which == motion_src_id) motion_open();
         }
         recompute_pad();
@@ -1995,11 +2009,7 @@ void input_vibration(uint32_t handle, const float value[4]) {
     // 0.015, nothing. Not on controllers with HD rumble or voice coils - Switch Pro, Joy-Con, DualSense: they take the
     // game's amplitudes as on the Switch. Boosted there, the game's steady footstep rumble (~0.1 while walking) became
     // a constant strong buzz on a Pro Controller - owner, 2026-11-15)
-    SDL_Gamepad *gp = pad;
-    SDL_GamepadType gt = gp ? SDL_GetGamepadType(gp) : SDL_GAMEPAD_TYPE_UNKNOWN;
-    bool fine = gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
-                gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
-                gt == SDL_GAMEPAD_TYPE_PS5;
+    bool fine = atomic_load(&pad_is_fine);
     if (fine) {
         l = l < 0.015f ? 0 : fminf(l, 1);
         h = h < 0.015f ? 0 : fminf(h, 1);
@@ -2015,11 +2025,10 @@ void input_vibration(uint32_t handle, const float value[4]) {
     last_l[player] = L, last_h[player] = H, last_ns[player] = now;
     if (log) LOG("[input] rumble player %u %.2f %.2f\n", player + 1, L / 65535.0, H / 65535.0);
     if (player == 1) { input_cappy_rumble(L / 65535.0f, H / 65535.0f); return; }
-    // (by its id, looked up now: the game's thread here, while the event thread may close `pad` when the controller is
-    // unplugged - a closed gamepad's pointer was used)
-    SDL_JoystickID id = (SDL_JoystickID)input_primary_id();
-    SDL_Gamepad *p = id ? SDL_GetGamepadFromID(id) : NULL;
-    if (p) SDL_RumbleGamepad(p, L, H, (L | H) ? 250 : 0);
+    // (held under pad_rumble_lock so SDL_CloseGamepad on the event thread cannot race with SDL_RumbleGamepad)
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (pad) SDL_RumbleGamepad(pad, L, H, (L | H) ? 250 : 0);
+    pthread_mutex_unlock(&pad_rumble_lock);
 }
 
 HLE_FUNC("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", hid_init_vibration) { (void)c; }

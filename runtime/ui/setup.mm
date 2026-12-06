@@ -54,6 +54,7 @@ extern "C" {
 #include "../rt.h"
 #include "../switch2.h"
 #include "../settings.h"
+#include "../updater.h"
 #include "../version.h"
 #ifdef __APPLE__
 void *ui_metal_layer(void);
@@ -887,9 +888,50 @@ static void low_end_notice(float scale, float w) {
     if (dismiss) g_low_end_dismissed = true;
 }
 
+static bool update_notice_shown(const UpdStatus *us) {
+    return us->state == UPD_AVAILABLE || us->state == UPD_DOWNLOADING || us->state == UPD_READY;
+}
+static void update_notice(float scale, float w, const UpdStatus *us) {
+    if (!update_notice_shown(us)) return;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    float in = 20 * scale;
+    dl->ChannelsSplit(2);
+    dl->ChannelsSetCurrent(1);
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + in, p0.y + in * 0.8f));
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(p0.x + w - in);
+    if (us->state == UPD_READY) {
+        ImGui::TextColored(kGoldV, "%s", tr("UPDATE READY"));
+        ImGui::TextWrapped("%s %s — %s", tr("Installed"), us->latest[0] ? us->latest : tr("new version"),
+                           tr("restart to play the updated version."));
+        ImGui::Dummy(ImVec2(0, 4 * scale));
+        if (small_button("Restart now", scale)) updater_restart();
+    } else if (us->state == UPD_DOWNLOADING) {
+        ImGui::TextColored(kGoldV, "%s", tr("INSTALLING UPDATE"));
+        ImGui::TextWrapped("%s %s (%.0f%%)...", tr("Downloading"), us->latest[0] ? us->latest : "", us->progress * 100.0f);
+    } else {
+        ImGui::TextColored(kGoldV, "%s", tr("UPDATE AVAILABLE"));
+        ImGui::TextWrapped("%s %s %s %s.", tr("Version"), us->latest[0] ? us->latest : "?", tr("is available. You have"), APP_VERSION);
+        ImGui::Dummy(ImVec2(0, 4 * scale));
+        if (us->can_install && small_button("Install update", scale)) updater_install();
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::EndGroup();
+    float y1 = ImGui::GetItemRectMax().y + in * 0.8f;
+    dl->ChannelsSetCurrent(0);
+    dl->AddRectFilled(p0, ImVec2(p0.x + w, y1), theme_u32(kSidebarV), 14 * scale);
+    dl->AddRect(p0, ImVec2(p0.x + w, y1), theme_u32(kGoldV, 0.7f), 14 * scale, 0, fmaxf(1, 1.5f * scale));
+    dl->ChannelsMerge();
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, y1 + 14 * scale));
+    ImGui::Dummy(ImVec2(w, 0));
+}
+
 static bool g_cfg_settings;      // the Settings view (else Home)
 static int g_cfg_focus = 1;      // put the cursor on Play (1) / Settings (2) next frame; 0: leave it
 static void home_view(float scale, ImFont *big, ImVec2 c0, float cardw, float cardh, float pad) {
+    UpdStatus us;
+    updater_status(&us);
     float hint_h = menu_hint_bar_height(scale);
     float colw = fminf(560 * scale, cardw * 0.42f), bw = colw;
     float bh = ImGui::GetFontSize() + 2 * 14 * scale;
@@ -903,7 +945,9 @@ static void home_view(float scale, ImFont *big, ImVec2 c0, float cardw, float ca
     ImGui::SetCursorScreenPos(ImVec2(c0.x + pad * 1.6f, y0));
     ImGui::BeginGroup();
     ImGui::PushFont(big);
-    if (accent_button("Play", scale, true, ImVec2(bw, bh * 1.35f))) g_config_result = 1;
+    bool upd_busy = us.state == UPD_DOWNLOADING;
+    const char *play_label = us.state == UPD_READY ? "Restart & Play" : upd_busy ? "Updating..." : "Play";
+    if (accent_button(play_label, scale, !upd_busy, ImVec2(bw, bh * 1.35f))) g_config_result = 1;
     ImGui::PopFont();
     if (g_cfg_focus == 1) { ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow()); ImGui::SetNavCursorVisible(true); g_cfg_focus = 0; }
     ImGui::Dummy(ImVec2(0, 6 * scale));
@@ -939,9 +983,10 @@ static void home_view(float scale, ImFont *big, ImVec2 c0, float cardw, float ca
     // the right column: the settings that matter most, at a glance (Settings changes them)
     float rx = c0.x + pad * 1.6f + colw + pad * 2.2f, rw = c0.x + cardw - pad * 1.6f - rx;
     if (rw > 260 * scale) {
-        ImGui::SetCursorScreenPos(ImVec2(rx, g_crash_notice || low_end_shown() ? fminf(y0, c0.y + pad * 3.2f) : y0));
+        ImGui::SetCursorScreenPos(ImVec2(rx, g_crash_notice || low_end_shown() || update_notice_shown(&us) ? fminf(y0, c0.y + pad * 3.2f) : y0));
         ImGui::BeginGroup();
         crash_notice(scale, rw);
+        update_notice(scale, rw, &us);
         low_end_notice(scale, rw);
         ImDrawList *dl = ImGui::GetWindowDrawList();
         ImVec2 b0 = ImGui::GetCursorScreenPos();
@@ -1110,7 +1155,11 @@ static void config_page(float scale, ImFont *font, ImFont *big) {
         if (g_configure) {  // (the configuration program: saved and closed; no game, no Home)
             if (accent_button("Save and close", scale)) g_config_result = 2;
         } else {
-            if (accent_button("Play", scale)) g_config_result = 1;
+            UpdStatus us;
+            updater_status(&us);
+            bool upd_busy = us.state == UPD_DOWNLOADING;
+            const char *play_label = us.state == UPD_READY ? "Restart & Play" : upd_busy ? "Updating..." : "Play";
+            if (accent_button(play_label, scale, !upd_busy)) g_config_result = 1;
             ImGui::SameLine(0, 14 * scale);
             if (plain_button("Back", scale)) { g_cfg_settings = false; g_cfg_focus = 2; }
         }
@@ -1131,7 +1180,11 @@ static void config_page(float scale, ImFont *font, ImFont *big) {
             else if (!g_configure) { g_cfg_settings = false; g_cfg_focus = 2; }
         }
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !g_configure) g_config_result = 1;
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) && !g_configure) {
+        UpdStatus us;
+        updater_status(&us);
+        if (us.state != UPD_DOWNLOADING) g_config_result = 1;
+    }
     ImGui::PopFont();
     ImGui::End();
 }
@@ -1344,6 +1397,14 @@ bool config_run(void) {
     g_config = false;
     menu_setup_mode(false);
     settings_save();
+    if (result == 1) {
+        UpdStatus us;
+        updater_status(&us);
+        if (us.state == UPD_READY) {
+            LOG("[config] update installed — restarting into the new version\n");
+            updater_restart();
+        }
+    }
     LOG("[config] %s\n", result == 1 ? "play" : "exit");
     if (result == 1) restart_after_prep();
     return result == 1;

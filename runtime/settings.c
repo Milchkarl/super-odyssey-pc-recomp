@@ -904,8 +904,10 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     }
     Settings keep = g_settings;
     g_settings = g_first_start;
+    memcpy(g_settings.gpu, keep.gpu, sizeof keep.gpu);  // (before settings_low_end so hybrid laptops probe the chosen GPU)
     if (plat_is_steam_deck()) settings_steam_deck();
     settings_low_end(false);  // (a low-end PC's first-start choices again)
+    g_settings.low_gpu_memory = false;  // (Restore defaults: don't silently enable Low GPU memory mode)
     g_settings.deband = false;
     g_settings.skip_intro = false;
     g_settings.early_fences = 0;
