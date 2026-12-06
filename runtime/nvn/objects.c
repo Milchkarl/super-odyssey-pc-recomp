@@ -983,15 +983,19 @@ static void tex_finalized(NvnTexture *t) {
 // Per present: GPU resources of the textures whose time came. (Released outside g_tex_lock: the renderer takes its
 // lock first and then this one, debug logging. A texture initialized again meanwhile just gets a new image.)
 static void tex_process_releases(void) {
-    NvnTexture *due[256];
+    NvnTexture *due[64];
     int n = 0;
     pthread_mutex_lock(&g_tex_lock);
     g_presents++;
+    if (!g_tex_nrelease) { pthread_mutex_unlock(&g_tex_lock); return; }
+    // Pace destruction bursts (32/frame normally, 64 when >512 queued) so a stage unload or streaming tick never
+    // blocks the game main thread on 256 consecutive vk_render_lock() acquisitions in one frame.
+    int cap = g_tex_nrelease > 512 ? 64 : 32;
     size_t k = 0;
     for (size_t i = 0; i < g_tex_nrelease; i++) {
         NvnTexture *t = g_tex_release[i];
         if (t->live > 0 || !t->release_at) { t->queued = false; continue; }  // (initialized again)
-        if (g_presents >= t->release_at && n < 256) { due[n++] = t; t->queued = false; t->release_at = 0; continue; }
+        if (g_presents >= t->release_at && n < cap) { due[n++] = t; t->queued = false; t->release_at = 0; continue; }
         g_tex_release[k++] = t;
     }
     g_tex_nrelease = k;

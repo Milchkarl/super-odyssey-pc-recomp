@@ -158,6 +158,7 @@ void rq_ask_stats(uint64_t *served, uint64_t *early) { *served = prio_served, *e
 static void *render_thread(void *arg) {
     (void)arg;
     RT_THREAD_NAME("render");
+    plat_thread_guest_priority(true);
     on_thread = true;
     { extern void sampler_render_thread(void); sampler_render_thread(); }
     for (;;) {

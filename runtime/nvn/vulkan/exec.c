@@ -2174,28 +2174,30 @@ uint32_t nvn_window_origin(void);
 uint32_t nvn_depth_mode(void);
 bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 
-// Called once per presented frame: logs frames over ODYSSEY_HITCH_MS (50 ms with ODYSSEY_VK_PROF=1, or 30 ms
+// Called once per presented frame: logs frames over ODYSSEY_HITCH_MS (50 ms with ODYSSEY_VK_PROF=1, or 22 ms
 // in active play by default, capped to 25 lines/session) with where the frame's time went.
 // present_ns: time in backend_present's acquire/blit/present.
 extern uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (device.c: the last present's parts)
+extern _Atomic uint64_t g_last_prefetch_ns;  // (textures.c: last vk_tex_prefetch duration)
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     static uint64_t last_t, l_exec, l_wait, l_draws, l_subs;
     static int nauto;
     uint64_t now = SDL_GetTicksNS();
-    static uint64_t hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: the threshold; 50 when prof=1, 30 auto)
+    static uint64_t hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: the threshold; 50 when prof=1, 22 auto)
     if (!hitch_ns) {
         const char *e = getenv("ODYSSEY_HITCH_MS");
-        hitch_ns = e ? (uint64_t)(atof(e) * 1e6) : (prof ? 50000000ull : 30000000ull);
+        hitch_ns = e ? (uint64_t)(atof(e) * 1e6) : (prof ? 50000000ull : 22000000ull);
     }
     if (last_t && now - last_t > hitch_ns) {
         extern bool odyssey_scene_warming(void);
         if (prof || (!odyssey_scene_warming() && nauto < 25)) {
             if (!prof) nauto++;
             uint64_t dt = now - last_t, ex = cum_exec - l_exec, wt = cum_wait - l_wait;
-            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (of which GPU waits %.1f) + present %.1f + other %.1f; %llu draws, "
+            uint64_t pf = atomic_load_explicit(&g_last_prefetch_ns, memory_order_relaxed);
+            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (of which GPU waits %.1f) + present %.1f + prefetch %.1f + other %.1f; %llu draws, "
                 "%llu submits, compiles %d, links %d; present: GPU wait %.1f, acquire %.1f, present call %.1f\n",
-                (unsigned long long)frame, dt / 1e6, ex / 1e6, wt / 1e6, present_ns / 1e6,
-                ((double)dt - ex - present_ns) / 1e6, (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
+                (unsigned long long)frame, dt / 1e6, ex / 1e6, wt / 1e6, present_ns / 1e6, pf / 1e6,
+                ((double)dt - ex - present_ns - pf) / 1e6, (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
                 atomic_load(&stat_compiles), atomic_load(&stat_links), g_pw_wait_ns / 1e6, g_pw_acquire_ns / 1e6, g_pw_present_ns / 1e6);
         }
     }
@@ -7740,13 +7742,14 @@ void vk_pipeline_prewarm(bool build) {
             if ((th[started] = SDL_CreateThread(warm_worker, "warmup", job))) started++;
         atomic_fetch_sub(&job->running, nthreads - started);
         if (!started) atomic_store(&job->running, 1), warm_worker(job);
-        // Wait for the first scene's pipelines; if first-scene-pipelines.bin hasn't been recorded yet
-        // (first boot after setup/driver update), cap the synchronous wait to 256 pipelines / 2.0 s and
-        // let the rest finish in the background instead of stalling boot for the full 15 s budget.
+        // Wait for the first scene's pipelines; when dynamic-state deduplication kept the total recipe list compact
+        // (<=2048 recipes), finish all of them synchronously within a 1.5 s cap (~0.35 s on 8 threads) so entering a
+        // kingdom never hits 500+ un-warmed pipelines whose background workers slept behind shader preloading.
         bool wait_all = !bg_env || !started;
-        uint32_t sync_target = nfirst ? nfirst : (h.count < 256 ? h.count : 256);
-        uint64_t sync_budget = nfirst ? time_budget : (time_budget < 2000000000ull ? time_budget : 2000000000ull);
-        if (!nfirst) job->first = sync_target;
+        uint32_t sync_target = h.count <= 2048 ? h.count : (nfirst ? nfirst : 256);
+        uint64_t sync_budget = h.count <= 2048 ? (time_budget < 1500000000ull ? time_budget : 1500000000ull)
+                                               : (nfirst ? time_budget : (time_budget < 2000000000ull ? time_budget : 2000000000ull));
+        if (sync_target > job->first) job->first = sync_target;
         uint64_t half_mem = 0;
         uint32_t half_warmed = 0;
         while (!wait_all && atomic_load(&job->running) > 0 && atomic_load(&job->attempted) < sync_target && !atomic_load(&job->stop) &&

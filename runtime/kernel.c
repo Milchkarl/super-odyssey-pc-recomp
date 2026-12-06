@@ -308,7 +308,7 @@ static void *thread_main(void *arg) {
     { char tn[16]; snprintf(tn, sizeof tn, "g%llu c%d p%d", (unsigned long long)t->id, t->gate, t->prio); prctl(PR_SET_NAME, tn); }
 #endif
     crash_handler_install();
-    if (guest_prio_high(t->prio)) plat_thread_guest_priority(true);
+    if (guest_prio_high(t->prio) || t == g_main_kthread) plat_thread_guest_priority(true);
     if (t == g_main_kthread) { extern void sampler_main_thread(void); sampler_main_thread(); }
     rt_set_fpcr(0);
     if (!setjmp(t->unwind)) {

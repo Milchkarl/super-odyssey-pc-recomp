@@ -1503,7 +1503,9 @@ static TexBackend *vk_tex_(NvnTexture *t, bool for_render) {
 // its first use (written since - the memory tracking, else its hash - uploads again). Not textures the size of the
 // render targets (drawn into, not from memory) and not depth; in play only small ones. ODYSSEY_TEX_PREFETCH=0: off;
 // =<ms>: the budget (3).
+_Atomic uint64_t g_last_prefetch_ns;
 void vk_tex_prefetch(void) {
+    atomic_store_explicit(&g_last_prefetch_ns, 0, memory_order_relaxed);
     static double budget_env = -2;
     if (budget_env == -2) { const char *e = getenv("ODYSSEY_TEX_PREFETCH"); budget_env = e ? atof(e) : -1.0; }
     if (budget_env == 0) return;
@@ -1562,7 +1564,9 @@ void vk_tex_prefetch(void) {
         done++;
         if ((SDL_GetTicksNS() - t0) / 1e6 >= budget) break;
     }
-    total_ns += SDL_GetTicksNS() - t0;
+    uint64_t elapsed = SDL_GetTicksNS() - t0;
+    atomic_store_explicit(&g_last_prefetch_ns, elapsed, memory_order_relaxed);
+    total_ns += elapsed;
     if (n < 64 && done == done_before) idle_inits = inits, idle_loading = loading;  // (the whole table seen: nothing to do)
     else idle_inits = ~0ull;
     static uint64_t logged;
