@@ -232,6 +232,7 @@ typedef struct {
     int grade_blowout;   // 0..100: very bright colours fade to white (0: off)
     int grade_flare;     // 0..100: the darkest shades deepened (0: off)
     int grade_bloom;     // 0..100: the game's glow, 50 = as the game
+    bool reduce_motion;  // disable smooth menu transitions and animated focus/slider easing
 } Settings;
 // The pipeline warm-up at start: Auto picks Long on PCs with 16 GB of memory or more
 enum { WARMUP_AUTO = 0, WARMUP_NORMAL = 1, WARMUP_LONG = 2, WARMUP_COUNT };
@@ -305,3 +306,11 @@ bool settings_mod_off(const char *id);
 void settings_set_mod_off(const char *id, bool off);
 // The anisotropy the game started with (the menu's value applies at the next start): 0 = the game's own
 int settings_aniso_at_start(void);
+// Clear start-of-run cached latches (called when leaving the pre-game Start Screen so edits made there take effect)
+void settings_reset_latched(void);
+// Capture the active session's restart-sensitive settings once the game boots; returns count of pending changes
+void settings_capture_boot_state(void);
+int settings_pending_restarts(char *summary, size_t cap);
+// Boot-time values for individual restart-only rows
+int settings_texture_detail_at_start(void);
+int settings_record_thread_at_start(void);

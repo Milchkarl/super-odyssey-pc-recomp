@@ -15,6 +15,7 @@
 #include "i18n.h"
 #include "osk.h"
 #include "theme.h"
+#include "ui_anim.h"
 extern "C" void menu_rec(const char *fmt, ...);  // (menu.mm: the menu recorder)
 
 extern "C" float renderer_picture_aspect(void);  // (runtime/nvn/vulkan/device.c)
@@ -34,9 +35,26 @@ static int g_dropdown_frame = -10;   // (the last frame a dropdown's list was op
 // (B / Esc closing a dropdown's list closes it before the menu looks: the menu leaves that B / Esc alone)
 bool opt_dropdown_recent(void) { return ImGui::GetFrameCount() - g_dropdown_frame <= 2; }
 static float g_slider_drag = -1;  // (row -> opt_int_slider: where the mouse holds the track, 0..1; -1 not dragged)
+static bool g_slider_reset;       // (row -> opt_*slider: Y or right-click resets slider to default)
 static std::string g_page, g_page_shown;  // this page's id, and the page g_desc_shown belongs to
 static bool g_next_disabled;
 void opt_disable_next(void) { g_next_disabled = true; }
+static bool g_next_restart;
+void opt_next_restart(void) { g_next_restart = true; }
+static char g_filter[96];
+void opt_set_filter(const char *query) { snprintf(g_filter, sizeof g_filter, "%s", query ? query : ""); }
+bool opt_filter_active(void) { return g_filter[0] != 0; }
+static bool contains_ci(const char *hay, const char *needle) {
+    if (!needle || !*needle) return true;
+    if (!hay || !*hay) return false;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return true;
+    }
+    return false;
+}
 static int g_indent;
 static bool g_focus_req, g_take_first;  // (opt_focus_first: requested / this page's first row takes it)
 void opt_focus_first(bool on) { g_focus_req = on; }
@@ -84,9 +102,7 @@ void opt_begin(const char *id, float scale) {
 }
 
 void opt_section(const char *title) {
-    std::string t = tr(title);
-    for (char &c : t) c = (char)toupper((unsigned char)c);
-    (void)t;
+    if (g_filter[0]) return;  // hide section headers during active search filtering
     std::string n = tr(title);  // (as written, centred between two hairlines)
     if (ImGui::GetCursorPosY() > ImGui::GetStyle().WindowPadding.y + 1) ImGui::Dummy(ImVec2(0, 10 * g_scale));
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -104,6 +120,24 @@ void opt_section(const char *title) {
 // Look (theme.h): a flat dark row, the label as written; selected / hovered: lighter, with a red bar on its left.
 static int row(const char *label_en, const std::string &value_en, bool changed, const char *desc_en, bool upper = false,
                bool arrows = false, bool repeat = false) {
+    // Active search filter: skip non-matching rows cleanly while consuming single-row flags.
+    if (g_filter[0]) {
+        const char *l_tr = tr(label_en);
+        const char *d_tr = desc_en ? tr(desc_en) : "";
+        if (!contains_ci(label_en, g_filter) && !contains_ci(l_tr, g_filter) &&
+            !contains_ci(desc_en, g_filter) && !contains_ci(d_tr, g_filter)) {
+            g_next_disabled = false;
+            g_next_restart = false;
+            g_row_toggle = -1;
+            g_row_chevron = false;
+            g_row_slider = -1;
+            g_slider_drag = -1;
+            g_slider_reset = false;
+            g_row_seg[0] = g_row_seg[1] = NULL;
+            g_row_note.clear();
+            return 0;
+        }
+    }
     ImGui::PushID(label_en);  // (the English one: the same row whatever the menu's language)
     // (the menu's language: runtime/ui/i18n.h - label, value and description as shown)
     const char *label = tr(label_en), *desc = tr(desc_en);
@@ -132,21 +166,25 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
     float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFontSize() * 1.9f;
     ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));  // (the row's own border shows the selection)
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+    ImGuiID row_id = ImGui::GetItemID();
     ImGui::PopStyleColor();
     if (g_take_first) {  // (opt_focus_first)
         g_take_first = false;
-        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        ImGui::SetFocusID(row_id, ImGui::GetCurrentWindow());
         ImGui::SetNavCursorVisible(true);
         ImGui::SetScrollY(0);  // (the page's top: its first section's heading stays in view)
     }
     bool off = g_next_disabled;  // (greyed out: still selectable, so its description shows, but it can't change)
     g_next_disabled = false;
+    bool restart_badge = g_next_restart;
+    g_next_restart = false;
     bool hov = ImGui::IsItemHovered(), foc = ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible;
     g_last_row_focused = ImGui::IsItemFocused();
-    if (g_last_row_focused) g_row_focus_id = ImGui::GetItemID();  // (opt_end's recorder: a row logs itself)
+    if (g_last_row_focused) g_row_focus_id = row_id;  // (opt_end's recorder: a row logs itself)
     bool blocked = ImGui::GetFrameCount() <= g_lr_block_until;
     int step = clicked && !off && !blocked ? 2 : 0;
     g_held = false;
+    g_slider_reset = false;
     if (foc && !off && !blocked) {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, repeat) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, repeat) ||
             ImGui::IsKeyPressed(ImGuiKey_LeftArrow, repeat))
@@ -164,7 +202,7 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
     if (foc)
         for (ImGuiKey k : {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickLeft,
                            ImGuiKey_GamepadLStickRight, ImGuiKey_LeftArrow, ImGuiKey_RightArrow})
-            ImGui::SetKeyOwner(k, ImGui::GetItemID());
+            ImGui::SetKeyOwner(k, row_id);
     if (foc) g_desc_focus = desc ? desc : "", g_title_focus = label;
     if (foc) {  // (diagnosis 2026-11-21: the menu opened on its last option on a Steam Deck - which row the cursor lands on)
         static std::string last;
@@ -177,10 +215,6 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
     if (g_desc_first.empty() && desc) g_desc_first = desc, g_title_first = label;
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    // The look (branch menu-odyssey-look): the label on a navy band on the left; the value in a red box on the right,
-    // with arrows inside its ends (a choice / stepper) or as an On | Off switch (a toggle); the selected row outlined in
-    // coin gold; a small gold corner on the band when the value isn't the default. Rows without a value (buttons) are
-    // one band across.
     int tog = g_row_toggle;  // (opt_toggle: 1 On, 0 Off; -1 not a toggle)
     g_row_toggle = -1;
     bool chev = g_row_chevron;  // (a dropdown: a chevron at the box's right end)
@@ -188,97 +222,131 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
     float sl = g_row_slider;  // (opt_int_slider: a track filled to the value, dragged with the mouse)
     g_row_slider = -1;
     g_slider_drag = -1;
+    if (sl >= 0 && !off && ((foc && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) ||
+                            (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Right)))) {
+        g_slider_reset = true;
+    }
     bool has_box = tog >= 0 || !value.empty();
-    float r = 5 * g_scale, pad = 18 * g_scale, fs = ImGui::GetFontSize(), gapx = 6 * g_scale;
+    float r = 6 * g_scale, pad = 18 * g_scale, fs = ImGui::GetFontSize(), gapx = 6 * g_scale;
     float split = has_box ? floorf(w * 0.54f) : w;  // (the band's width; the box takes the rest)
     bool lit = hov || foc;
+    float lit_t = ui_anim_float(row_id ^ 0x101u, lit ? 1.0f : 0.0f, 18.0f, lit ? 1.0f : 0.0f);
     ImVec2 b0(p.x + split + (has_box ? gapx : 0), p.y), b1(p.x + w, p.y + h);  // the value box
     float bw = b1.x - b0.x;
-    dl->AddRectFilled(p, ImVec2(p.x + split, p.y + h), theme_u32(lit ? kSurfaceHoverV : kSurfaceV), r);
-    if (changed && !off) {  // (not the default)
-        float t = fs * 0.42f;
-        dl->AddTriangleFilled(ImVec2(p.x + 1, p.y + 1), ImVec2(p.x + 1 + t, p.y + 1), ImVec2(p.x + 1, p.y + 1 + t), theme_u32(kTextV, 0.55f));
+    ImVec4 band_col = ui_lerp_col(kSurfaceV, kSurfaceHoverV, lit_t);
+    dl->AddRectFilled(p, ImVec2(p.x + split, p.y + h), theme_u32(band_col), r);
+    // Subtle Mario Red left indicator bar smoothly appearing on hovered/focused rows
+    if (lit_t > 0.02f && !off) {
+        float bar_h = (h - 10 * g_scale) * (0.4f + 0.6f * lit_t);
+        float by0 = p.y + (h - bar_h) * 0.5f;
+        dl->AddRectFilled(ImVec2(p.x + 2 * g_scale, by0), ImVec2(p.x + 5.5f * g_scale, by0 + bar_h),
+                          theme_u32(kAccentV, 0.9f * lit_t), 2 * g_scale);
+    }
+    if (changed && !off) {  // Odyssey Coin Gold non-default corner accent
+        float t = fs * 0.38f;
+        dl->AddTriangleFilled(ImVec2(p.x + 1, p.y + 1), ImVec2(p.x + 1 + t, p.y + 1), ImVec2(p.x + 1, p.y + 1 + t),
+                              theme_u32(kCoinV, 0.85f));
     }
     std::string t = label;
     if (upper)
         for (char &c : t) c = (char)toupper((unsigned char)c);
-    ImU32 label_col = off ? kTextOff : kText;  // (greyed out: clearly dim)
+    ImU32 label_col = off ? kTextOff : kText;
     ImFont *font = ImGui::GetFont();
-    // the label fitted into its band: drawn smaller where it doesn't fit (down to 70%), as before (owner 2026-11-16)
-    float lw = ImGui::CalcTextSize(t.c_str()).x, lroom = split - 2 * pad, ls = 1;
-    if (lw > lroom && lw > 0) {
+    float badge_w = 0;
+    const char *badge_txt = restart_badge ? tr("Restart") : NULL;
+    if (badge_txt) {
+        ImVec2 bsz = font->CalcTextSizeA(fs * 0.68f, FLT_MAX, 0, badge_txt);
+        badge_w = bsz.x + 14 * g_scale;
+        float bx1 = p.x + split - 10 * g_scale, bx0 = bx1 - badge_w;
+        float by0 = p.y + (h - (bsz.y + 6 * g_scale)) * 0.5f, by1 = by0 + bsz.y + 6 * g_scale;
+        dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), theme_u32(kRestartBgV, 0.9f), 4 * g_scale);
+        dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), theme_u32(kWarnV, 0.7f), 4 * g_scale, 0, fmaxf(1.0f, g_scale));
+        dl->AddText(font, fs * 0.68f, ImVec2(bx0 + 7 * g_scale, by0 + 3 * g_scale), theme_u32(kWarnV), badge_txt);
+        badge_w += 8 * g_scale;
+    }
+    float lw = ImGui::CalcTextSize(t.c_str()).x, lroom = split - 2 * pad - badge_w, ls = 1;
+    if (lw > lroom && lw > 0 && lroom > 0) {
         ls = fmaxf(0.7f, lroom / lw);
         static std::set<std::string> logged;
         if (logged.insert(t).second)
             LOG("[menu] fitted: \"%s\" (%.0f%%)%s\n", t.c_str(), ls * 100, lw * ls > lroom + 0.5f ? " - STILL OVERLAPS" : "");
     }
-    dl->PushClipRect(p, ImVec2(p.x + split - pad * 0.5f, p.y + h), true);
+    dl->PushClipRect(p, ImVec2(p.x + split - pad * 0.5f - badge_w, p.y + h), true);
     dl->AddText(font, fs * ls, ImVec2(p.x + pad, p.y + (h - fs * ls) * 0.5f), label_col, t.c_str());
     dl->PopClipRect();
-    if (tog >= 0) {  // On | Off: a segmented control - the chosen half lighter with a short red line under its word
+    ImVec4 box_col = ui_lerp_col(kBoxV, kBoxHotV, lit_t);
+    if (tog >= 0) {  // Animated gliding segmented switch: pill slides smoothly between On and Off
         float hw = bw * 0.5f;
         const char *names[2] = {tr("On"), tr("Off")};
-        if (g_row_seg[0]) names[0] = tr(g_row_seg[0]), names[1] = tr(g_row_seg[1]);  // (a two-choice row: its names)
+        if (g_row_seg[0]) names[0] = tr(g_row_seg[0]), names[1] = tr(g_row_seg[1]);
         g_row_seg[0] = g_row_seg[1] = NULL;
         dl->AddRectFilled(b0, b1, theme_u32(kSidebarV), r);
+        dl->AddRect(b0, b1, theme_u32(kRimV), r, 0, fmaxf(1.0f, g_scale));
+        float slide = ui_anim_float(row_id ^ 0x202u, tog == 1 ? 0.0f : 1.0f, 20.0f, tog == 1 ? 0.0f : 1.0f);
+        float px0 = b0.x + slide * hw, px1 = px0 + hw;
+        dl->AddRectFilled(ImVec2(px0 + 2 * g_scale, b0.y + 2 * g_scale), ImVec2(px1 - 2 * g_scale, b1.y - 2 * g_scale),
+                          theme_u32(off ? kSurfaceV : box_col), r - 1 * g_scale);
+        if (!off) {
+            float uw = hw * 0.52f, ly = b1.y - fmaxf(3, 4.5f * g_scale);
+            float lx0 = (px0 + px1 - uw) * 0.5f;
+            dl->AddRectFilled(ImVec2(lx0, ly), ImVec2(lx0 + uw, ly + fmaxf(2, 2.5f * g_scale)), theme_u32(kAccentV), 2 * g_scale);
+        }
         for (int k = 0; k < 2; k++) {
             ImVec2 a(b0.x + k * hw, b0.y), z(b0.x + (k + 1) * hw, b1.y);
             bool chosen = (k == 0) == (tog == 1);
-            if (chosen) dl->AddRectFilled(a, z, theme_u32(off ? kSurfaceV : lit ? kBoxHotV : kBoxV), r,
-                                          k == 0 ? ImDrawFlags_RoundCornersLeft : ImDrawFlags_RoundCornersRight);
             ImVec2 ts = ImGui::CalcTextSize(names[k]);
             float tx = (a.x + z.x - ts.x) * 0.5f, ty = p.y + (h - fs) * 0.5f;
-            dl->AddText(ImVec2(tx, ty), off ? kTextOff : chosen ? kText : theme_u32(kTextDimV, 0.55f), names[k]);
-            if (chosen && !off) {
-                float lw2 = fmaxf(ts.x, fs * 1.2f), ly = b1.y - fmaxf(3, 4 * g_scale);
-                float lx0 = (a.x + z.x - lw2) * 0.5f;
-                dl->AddRectFilled(ImVec2(lx0, ly), ImVec2(lx0 + lw2, ly + fmaxf(2, 2.5f * g_scale)), theme_u32(kGoldV), 2 * g_scale);
-            }
+            dl->AddText(ImVec2(tx, ty), off ? kTextOff : chosen ? kText : theme_u32(kTextDimV, 0.58f), names[k]);
         }
-        if (clicked && !off && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {  // (a click on the chosen half: nothing)
+        if (clicked && !off && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
             float mx = ImGui::GetIO().MousePos.x;
             if (mx >= b0.x && ((mx < b0.x + hw) == (tog == 1))) step = 0;
         }
-    } else if (has_box && sl >= 0) {  // a slider: the box a track, filled up to the value, a handle there, the value on it
-        dl->AddRectFilled(b0, b1, off ? theme_u32(kSurfaceV) : theme_u32(lit ? kBoxHotV : kBoxV), r);
-        float m = fs * 0.5f, x0 = b0.x + m, x1 = b1.x - m, f = fminf(fmaxf(sl, 0), 1), hx = x0 + (x1 - x0) * f;
-        float ty = p.y + h * 0.74f, th = fmaxf(3, 4 * g_scale);
+    } else if (has_box && sl >= 0) {  // Animated slider track with Mario Red fill and glowing thumb halo
+        dl->AddRectFilled(b0, b1, off ? theme_u32(kSurfaceV) : theme_u32(box_col), r);
+        float m = fs * 0.55f, x0 = b0.x + m, x1 = b1.x - m;
+        float target_f = fminf(fmaxf(sl, 0), 1);
+        float f = ImGui::IsItemActive() ? target_f : ui_anim_float(row_id ^ 0x303u, target_f, 22.0f, target_f);
+        float hx = x0 + (x1 - x0) * f;
+        float ty = p.y + h * 0.74f, th = fmaxf(3.5f, 4.5f * g_scale);
         dl->AddRectFilled(ImVec2(x0, ty - th * 0.5f), ImVec2(x1, ty + th * 0.5f), theme_u32(kSidebarV), th);
-        if (!off) dl->AddRectFilled(ImVec2(x0, ty - th * 0.5f), ImVec2(hx, ty + th * 0.5f), theme_u32(kGoldV, lit ? 1.0f : 0.85f), th);
-        dl->AddCircleFilled(ImVec2(hx, ty), fs * 0.32f, off ? kTextOff : kText);
+        if (!off) dl->AddRectFilled(ImVec2(x0, ty - th * 0.5f), ImVec2(hx, ty + th * 0.5f), theme_u32(kAccentV, 0.85f + 0.15f * lit_t), th);
+        float thumb_r = fs * (0.30f + 0.06f * lit_t);
+        if (!off && lit_t > 0.05f)
+            dl->AddCircleFilled(ImVec2(hx, ty), thumb_r + 4.5f * g_scale * lit_t, theme_u32(kAccentV, 0.25f * lit_t));
+        dl->AddCircleFilled(ImVec2(hx, ty), thumb_r, off ? kTextOff : kText);
+        dl->AddCircle(ImVec2(hx, ty), thumb_r, theme_u32(kSidebarV), 0, fmaxf(1, 1.5f * g_scale));
         ImVec2 vs = ImGui::CalcTextSize(value.c_str());
         float vx = (b0.x + b1.x - vs.x) * 0.5f, vy = p.y + h * 0.08f;
         dl->AddText(font, fs * 0.8f, ImVec2(vx + vs.x * 0.1f, vy), off ? kTextOff : kText, value.c_str());
-        dl->AddCircle(ImVec2(hx, ty), fs * 0.32f, theme_u32(kSidebarV), 0, fmaxf(1, 1.5f * g_scale));
-        // the mouse: held on the track, the value follows it (a press or a drag; the keys and the controller step)
         if (!off && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             float mx = ImGui::GetIO().MousePos.x, cx = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left].x;
             if (cx >= b0.x) g_slider_drag = fminf(fmaxf((mx - x0) / fmaxf(x1 - x0, 1), 0), 1);
         }
-        if (clicked && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) step = 0;  // (the mouse set it already)
+        if (clicked && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) step = 0;
     } else if (has_box) {
-        dl->AddRectFilled(b0, b1, off ? theme_u32(kSurfaceV) : theme_u32(lit ? kBoxHotV : kBoxV), r);  // (charcoal; red only for the arrows)
+        dl->AddRectFilled(b0, b1, off ? theme_u32(kSurfaceV) : theme_u32(box_col), r);
         float aw = fs * 0.36f, agap = fs * 0.5f, cy = p.y + h * 0.5f;
-        float inner = bw - (arrows ? 2 * (aw + agap * 1.4f) : agap * 2);  // (room for the value and its tag)
+        float inner = bw - (arrows ? 2 * (aw + agap * 1.4f) : agap * 2);
         float vw0 = ImGui::CalcTextSize(value.c_str()).x, vs = 1;
         const float tag_s = 0.78f;
         float tagw = tag ? ImGui::CalcTextSize(tag).x * tag_s + fs * 0.35f : 0;
-        if (tag && vw0 + tagw > inner) tag = NULL, tagw = 0;  // (no room: the value keeps its size)
+        if (tag && vw0 + tagw > inner) tag = NULL, tagw = 0;
         if (vw0 > inner && vw0 > 0) vs = fmaxf(0.7f, inner / vw0);
-        if (chev) {  // (a dropdown: the list opens with a click or A; left / right still step)
-            ImU32 ac = off ? kTextOff : theme_u32(kTextV, lit ? 0.95f : 0.7f);
+        if (chev) {
+            ImU32 ac = off ? kTextOff : theme_u32(kTextV, 0.7f + 0.25f * lit_t);
             float cx = b1.x - agap - aw;
             dl->AddTriangleFilled(ImVec2(cx - aw * 0.9f, cy - aw * 0.45f), ImVec2(cx + aw * 0.9f, cy - aw * 0.45f),
                                   ImVec2(cx, cy + aw * 0.6f), ac);
         }
         if (arrows) {
-            ImU32 ac = off ? kTextOff : theme_u32(kTextV, lit ? 0.95f : 0.7f);  // (the red accent)
+            ImU32 ac = off ? kTextOff : theme_u32(kTextV, 0.7f + 0.25f * lit_t);
             float lx = b0.x + agap, rx = b1.x - agap - aw;
             dl->AddTriangleFilled(ImVec2(lx, cy), ImVec2(lx + aw, cy - aw * 0.8f), ImVec2(lx + aw, cy + aw * 0.8f), ac);
             dl->AddTriangleFilled(ImVec2(rx + aw, cy), ImVec2(rx, cy - aw * 0.8f), ImVec2(rx, cy + aw * 0.8f), ac);
             if (clicked && !off && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
                 ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride)) {
-                float mx = ImGui::GetIO().MousePos.x;  // (the box's left quarter steps back, its right quarter on)
+                float mx = ImGui::GetIO().MousePos.x;
                 if (mx >= b0.x && mx < b0.x + bw * 0.25f) step = -1;
                 else if (mx > b1.x - bw * 0.25f) step = 1;
             }
@@ -286,17 +354,21 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         float tot = vw0 * vs + tagw * vs, vx = (b0.x + b1.x - tot) * 0.5f;
         dl->PushClipRect(ImVec2(b0.x + agap, b0.y), ImVec2(b1.x - agap, b1.y), true);
         dl->AddText(font, fs * vs, ImVec2(vx, p.y + (h - fs * vs) * 0.5f), off ? kTextOff : kText, value.c_str());
-        if (tag) {  // (after the value, on its baseline: smaller, a lighter red-white)
+        if (tag) {
             float ts = fs * vs * tag_s, tx = vx + vw0 * vs + fs * 0.35f * vs;
             dl->AddText(font, ts, ImVec2(tx, p.y + (h - fs * vs) * 0.5f + (fs * vs - ts) * 0.8f),
-                        off ? kTextOff : theme_u32(kTextV, 0.8f), tag);
+                        off ? kTextOff : theme_u32(kCoinV, 0.92f), tag);
         }
         dl->PopClipRect();
     }
-    if (foc) {  // the cursor: a thin white outline around the box (or the band, for a button)
-        float th = fmaxf(1, 1.5f * g_scale);
-        if (has_box) dl->AddRect(ImVec2(b0.x - 1, b0.y - 1), ImVec2(b1.x + 1, b1.y + 1), off ? theme_u32(kGoldV, 0.4f) : kGold, r + 1, 0, th);
-        else dl->AddRect(ImVec2(p.x - 1, p.y - 1), ImVec2(p.x + w + 1, p.y + h + 1), off ? theme_u32(kGoldV, 0.4f) : kGold, r + 1, 0, th);
+    if (foc) {  // Pulsing Switch-style Mario Red focus outline around the control
+        float pulse = ui_focus_pulse();
+        float th = fmaxf(1.5f, 2.0f * g_scale);
+        ImVec2 f0 = has_box ? ImVec2(b0.x - 1, b0.y - 1) : ImVec2(p.x - 1, p.y - 1);
+        ImVec2 f1 = has_box ? ImVec2(b1.x + 1, b1.y + 1) : ImVec2(p.x + w + 1, p.y + h + 1);
+        if (!off) dl->AddRect(ImVec2(f0.x - 2 * g_scale, f0.y - 2 * g_scale), ImVec2(f1.x + 2 * g_scale, f1.y + 2 * g_scale),
+                              theme_u32(kAccentV, 0.28f * pulse), r + 2.5f * g_scale, 0, th * 1.4f);
+        dl->AddRect(f0, f1, off ? theme_u32(kGoldV, 0.4f) : theme_u32(kGoldV, pulse), r + 1, 0, th);
     }
     g_row_min = p, g_row_max = ImVec2(p.x + w, p.y + h);  // (the row's rectangle: a dropdown opens under it)
     ImGui::Dummy(ImVec2(w, 4 * g_scale));  // (a gap between rows: their boxes read as separate, owner 2026-11-23)
@@ -331,9 +403,11 @@ static int dropdown_list(const char *label, int cur, const char *const *names, i
     // (each choice a small rounded box with a gap under it, as the rows are; owner 2026-11-23: better spacing)
     float rowh = (r1.y - r0.y) * 0.85f, pad = 6 * g_scale, gap = 4 * g_scale, igap = 3 * g_scale;
     float avail_h = ImGui::GetIO().DisplaySize.y - r1.y - gap - 48 * g_scale;  // (above the hint bar)
-    float list_h = fminf((rowh + igap) * n - igap + 2 * pad, fmaxf(avail_h, (rowh + igap) * 4 + 2 * pad));
+    float want_h = (rowh + igap) * n - igap + 2 * pad;
     bool above = avail_h < rowh * fminf((float)n, 4.0f);  // (no room below: it opens upward)
-    ImGui::SetNextWindowPos(above ? ImVec2(bx, r0.y - list_h - gap) : ImVec2(bx, r1.y + gap));
+    float max_h = above ? fmaxf(rowh + 2 * pad, r0.y - gap - 12 * g_scale) : fmaxf(avail_h, rowh + 2 * pad);
+    float list_h = fminf(want_h, max_h);
+    ImGui::SetNextWindowPos(above ? ImVec2(bx, fmaxf(8 * g_scale, r0.y - list_h - gap)) : ImVec2(bx, r1.y + gap));
     ImGui::SetNextWindowSize(ImVec2(bw, list_h));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, theme_u32(kBoxV));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 40));
@@ -460,7 +534,7 @@ bool opt_choice_avail(const char *label, int *v, const char *const *names, int n
 }
 
 bool opt_slider(const char *label, float *v, float lo, float hi, float step, float def, const char *fmt, const char *desc) {
-    // (a slider, as every number row: the mouse drags the track, left / right step, A resets)
+    // Mouse drags the track, left / right step, Y / right-click resets to default (A / Enter does NOT wipe the value).
     char buf[32];
     snprintf(buf, sizeof buf, fmt, *v);
     g_row_slider = hi > lo ? (*v - lo) / (hi - lo) : 0;
@@ -468,7 +542,7 @@ bool opt_slider(const char *label, float *v, float lo, float hi, float step, flo
     float n = *v;
     if (g_slider_drag >= 0) n = lo + roundf(g_slider_drag * (hi - lo) / step) * step;
     else if (s == 1 || s == -1) n = roundf(*v / step) * step + s * step;
-    else if (s == 2) n = def;
+    else if (g_slider_reset) { n = def; ui_toast_push(tr("Reset to default")); }
     n = n < lo ? lo : n > hi ? hi : n;
     if (fabsf(n - *v) < step * 0.01f) return false;
     *v = n;
@@ -477,7 +551,7 @@ bool opt_slider(const char *label, float *v, float lo, float hi, float step, flo
 
 bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const char *fmt, const char *desc,
              const char *lo_name) {
-    // (a slider, as every number row: lo_name, when given, is shown at the lowest value)
+    // Mouse drags the track, left / right step, Y / right-click resets to default.
     char buf[48];
     if (lo_name && *v == lo) snprintf(buf, sizeof buf, "%s", lo_name);
     else snprintf(buf, sizeof buf, fmt, *v);
@@ -486,7 +560,7 @@ bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const
     int n = *v;
     if (g_slider_drag >= 0) n = lo + (int)lroundf(g_slider_drag * (hi - lo) / step) * step;
     else if (s == 1 || s == -1) n = *v + s * step * (g_held && hi - lo > 40 * step ? 10 : 1);
-    else if (s == 2) n = def;
+    else if (g_slider_reset) { n = def; ui_toast_push(tr("Reset to default")); }
     n = n < lo ? lo : n > hi ? hi : n;
     if (n == *v) return false;
     *v = n;
@@ -499,12 +573,13 @@ bool opt_int_slider(const char *label, int *v, int lo, int hi, int step, int def
     g_row_slider = hi > lo ? (float)(*v - lo) / (float)(hi - lo) : 0;
     int s = row(label, buf, *v != def, desc, false, false, true);
     int n = *v;
-    if (g_slider_drag >= 0) {  // (the mouse on the track: the nearest step there)
+    if (g_slider_drag >= 0) {
         n = lo + (int)lroundf(g_slider_drag * (hi - lo) / step) * step;
     } else if (s == 1 || s == -1) {
         n = *v + s * step * (g_held && hi - lo > 40 * step ? 10 : 1);
-    } else if (s == 2) {  // (A on a controller: back to the default)
+    } else if (g_slider_reset) {
         n = def;
+        ui_toast_push(tr("Reset to default"));
     }
     n = n < lo ? lo : n > hi ? hi : n;
     if (n == *v) return false;
@@ -601,20 +676,22 @@ void opt_end(void) {
         float ox0 = x0, ox1 = x1;
         x0 = ox0 + (ox1 - ox0 - pw) * 0.5f, x1 = x0 + pw;
         if (menu_live_picture(x0, y, x1, y + ph)) {
-            dl->AddRect(ImVec2(x0 - 1, y - 1), ImVec2(x1 + 1, y + ph + 1), theme_u32(kSidebarV), r, 0, fmaxf(2, 3 * g_scale));
-            float lp = 8 * g_scale;  // (no "Live picture" label on it: the picture speaks for itself - owner 2026-11-21)
-            char fps[32];
-            snprintf(fps, sizeof fps, "%.0f fps", ImGui::GetIO().Framerate);
-            ImVec2 fsz = ImGui::CalcTextSize(fps);
-            dl->AddRectFilled(ImVec2(x1 - fsz.x - 2 * lp, y + ph - fsz.y - lp), ImVec2(x1, y + ph), theme_u32(kSidebarV, 0.85f), r,
+            dl->AddRect(ImVec2(x0 - 1, y - 1), ImVec2(x1 + 1, y + ph + 1), theme_u32(kRimV, 0.22f), r, 0, fmaxf(1.5f, 2 * g_scale));
+            float lp = 10 * g_scale;
+            extern void menu_live_status_text(char *out, size_t cap, float fps);
+            char pill[96];
+            menu_live_status_text(pill, sizeof pill, ImGui::GetIO().Framerate);
+            ImVec2 fsz = ImGui::CalcTextSize(pill);
+            dl->AddRectFilled(ImVec2(x1 - fsz.x - 2 * lp, y + ph - fsz.y - lp), ImVec2(x1, y + ph), theme_u32(kPanelV, 0.84f), r,
                               ImDrawFlags_RoundCornersTopLeft | ImDrawFlags_RoundCornersBottomRight);
-            dl->AddText(ImVec2(x1 - fsz.x - lp, y + ph - fsz.y - lp * 0.5f), kText, fps);
+            dl->AddText(ImVec2(x1 - fsz.x - lp, y + ph - fsz.y - lp * 0.5f), kText, pill);
             y += ph + 14 * g_scale;
         }
         x0 = ox0, x1 = ox1;  // (the card: the pane's whole width)
     }
-    // the card: the option's name, a hairline, what it does
+    // the card: the option's name, a hairline, what it does, with subtle 1px elevated rim
     dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, p.y + avail.y), theme_u32(kSidebarV), r);
+    dl->AddRect(ImVec2(x0, y), ImVec2(x1, p.y + avail.y), theme_u32(kRimV), r, 0, fmaxf(1.0f, g_scale));
     ImGui::SetCursorScreenPos(ImVec2(x0, y));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20 * g_scale, 14 * g_scale));
     ImGui::BeginChild("##desc", ImVec2(x1 - x0, p.y + avail.y - y), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoNav);

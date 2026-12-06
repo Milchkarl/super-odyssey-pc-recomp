@@ -194,33 +194,33 @@ static void settings_low_end(bool note) {
     LOG("[settings] low-end PC (%s): %s\n", pc, what);
 #endif
 }
+static int g_game_dynres_latched = -1;
 bool settings_game_dynres(void) {
-    static int v = -1;
-    if (v < 0) {
+    if (g_game_dynres_latched < 0) {
         const char *e = getenv("ODYSSEY_GAME_DYNRES");
-        v = e && *e ? atoi(e) != 0 : g_settings.game_dynres;
+        g_game_dynres_latched = e && *e ? atoi(e) != 0 : g_settings.game_dynres;
     }
-    return v;
+    return g_game_dynres_latched != 0;
 }
 // Online multiplayer (SMOO-Plus): the console's network - the setting, or ODYSSEY_ONLINE=0 / 1 for one run (read once).
 // Vanilla is off: nn::nifm says the network is unavailable, so the game's online features carry on offline
 // (hle/nifm.c). bsd:u, bsd:s and sfdnsres are the socket and resolver services themselves and serve whatever the game asks
 // them for, as on the console. It is also what lets a known code mod run (runtime/mods.c: MOD_CODE_NEEDS_ONLINE).
+static int g_online_latched = -1;
 bool settings_online(void) {
-    static int v = -1;
-    if (v < 0) {
+    if (g_online_latched < 0) {
         const char *e = getenv("ODYSSEY_ONLINE");
-        v = e && *e ? atoi(e) != 0 : g_settings.online;
+        g_online_latched = e && *e ? atoi(e) != 0 : g_settings.online;
     }
-    return v;
+    return g_online_latched != 0;
 }
+static int g_handheld_latched = -1;
 bool settings_handheld(void) {
-    static int h = -1;
-    if (h < 0) {
+    if (g_handheld_latched < 0) {
         const char *e = getenv("ODYSSEY_HANDHELD");
-        h = e && *e ? atoi(e) != 0 : g_settings.console_mode == CONSOLE_HANDHELD;
+        g_handheld_latched = e && *e ? atoi(e) != 0 : g_settings.console_mode == CONSOLE_HANDHELD;
     }
-    return h;
+    return g_handheld_latched != 0;
 }
 // Cut: the first k bytes of s, a character whole at the end and nothing after it (its UTF-8 sequence: a lead byte and
 // its continuation bytes), k <= cap. Copies them to out (cap + 1 bytes) and returns k.
@@ -313,6 +313,71 @@ int settings_aniso_at_start(void) {
         if (g_aniso_start != 2 && g_aniso_start != 4 && g_aniso_start != 8 && g_aniso_start != 16) g_aniso_start = 0;
     }
     return g_aniso_start;
+}
+
+static bool g_boot_captured;
+static Settings g_boot_settings;
+
+void settings_reset_latched(void) {
+    g_aniso_start = -1;
+    g_game_dynres_latched = -1;
+    g_online_latched = -1;
+    g_handheld_latched = -1;
+    g_player_name_read = false;
+    g_boot_captured = false;
+}
+
+void settings_capture_boot_state(void) {
+    if (g_boot_captured) return;
+    g_boot_settings = g_settings;
+    g_boot_captured = true;
+}
+
+int settings_texture_detail_at_start(void) {
+    if (!g_boot_captured) return g_settings.texture_detail;
+    return g_boot_settings.texture_detail;
+}
+
+int settings_record_thread_at_start(void) {
+    if (!g_boot_captured) return g_settings.record_thread;
+    return g_boot_settings.record_thread;
+}
+
+int settings_pending_restarts(char *summary, size_t cap) {
+    if (summary && cap) summary[0] = 0;
+    if (!g_boot_captured) return 0;
+    int count = 0;
+    size_t pos = 0;
+    const Settings *b = &g_boot_settings;
+    const Settings *c = &g_settings;
+#define CHECK_PEND(cond, label) do { \
+        if (cond) { \
+            count++; \
+            if (summary && cap && pos + 2 < cap) \
+                pos += (size_t)snprintf(summary + pos, cap - pos, "%s%s", pos ? ", " : "", label); \
+        } \
+    } while (0)
+    CHECK_PEND(strcmp(b->gpu, c->gpu) != 0, "Graphics card");
+    CHECK_PEND(b->aniso != c->aniso, "Anisotropic filtering");
+    CHECK_PEND(b->texture_detail != c->texture_detail, "Texture detail");
+    CHECK_PEND(b->console_mode != c->console_mode, "Console mode");
+    CHECK_PEND(b->game_dynres != c->game_dynres, "Dynamic resolution");
+    CHECK_PEND(b->memory != c->memory, "Memory use");
+    CHECK_PEND(b->low_gpu_memory != c->low_gpu_memory, "Low GPU memory mode");
+    CHECK_PEND(b->record_thread != c->record_thread, "Multithreaded rendering");
+    CHECK_PEND(b->low_latency != c->low_latency, "Low latency");
+    CHECK_PEND((b->frame_gen == FG_DLSS) != (c->frame_gen == FG_DLSS), "DLSS frame generation");
+    CHECK_PEND(b->audio_output != c->audio_output, "Audio output");
+    CHECK_PEND(b->language != c->language, "Language");
+    CHECK_PEND(b->menu_language != c->menu_language, "Menu language");
+    CHECK_PEND(b->online != c->online, "Online multiplayer");
+    CHECK_PEND(strcmp(b->player_name, c->player_name) != 0, "Player name");
+    CHECK_PEND(b->amiibo != c->amiibo, "amiibo");
+    CHECK_PEND(b->skip_intro != c->skip_intro, "Skip start-up screen");
+    CHECK_PEND(b->switch2 != c->switch2, "Switch 2 controllers");
+    CHECK_PEND(b->warmup != c->warmup, "Warm-up at start");
+#undef CHECK_PEND
+    return count;
 }
 
 // The game's own text languages: its RomFS carries these per region (regionUS/USen|USes|USfr, regionEU/EUen|EUes|...,
@@ -633,6 +698,7 @@ void settings_load(void) {
         else if (!strcmp(key, "online")) g_settings.online = atoi(val) != 0;
         else if (!strcmp(key, "check_updates")) g_settings.check_updates = atoi(val) != 0;
         else if (!strcmp(key, "config_at_start")) g_settings.config_at_start = atoi(val) != 0;
+        else if (!strcmp(key, "reduce_motion")) g_settings.reduce_motion = atoi(val) != 0;
         else if (!strcmp(key, "mouse_camera")) g_settings.mouse_camera = atoi(val) != 0;
         else if (!strcmp(key, "mouse_menus")) g_settings.mouse_menus = atoi(val) != 0;
         else if (!strcmp(key, "mouse_sensitivity")) {
@@ -817,6 +883,7 @@ void settings_save(void) {
     fprintf(f, "online = %d\n", g_settings.online);
     fprintf(f, "check_updates = %d\n", g_settings.check_updates);
     fprintf(f, "config_at_start = %d\n", g_settings.config_at_start);
+    fprintf(f, "reduce_motion = %d\n", g_settings.reduce_motion);
     fprintf(f, "mouse_camera = %d\n", g_settings.mouse_camera);
     fprintf(f, "mouse_menus = %d\n", g_settings.mouse_menus);
     fprintf(f, "mouse_sensitivity = %d\n", g_settings.mouse_sensitivity);
@@ -944,7 +1011,7 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     KEEP(motion_shake_threshold); KEEP(mouse_camera); KEEP(mouse_menus); KEEP(mouse_sensitivity);
     KEEP(mouse_sensitivity_y); KEEP(mouse_invert_x); KEEP(mouse_invert_y); KEEP(stick_camera_x); KEEP(stick_camera_y);
     KEEP(stick_camera_invert_x); KEEP(stick_camera_invert_y); KEEP(prompts); KEEP(language); KEEP(menu_language);
-    KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(check_updates); KEEP(discord_presence);
+    KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(check_updates); KEEP(discord_presence);
     KEEP(online);
 #undef KEEP
     memcpy(g_settings.gpu, keep.gpu, sizeof keep.gpu);

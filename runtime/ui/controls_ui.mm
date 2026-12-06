@@ -55,9 +55,9 @@ extern "C" void controls_actions_draw(void) {
         if (rdev >= BIND_DEV_ACT_PAD && rslot >= 0) {
             int pv = *bind_action_pad(rslot), kv = *bind_action_key(rslot);
             const char *now = rdev == BIND_DEV_ACT_PAD ? (pv >= 0 ? bind_pad_label(pv, fam) : tr("None")) : (kv > 0 ? bind_key_label(kv) : tr("None"));
-            if (kind == 1) snprintf(msg, sizeof msg, tr("%s is now %s."), tr(bind_action_name(rslot)), now), settings_save();
-            else if (kind == 3) snprintf(msg, sizeof msg, tr("Cancelled: %s unchanged."), tr(bind_action_name(rslot)));
-            else if (kind == 4) snprintf(msg, sizeof msg, tr("Nothing pressed: %s unchanged."), tr(bind_action_name(rslot)));
+            if (kind == 1) snprintf(msg, sizeof msg, tr_fmt("%s is now %s."), tr(bind_action_name(rslot)), now), settings_save();
+            else if (kind == 3) snprintf(msg, sizeof msg, tr_fmt("Cancelled: %s unchanged."), tr(bind_action_name(rslot)));
+            else if (kind == 4) snprintf(msg, sizeof msg, tr_fmt("Nothing pressed: %s unchanged."), tr(bind_action_name(rslot)));
         }
     }
     if (msg[0]) ImGui::TextColored(kAccentSoftV, "%s", msg);
@@ -98,8 +98,8 @@ extern "C" void controls_bindings_draw(float scale) {
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     const char *pad_name = SDL_GetGamepadNameForID(input_primary_id());
     char line[200];
-    if (n > 0) snprintf(line, sizeof line, tr("Controller: %s  (%s button names)"), pad_name ? pad_name : tr("connected"), fam_name[fam % 3]);
-    else snprintf(line, sizeof line, tr("No controller connected  (%s button names shown)"), fam_name[fam % 3]);
+    if (n > 0) snprintf(line, sizeof line, tr_fmt("Controller: %s  (%s button names)"), pad_name ? pad_name : tr("connected"), fam_name[fam % 3]);
+    else snprintf(line, sizeof line, tr_fmt("No controller connected  (%s button names shown)"), fam_name[fam % 3]);
     SDL_free(ids);
     ImGui::TextUnformatted(line);
     {
@@ -146,12 +146,12 @@ extern "C" void controls_bindings_draw(float scale) {
         seen_serial = serial;
         const char *now = rslot < 0 ? "" : rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rslot], fam) : bind_key_label(g_bind_key[rslot]);
         if (kind == 5) snprintf(msg, sizeof msg, "%s", tr(rdev == BIND_DEV_PAD ? "Controller bindings reset to the defaults." : "Keyboard bindings reset to the defaults."));
-        else if (kind == 1) snprintf(msg, sizeof msg, tr("%s is now %s."), bind_input_name(rslot), now);
+        else if (kind == 1) snprintf(msg, sizeof msg, tr_fmt("%s is now %s."), bind_input_name(rslot), now);
         else if (kind == 2)
-            snprintf(msg, sizeof msg, tr("%s is now %s; %s moved to %s (swapped)."), bind_input_name(rslot), now,
+            snprintf(msg, sizeof msg, tr_fmt("%s is now %s; %s moved to %s (swapped)."), bind_input_name(rslot), now,
                      bind_input_name(rother), rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rother], fam) : bind_key_label(g_bind_key[rother]));
-        else if (kind == 3) snprintf(msg, sizeof msg, tr("Cancelled: %s unchanged."), bind_input_name(rslot));
-        else if (kind == 4) snprintf(msg, sizeof msg, tr("Nothing pressed: %s unchanged."), bind_input_name(rslot));
+        else if (kind == 3) snprintf(msg, sizeof msg, tr_fmt("Cancelled: %s unchanged."), bind_input_name(rslot));
+        else if (kind == 4) snprintf(msg, sizeof msg, tr_fmt("Nothing pressed: %s unchanged."), bind_input_name(rslot));
         if (kind == 1 || kind == 2 || kind == 5) settings_save();
     }
     if (msg[0]) ImGui::TextColored(kAccentSoftV, "%s", msg);

@@ -29,8 +29,12 @@
 #include "imgui.h"
 #include "imgui_internal.h"  // (SetFocusID, NavCursorVisible: the start page's cursor)
 #include "theme.h"
+#include "ui_anim.h"
+#include "option_rows.h"
 #include "i18n.h"
 #include "backdrop.h"
+extern bool ui_text_busy(void);
+extern "C" void menu_sync_configure_window(void *win);
 
 #ifdef __APPLE__
 #import <Metal/Metal.h>
@@ -1174,8 +1178,9 @@ static void config_page(float scale, ImFont *font, ImFont *big) {
         ImGui::BeginGroup();
         menu_hint_bar(scale, 1);
         ImGui::EndGroup();
-        // B / Esc: in a page, back to the sidebar; on the sidebar, back to Home
-        if (!any_popup && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+        // B / Esc: in a page, back to the sidebar; on the sidebar, back to Home (ignore when closing dropdown or text)
+        if (!any_popup && !opt_dropdown_recent() && !ui_text_busy() &&
+            (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
             if (!menu_sidebar_focused() && ImGui::GetCurrentContext()->NavCursorVisible) menu_focus_sidebar();
             else if (!g_configure) { g_cfg_settings = false; g_cfg_focus = 2; }
         }
@@ -1185,6 +1190,7 @@ static void config_page(float scale, ImFont *font, ImFont *big) {
         updater_status(&us);
         if (us.state != UPD_DOWNLOADING) g_config_result = 1;
     }
+    ui_toast_draw(scale);
     ImGui::PopFont();
     ImGui::End();
 }
@@ -1247,6 +1253,9 @@ bool config_run(void) {
     // file, so the default - shown - always won and unticking it did nothing, on every platform: issue #74, owner's
     // Steam Deck 2026-11-16)
     settings_load();
+    // Snapshot Vulkan / SDL-init settings at Start Screen entry so changing any of them before Play
+    // cleanly re-execs with ODYSSEY_NO_CONFIG=1 instead of silently ignoring them until the next launch.
+    Settings cfg_start_snap = g_settings;
     const char *force = getenv("ODYSSEY_CONFIG");  // (1: shown even when turned off; 0: never)
 #ifndef __APPLE__
     bool prep_due = vk_prepare_due();  // (shown for that even when the page is turned off: no window of its own)
@@ -1316,6 +1325,7 @@ bool config_run(void) {
             }
         }
         menu_apply_window_requests(w);
+        menu_sync_configure_window(w);
         {   // the display's refresh for Frame rate: Match display (the game's renderer keeps it current later)
             SDL_DisplayID d = SDL_GetDisplayForWindow(w);
             const SDL_DisplayMode *m = d ? SDL_GetCurrentDisplayMode(d) : NULL;
@@ -1397,12 +1407,27 @@ bool config_run(void) {
     g_config = false;
     menu_setup_mode(false);
     settings_save();
+    // Clear any cached start-of-run latches (aniso, handheld, online, player_name, game_dynres) that were
+    // read while rendering Settings on the Start Screen so edits made before Play take effect immediately.
+    settings_reset_latched();
     if (result == 1) {
         UpdStatus us;
         updater_status(&us);
         if (us.state == UPD_READY) {
             LOG("[config] update installed — restarting into the new version\n");
             updater_restart();
+        }
+        bool init_changed =
+            strcmp(cfg_start_snap.gpu, g_settings.gpu) != 0 ||
+            cfg_start_snap.low_latency != g_settings.low_latency ||
+            (cfg_start_snap.frame_gen == FG_DLSS) != (g_settings.frame_gen == FG_DLSS) ||
+            cfg_start_snap.low_gpu_memory != g_settings.low_gpu_memory ||
+            cfg_start_snap.record_thread != g_settings.record_thread ||
+            cfg_start_snap.menu_language != g_settings.menu_language ||
+            cfg_start_snap.switch2 != g_settings.switch2;
+        if (init_changed && !shot) {
+            LOG("[config] start-up setting changed on Start Screen — restarting straight into the game\n");
+            g_prepared_here = true;
         }
     }
     LOG("[config] %s\n", result == 1 ? "play" : "exit");
@@ -1471,13 +1496,13 @@ void setup_draw(float scale, void *font_v, void *font_big_v) {
         float h = 14 * scale;
         ImDrawList *dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(p, ImVec2(p.x + colw, p.y + h), theme_u32(kSurfaceV), 4 * scale);
-        dl->AddRectFilled(p, ImVec2(p.x + colw * fminf(fmaxf(f, 0), 1), p.y + h), theme_u32(kTextV, 0.85f), 4 * scale);
+        dl->AddRectFilled(p, ImVec2(p.x + colw * fminf(fmaxf(f, 0), 1), p.y + h), theme_u32(kAccentV), 4 * scale);
         ImGui::Dummy(ImVec2(colw, h));
         ImGui::Dummy(ImVec2(0, 8 * scale));
         char line[240];
         double secs = (double)(plat_now_ns() - g_t0) / 1e9;
         int left = f > 0.04f ? (int)ceil(secs * (1 - f) / f / 60) : 0;
-        if (left > 0) snprintf(line, sizeof line, tr("%s   %.0f%%   about %d min left"), tr(step.c_str()), f * 100, left);
+        if (left > 0) snprintf(line, sizeof line, tr_fmt("%s   %.0f%%   about %d min left"), tr(step.c_str()), f * 100, left);
         else snprintf(line, sizeof line, "%s   %.0f%%", tr(step.c_str()), f * 100);
         ImGui::TextUnformatted(line);
         ImGui::Dummy(ImVec2(0, 18 * scale));
@@ -1740,6 +1765,7 @@ extern "C" void configure_run(void) {
                 if (!input_motion_only_event(&e)) menu_handle_event(&e);
             }
         }
+        menu_sync_configure_window(w);
         {   // the display's refresh for Frame rate: Match display
             SDL_DisplayID d = SDL_GetDisplayForWindow(w);
             const SDL_DisplayMode *m = d ? SDL_GetCurrentDisplayMode(d) : NULL;
