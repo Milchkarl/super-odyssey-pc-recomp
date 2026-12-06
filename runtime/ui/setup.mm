@@ -1052,7 +1052,8 @@ static bool g_restore_auto;      // (tests: Restore pressed)
 static char g_restore_note[640];  // the line after a reset, under the buttons
 static void restore_dialog(float scale) {
     if (!g_restore_dialog) return;
-    const char *title = "Restore defaults?###restore-defaults";
+    char title[128];
+    snprintf(title, sizeof title, "%s###restore-defaults", tr("Restore defaults?"));
     if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(fminf(ImGui::GetIO().DisplaySize.x * 0.9f, 900 * scale), 0), ImGuiCond_Always);
@@ -1108,7 +1109,7 @@ static void config_page(float scale, ImFont *font, ImFont *big) {
         theme_logo(ImGui::GetWindowDrawList(), ImVec2(lp.x, lp.y + lh * 0.5f - sz * 0.55f), sz, IM_COL32(59, 196, 90, 255), 0);
         ImGui::Dummy(ImVec2(sz, lh));
         ImGui::SameLine(0, lh * 0.4f);
-        ImGui::TextUnformatted(g_configure ? "Super Odyssey Configuration" : g_cfg_settings ? tr("Settings") : "Super Odyssey PC Recomp");
+        ImGui::TextUnformatted(g_configure ? tr("Super Odyssey Configuration") : g_cfg_settings ? tr("Settings") : "Super Odyssey PC Recomp");
     }
     ImGui::PopFont();
     ImGui::SameLine(0, 14 * scale);
@@ -1739,7 +1740,7 @@ extern "C" void configure_run(void) {
     LOG("[configure] the configuration program (%s)\n", settings_current_file());
     ui_window_init();
     SDL_Window *w = ui_window();
-    SDL_SetWindowTitle(w, "Super Odyssey Configuration");
+    SDL_SetWindowTitle(w, tr("Super Odyssey Configuration"));
     g_config_result = 0;
     g_config = true;
     g_cfg_settings = true, g_cfg_focus = 0;

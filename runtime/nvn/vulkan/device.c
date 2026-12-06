@@ -22,6 +22,7 @@
 #include "../../ui/events.h"
 #include "../../diagnostics.h"
 #include "../../updater.h"
+#include "../../hle/dualsense_haptics.h"
 #include "dlss_probe.h"
 #include "xess_sdk.h"
 #include "fsr3_sdk.h"
@@ -2642,6 +2643,9 @@ void vk_exec_init(void);
 // exit() from any thread: let the GPU finish, keep the pipeline cache, then end the process without the DLL
 // teardown (driver / validation-layer threads can stall it for minutes while the game's threads still run).
 static void quick_exit_handler(void) {
+#ifdef _WIN32
+    input_haptics_shutdown();
+#endif
     static int trace = -1;
     if (trace < 0) trace = getenv("ODYSSEY_VK_TRACE") != NULL;
     { extern void sampler_flush(void); sampler_flush(); }  // (a sampling session still going: written out)
