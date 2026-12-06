@@ -58,9 +58,11 @@ uint64_t hle_register(const char *name, HostFn fn) {
     return HLE_BASE + 16ull * hle_count++;
 }
 
+static void dcache_invalidate(uint64_t addr);
 void hle_override(uint64_t addr, HostFn fn, const char *name) {
     // A reboot registers the same hooks again: replace the entry, don't append one (the table outlives a reboot because
     // its callers register once per process - "Restart game" would lose their hooks if it were reset).
+    dcache_invalidate(addr);
     for (int i = 0; i < override_count; i++)
         if (overrides[i].addr == addr) {
             overrides[i].fn = fn;
@@ -191,6 +193,10 @@ GuestFn dispatch_lookup(uint64_t addr) {
 // Small direct-mapped cache in front of the binary search
 #define DCACHE 4096
 static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+static void dcache_invalidate(uint64_t addr) {
+    unsigned h = (unsigned)(addr >> 2) & (DCACHE - 1);
+    if (dcache[h].addr == addr) dcache[h].addr = 0;
+}
 
 // The HLE function at a fake address (debug output), NULL if none
 const char *hle_slot_name(uint64_t addr) {
@@ -303,7 +309,12 @@ static GuestFn dispatch_slow(Cpu *c) {
         }
     }
     for (int i = 0; i < override_count; i++)
-        if (overrides[i].addr == pc) return overrides[i].fn;
+        if (overrides[i].addr == pc) {
+            unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
+            dcache[h].addr = pc;
+            dcache[h].fn = overrides[i].fn;
+            return overrides[i].fn;
+        }
     // A code mod's trampolines, for a pc inside its own .text (the words there differ from the image's) and before the
     // generated table, whose functions there are the zeros the pool was: one its own, as any other, goes on to the table.
     static const RtTrampSites tramp = {tramp_site, codemod_site_orig_word};

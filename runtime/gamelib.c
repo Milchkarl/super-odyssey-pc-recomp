@@ -86,7 +86,10 @@ const char *gamelib_id(void) {
 // GAMELIB_ID is the first of a pair: any real change of the sources makes a new id and the pair no longer applies.
 static bool id_same(const char *id) {
     if (!strcmp(id, gamelib_id())) return true;
-    static const char *const same_as[][2] = {{"a1d43d90ca7ce979", "038563a1c29f433d"}};
+    static const char *const same_as[][2] = {
+        {"a1d43d90ca7ce979", "038563a1c29f433d"},
+        {"3160f96268ec0856", "6e6e0ffe70f50a18"},  // ABI-identical gen.py snapshot & __restrict__ update
+    };
     size_t base = strlen(GAMELIB_ID);
     for (size_t i = 0; i < sizeof same_as / sizeof same_as[0]; i++) {
         size_t n = strlen(same_as[i][1]);
@@ -235,7 +238,7 @@ static const GameLibTables *open_lib(const char *path, bool modded) {
     if (!h) { snprintf(g_error, sizeof g_error, "can't load %s (error %lu)", path, GetLastError()); return NULL; }
     GameLibEntry entry = (GameLibEntry)(void *)GetProcAddress(h, GAMELIB_ENTRY);
 #else
-    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
     if (!h) { snprintf(g_error, sizeof g_error, "%s", dlerror()); return NULL; }
     GameLibEntry entry = (GameLibEntry)dlsym(h, GAMELIB_ENTRY);
 #endif

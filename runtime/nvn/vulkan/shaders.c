@@ -49,7 +49,7 @@ uint64_t vk_spirv_source_key(const char *src, int stage) {
 #include <windows.h>
 #endif
 #define PACK_PATH "cache/shaders.pack"
-#define PACK_LEVEL 9
+#define PACK_LEVEL 3
 typedef struct { uint32_t magic, words; uint64_t key; uint32_t packed, check; } PackRec;  // 24 bytes
 typedef struct { uint64_t key, off; uint32_t packed, words; } PackEnt;
 static pthread_mutex_t pk_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -61,6 +61,57 @@ static HANDLE pk_out = INVALID_HANDLE_VALUE;
 #else
 static int pk_out = -1;
 #endif
+
+// Small reusable pools for ZSTD contexts and read FILE handles so parallel prewarm / shader prep
+// never allocate/free 60,000+ ZSTD contexts or open/close shaders.pack on every shader lookup.
+#define PK_POOL_MAX 16
+static pthread_mutex_t pk_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static ZSTD_CCtx *pk_cctx_pool[PK_POOL_MAX];
+static int pk_cctx_n;
+static ZSTD_DCtx *pk_dctx_pool[PK_POOL_MAX];
+static int pk_dctx_n;
+static FILE *pk_in_pool[PK_POOL_MAX];
+static int pk_in_n;
+
+static ZSTD_CCtx *pk_cctx_get(void) {
+    pthread_mutex_lock(&pk_pool_lock);
+    ZSTD_CCtx *c = pk_cctx_n > 0 ? pk_cctx_pool[--pk_cctx_n] : NULL;
+    pthread_mutex_unlock(&pk_pool_lock);
+    return c ? c : ZSTD_createCCtx();
+}
+static void pk_cctx_put(ZSTD_CCtx *c) {
+    if (!c) return;
+    pthread_mutex_lock(&pk_pool_lock);
+    if (pk_cctx_n < PK_POOL_MAX) { pk_cctx_pool[pk_cctx_n++] = c; c = NULL; }
+    pthread_mutex_unlock(&pk_pool_lock);
+    if (c) ZSTD_freeCCtx(c);
+}
+static ZSTD_DCtx *pk_dctx_get(void) {
+    pthread_mutex_lock(&pk_pool_lock);
+    ZSTD_DCtx *d = pk_dctx_n > 0 ? pk_dctx_pool[--pk_dctx_n] : NULL;
+    pthread_mutex_unlock(&pk_pool_lock);
+    return d ? d : ZSTD_createDCtx();
+}
+static void pk_dctx_put(ZSTD_DCtx *d) {
+    if (!d) return;
+    pthread_mutex_lock(&pk_pool_lock);
+    if (pk_dctx_n < PK_POOL_MAX) { pk_dctx_pool[pk_dctx_n++] = d; d = NULL; }
+    pthread_mutex_unlock(&pk_pool_lock);
+    if (d) ZSTD_freeDCtx(d);
+}
+static FILE *pk_in_get(void) {
+    pthread_mutex_lock(&pk_pool_lock);
+    FILE *f = pk_in_n > 0 ? pk_in_pool[--pk_in_n] : NULL;
+    pthread_mutex_unlock(&pk_pool_lock);
+    return f ? f : fopen(PACK_PATH, "rb");
+}
+static void pk_in_put(FILE *f) {
+    if (!f) return;
+    pthread_mutex_lock(&pk_pool_lock);
+    if (pk_in_n < PK_POOL_MAX) { pk_in_pool[pk_in_n++] = f; f = NULL; }
+    pthread_mutex_unlock(&pk_pool_lock);
+    if (f) fclose(f);
+}
 
 static uint32_t pk_check(const void *d, size_t n) {
     const uint8_t *b = d;
@@ -99,15 +150,25 @@ static PackEnt *pk_find(uint64_t key) {  // (pk_lock)
 }
 
 static void pk_scan(void) {  // (pk_lock) records added since the last look (whole ones only: a write in progress waits)
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(PACK_PATH, &st) != 0 || (uint64_t)st.st_size <= pk_scanned) return;
+    uint64_t size = (uint64_t)st.st_size;
+#else
+    struct stat st;
+    if (stat(PACK_PATH, &st) != 0 || (uint64_t)st.st_size <= pk_scanned) return;
+    uint64_t size = (uint64_t)st.st_size;
+#endif
     FILE *f = fopen(PACK_PATH, "rb");
     if (!f) return;
-    fseeko(f, 0, SEEK_END);
-    uint64_t size = (uint64_t)ftello(f), off = pk_scanned;
+    uint64_t off = pk_scanned;
+    if (fseeko(f, (off_t)off, SEEK_SET) != 0) { fclose(f); return; }
     PackRec r;
-    while (off + sizeof r <= size && fseeko(f, (off_t)off, SEEK_SET) == 0 && fread(&r, sizeof r, 1, f) == 1 &&
+    while (off + sizeof r <= size && fread(&r, sizeof r, 1, f) == 1 &&
            r.magic == 0x314B5053 /* SPK1 */ && r.packed && r.words && off + sizeof r + r.packed <= size) {
         pk_put(r.key, off + sizeof r, r.packed, r.words);
         off += sizeof r + r.packed;
+        if (fseeko(f, (off_t)r.packed, SEEK_CUR) != 0) break;
     }
     pk_scanned = off;
     fclose(f);
@@ -140,16 +201,28 @@ static bool spirv_whole(const uint32_t *w, size_t n) {
 static uint32_t *pack_load(uint64_t h, size_t *nwords) {
     PackEnt ent = pk_lookup(h);
     if (!ent.key) return NULL;
-    void *z = malloc(ent.packed);
+    size_t raw_sz = sizeof(PackRec) + (size_t)ent.packed;
+    uint8_t *raw = malloc(raw_sz);
     uint32_t *d = malloc((size_t)ent.words * 4);
-    FILE *f = fopen(PACK_PATH, "rb");
-    PackRec r;
-    bool ok = f && z && d && fseeko(f, (off_t)(ent.off - sizeof r), SEEK_SET) == 0 && fread(&r, sizeof r, 1, f) == 1 &&
-              fread(z, 1, ent.packed, f) == ent.packed && r.check == pk_check(z, ent.packed);
-    if (f) fclose(f);
+    FILE *f = pk_in_get();
+    bool ok = f && raw && d && fseeko(f, (off_t)(ent.off - sizeof(PackRec)), SEEK_SET) == 0 &&
+              fread(raw, 1, raw_sz, f) == raw_sz;
+    if (f) {
+        if (ok) pk_in_put(f);
+        else fclose(f);  // don't pool a broken/EOF handle
+    }
     if (ok) {
-        size_t got = ZSTD_decompress(d, (size_t)ent.words * 4, z, ent.packed);  // (checks the frame's checksum when it has one)
-        ok = !ZSTD_isError(got) && got == (size_t)ent.words * 4 && spirv_whole(d, ent.words);
+        PackRec r;
+        memcpy(&r, raw, sizeof r);
+        const uint8_t *z = raw + sizeof(PackRec);
+        ok = r.check == pk_check(z, ent.packed);
+        if (ok) {
+            ZSTD_DCtx *dc = pk_dctx_get();
+            size_t got = dc ? ZSTD_decompressDCtx(dc, d, (size_t)ent.words * 4, z, ent.packed)
+                            : ZSTD_decompress(d, (size_t)ent.words * 4, z, ent.packed);
+            pk_dctx_put(dc);
+            ok = !ZSTD_isError(got) && got == (size_t)ent.words * 4 && spirv_whole(d, ent.words);
+        }
     }
     if (!ok) {
         static int n;
@@ -162,7 +235,7 @@ static uint32_t *pack_load(uint64_t h, size_t *nwords) {
             if (m) { fputs("set aside at the next start\n", m); fclose(m); }
         }
     }
-    free(z);
+    free(raw);
     if (!ok) { free(d); return NULL; }
     *nwords = ent.words;
     return d;
@@ -212,11 +285,11 @@ static void cache_store_at(uint64_t h, const uint32_t *spv, size_t nwords, int l
     uint8_t *buf = malloc(sizeof(PackRec) + cap);
     if (!buf) { vk_spirv_cache_failed = true; return; }
     // (with the frame's checksum: a damaged record is then refused by ZSTD_decompress itself)
-    ZSTD_CCtx *cc = ZSTD_createCCtx();
+    ZSTD_CCtx *cc = pk_cctx_get();
     size_t packed = cc && !ZSTD_isError(ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level)) &&
                     !ZSTD_isError(ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 1))
                     ? ZSTD_compress2(cc, buf + sizeof(PackRec), cap, spv, nwords * 4) : (size_t)-1;
-    ZSTD_freeCCtx(cc);
+    pk_cctx_put(cc);
     if (ZSTD_isError(packed)) { free(buf); vk_spirv_cache_failed = true; return; }
     PackRec r = {0x314B5053, (uint32_t)nwords, h, (uint32_t)packed, 0};
     r.check = pk_check(buf + sizeof(PackRec), packed);

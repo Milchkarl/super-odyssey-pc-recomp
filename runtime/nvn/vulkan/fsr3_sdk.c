@@ -30,8 +30,8 @@ static struct {
 } fsr;
 static atomic_bool ready[2];
 
-bool vk_fsr3_available(void) { return atomic_load_explicit(&ready[0], memory_order_relaxed); }
-bool vk_fsr4_available(void) { return atomic_load_explicit(&ready[1], memory_order_relaxed); }
+bool vk_fsr3_available(void) { return atomic_load_explicit(&ready[0], memory_order_acquire); }
+bool vk_fsr4_available(void) { return atomic_load_explicit(&ready[1], memory_order_acquire); }
 
 void vk_fsr3_init(void) {
     wchar_t path[2048];
@@ -82,8 +82,8 @@ void vk_fsr3_init(void) {
             fsr.version[1] = 0;
         }
     }
-    atomic_store_explicit(&ready[0], fsr.version[0] != 0, memory_order_relaxed);
-    atomic_store_explicit(&ready[1], fsr.version[1] != 0, memory_order_relaxed);
+    atomic_store_explicit(&ready[0], fsr.version[0] != 0, memory_order_release);
+    atomic_store_explicit(&ready[1], fsr.version[1] != 0, memory_order_release);
     if (!fsr.version[1]) LOG("[fsr4] no ML provider supports this GPU; FSR 3.1 fallback is %s\n", fsr.version[0] ? "available" : "unavailable");
 }
 

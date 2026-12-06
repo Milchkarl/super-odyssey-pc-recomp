@@ -448,8 +448,9 @@ typedef struct {
     unsigned libs;   // (LIB_VANILLA, LIB_CODEMOD: which library's link lists it)
     char key[40];    // (what its object is made from, hashed: the cache's name for it; "" = not cached)
     int longest;     // its longest function, in lines (generated files; 0 otherwise)
-    uint64_t t_start;  // (ODYSSEY_LOG_GAMEBUILD: when its compile started)
-    int tries;         // (compiles it was started for: one that couldn't start a process is tried again - spawn_refused)
+    uint64_t t_start;      // (ODYSSEY_LOG_GAMEBUILD: when its compile started)
+    uint64_t retry_after;  // non-zero: earliest plat_now_ns() to retry after AV spawn_refused
+    int tries;             // (compiles it was started for: one that couldn't start a process is tried again - spawn_refused)
 } Unit;
 
 // A compile that failed before compiling anything: zig couldn't start its own clang ("failed to spawn: AccessDenied",
@@ -490,10 +491,17 @@ static void add_unit(Units *us, const char *src, const char *work, const char *s
     u->cold = u->hit = false;
     u->key[0] = 0;
     u->t_start = 0;
+    u->retry_after = 0;
+    u->tries = 0;
     for (int i = 0; generated && i < 3; i++) {
         size_t l = strlen(MODULES[i].name);
-        if (!strncmp(stem, MODULES[i].name, l) && stem[l] == '_' && stem[l + 1] >= '0' && stem[l + 1] <= '9')
+        if (!strncmp(stem, MODULES[i].name, l) && stem[l] == '_' && stem[l + 1] >= '0' && stem[l + 1] <= '9') {
             u->cold = file_cold(src, &g_hot[i]);  // (not the tables: modname_table)
+            // subsdk0 is Odyssey's multimedia library (our videos decode through host FFmpeg); compiling it at -O0
+            // saves significant cold-build time without affecting gameplay frame times (ODYSSEY_SUBSDK0_OPT=1 overrides).
+            if (i == 1 && !getenv("ODYSSEY_GAME_ALL_OPT") && (!getenv("ODYSSEY_SUBSDK0_OPT") || !atoi(getenv("ODYSSEY_SUBSDK0_OPT"))))
+                u->cold = true;
+        }
     }
     // ODYSSEY_GAME_COLD=<stem>[,<stem>...] (tests): those files without optimization too (e.g. main_092)
     const char *force = getenv("ODYSSEY_GAME_COLD");
@@ -1126,10 +1134,12 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         // with every other core idle. ODYSSEY_GAME_ORDER_OLD=1: by size only, as before (tests).
         static int order_old = -1;
         if (order_old < 0) order_old = getenv("ODYSSEY_GAME_ORDER_OLD") != NULL;
+        uint64_t now_ns = plat_now_ns();
         while (nrun < jobs) {
             int pick = -1;
             for (int k = nentries; k < units.n; k++) {
                 if (units.u[k].started) continue;
+                if (units.u[k].retry_after && now_ns < units.u[k].retry_after) continue;
                 if (pick < 0) { pick = k; continue; }
                 int gk = !order_old && units.u[k].longest > 3000 ? units.u[k].longest : 0;
                 int gp = !order_old && units.u[pick].longest > 3000 ? units.u[pick].longest : 0;
@@ -1161,8 +1171,8 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
             Unit *u = &units.u[run[k].unit];
             if (r != 0 && spawn_refused(u->log) && ++u->tries < 3) {
                 LOG("[gamebuild] compiling %s: the compiler couldn't start a process (antivirus?) - trying again\n", u->src);
-                sleep_ms(2000);
-                u->started = false;  // (picked again by the loop above)
+                u->retry_after = plat_now_ns() + 2000000000ull;  // non-blocking backoff so other workers keep compiling
+                u->started = false;  // (picked again by the loop above once retry_after elapses)
                 next--;
                 run[k--] = run[--nrun];
                 continue;

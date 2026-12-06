@@ -3570,9 +3570,17 @@ static bool tcache_unpack(const uint8_t *in, size_t len, TransEntry *e) {
     }
     return o == n && i == len;
 }
+static uint32_t tcache_unflushed;
 static void tcache_write(const TransRec *r) {  // (tcache_lock held)
     if (!tcache_out) return;
-    if (fwrite(&r->len, 4, 1, tcache_out) == 1 && fwrite(r->data, r->len, 1, tcache_out) == 1) fflush(tcache_out);
+    if (fwrite(&r->len, 4, 1, tcache_out) == 1 && fwrite(r->data, r->len, 1, tcache_out) == 1) {
+        if (++tcache_unflushed >= 64) { fflush(tcache_out); tcache_unflushed = 0; }
+    }
+}
+static void tcache_flush(void) {
+    pthread_mutex_lock(&tcache_lock);
+    if (tcache_out && tcache_unflushed) { fflush(tcache_out); tcache_unflushed = 0; }
+    pthread_mutex_unlock(&tcache_lock);
 }
 static TransRec *tcache_rec(uint64_t key, const uint8_t *packed, uint32_t len) {
     TransRec *r = malloc(sizeof *r + len);
@@ -3591,19 +3599,42 @@ static void tcache_load(void) {  // (tcache_lock held, once)
     long good_end = (long)sizeof h;  // (after the last whole record: new ones are written from there)
     if (f && fread(&h, sizeof h, 1, f) == 1 && !memcmp(&h, &want, sizeof h)) {
         keep = true;
-        TransEntry e;
-        static uint8_t buf[sizeof(TransEntry) + sizeof(TransEntry) / 8 + 64];
-        uint32_t len;
-        while (fread(&len, 4, 1, f) == 1 && len <= sizeof buf && fread(buf, len, 1, f) == 1 && tcache_n < TCACHE_TAB / 2) {
-            if (!tcache_unpack(buf, len, &e)) break;
-            good_end = ftell(f);
-            int s = tcache_slot(e.key);
-            if (s < 0 || tcache_tab[s] || e.nbinds < 0 || e.nbinds > MAX_BIND) continue;
-            TransRec *c = tcache_rec(e.key, buf, len);
-            if (!c) break;
-            tcache_tab[s] = c;
-            tcache_n++;
+        long fsize = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+        size_t payload = fsize > (long)sizeof h ? (size_t)(fsize - (long)sizeof h) : 0;
+        uint8_t *all = payload && payload <= (256u << 20) && fseek(f, (long)sizeof h, SEEK_SET) == 0 ? malloc(payload) : NULL;
+        if (all && fread(all, 1, payload, f) == payload) {
+            TransEntry e;
+            size_t pos = 0, max_rec = sizeof(TransEntry) + sizeof(TransEntry) / 8 + 64;
+            while (pos + 4 <= payload && tcache_n < TCACHE_TAB / 2) {
+                uint32_t len;
+                memcpy(&len, all + pos, 4);
+                if (len > max_rec || pos + 4 + len > payload) break;
+                if (!tcache_unpack(all + pos + 4, len, &e)) break;
+                pos += 4 + len;
+                good_end = (long)(sizeof h + pos);
+                int s = tcache_slot(e.key);
+                if (s < 0 || tcache_tab[s] || e.nbinds < 0 || e.nbinds > MAX_BIND) continue;
+                TransRec *c = tcache_rec(e.key, all + pos - len, len);
+                if (!c) break;
+                tcache_tab[s] = c;
+                tcache_n++;
+            }
+        } else if (fseek(f, (long)sizeof h, SEEK_SET) == 0) {
+            TransEntry e;
+            static uint8_t buf[sizeof(TransEntry) + sizeof(TransEntry) / 8 + 64];
+            uint32_t len;
+            while (fread(&len, 4, 1, f) == 1 && len <= sizeof buf && fread(buf, len, 1, f) == 1 && tcache_n < TCACHE_TAB / 2) {
+                if (!tcache_unpack(buf, len, &e)) break;
+                good_end = ftell(f);
+                int s = tcache_slot(e.key);
+                if (s < 0 || tcache_tab[s] || e.nbinds < 0 || e.nbinds > MAX_BIND) continue;
+                TransRec *c = tcache_rec(e.key, buf, len);
+                if (!c) break;
+                tcache_tab[s] = c;
+                tcache_n++;
+            }
         }
+        free(all);
     }
     if (f) fclose(f);
     mkdir("cache", 0755);
@@ -3612,7 +3643,7 @@ static void tcache_load(void) {  // (tcache_lock held, once)
         tcache_out = fopen("cache/translations.bin", "r+b");
         if (tcache_out) fseek(tcache_out, good_end, SEEK_SET);
     } else if ((tcache_out = fopen("cache/translations.bin", "wb")))
-        fwrite(&want, sizeof want, 1, tcache_out);
+        fwrite(&want, sizeof want, 1, tcache_out), fflush(tcache_out);
     LOG("[vk] saved shader translations: %d%s\n", tcache_n, keep ? "" : " (a new file)");
 }
 
@@ -5637,6 +5668,25 @@ static bool pm_build_compute(Prog *p, const uint32_t *spv, size_t size, const ui
 
 static _Atomic int pm_driver_only;
 static int pm_prep_huge;
+// Headless shader preparation: deduplicate identical (spv_key, stage, fill) libraries across the 31,570 programs
+// using slib_tab with a sentinel handle so each unique stage library is compiled and saved once, then immediately destroyed.
+static bool pm_shader_lib_prep(Prog *p, bool frag, int fill) {
+    static int on = -1;
+    if (on < 0) on = !getenv("ODYSSEY_SHARED_LIBS") || atoi(getenv("ODYSSEY_SHARED_LIBS")) != 0;
+    uint64_t k[3];
+    bool mine = false;
+    if (on && p->spv_key[frag ? 1 : 0]) {
+        slib_key(p, frag, fill, k);
+        VkPipeline s = slib_claim(k, false, &mine);
+        if (s) { atomic_fetch_add(&stat_lib_shared, 1); return true; }
+    }
+    VkPipeline lib = shader_lib_make(p, frag, fill, false, false);
+    bool ok = lib != VK_NULL_HANDLE;
+    if (lib) vkDestroyPipeline(g_vk.dev, lib, NULL);
+    if (mine) slib_done(k, ok ? (VkPipeline)(uintptr_t)1 : VK_NULL_HANDLE);
+    return ok;
+}
+
 static void *pm_worker(void *arg) {
     (void)arg;
     for (bool first = true;; first = false) {  // (each worker takes one at least: every round gets somewhere)
@@ -5673,24 +5723,21 @@ static void *pm_worker(void *arg) {
             if (p->vs && p->fs) {
                 p->layout = make_layout(p, 2, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT);
                 t_driver_cache_only = (item->huge & 2) != 0;
-                VkPipeline libs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
                 if (item->huge & PREP_FILLS_ONLY) {
                     // (pc_fills: the program's pre-rasterization library in its other fill modes - a shadow map's depth
                     // clamp; its usual libraries come from its own entry)
                     ok = true;
                     for (int f = 0; f < 4; f++) {
                         if (!(item->huge >> PREP_FILLS_SHIFT & (1u << f)) || f == 1) continue;
-                        VkPipeline lib = shader_lib(p, false, f, false);
-                        ok = ok && lib;
-                        if (lib) vkDestroyPipeline(g_vk.dev, lib, NULL);
+                        ok = pm_shader_lib_prep(p, false, f) && ok;
                     }
                 } else {
-                    libs[0] = shader_lib(p, false, true, false), libs[1] = shader_lib(p, true, true, false);
-                    ok = libs[0] && libs[1];
+                    bool ok_vs = pm_shader_lib_prep(p, false, true);
+                    bool ok_fs = pm_shader_lib_prep(p, true, true);
+                    ok = ok_vs && ok_fs;
                 }
                 t_driver_cache_only = false;
                 if (item->huge & 2) atomic_fetch_add(&pm_driver_only, 1);
-                for (int k = 0; k < 2; k++) if (libs[k]) vkDestroyPipeline(g_vk.dev, libs[k], NULL);
                 vkDestroyPipelineLayout(g_vk.dev, p->layout, NULL);
                 for (int k = 0; k < 2; k++) vkDestroyDescriptorSetLayout(g_vk.dev, p->set_layout[k], NULL);
             }
@@ -6640,7 +6687,8 @@ static uint64_t first_scene_keys[FIRST_SCENE_PIPELINES];
 static uint32_t first_scene_count;
 static _Atomic bool first_scene_ready;
 static bool first_scene_saved;
-static struct { uint64_t hash; Prog *prog; } warm_programs[PIPE_TAB];
+static struct { uint64_t hash; Prog *prog; bool busy; } warm_programs[PIPE_TAB];
+static pthread_cond_t warm_prog_cv = PTHREAD_COND_INITIALIZER;
 #define COMPUTE_WARM_SLOTS 4096
 static struct { uint64_t hash; VkPipeline pipe; Prog *prog; } compute_warm[COMPUTE_WARM_SLOTS];
 
@@ -6807,6 +6855,7 @@ static void prewarm_prepared_compute(void) {
 }
 
 void vk_pipeline_recipes_save(void) {
+    tcache_flush();
     pthread_mutex_lock(&pipe_recipe_io);
     save_first_scene_keys();
     pthread_mutex_lock(&pipe_recipe_lock);
@@ -6974,6 +7023,39 @@ static bool warm_graphics_pipeline(const PipeRecipe *r, uint64_t hash, bool use_
 // claimed by writing its key (pipe_slot then skips it for other keys; one left without a pipe is built in play, as a
 // key never warmed). ODYSSEY_PREWARM_THREADS=<n>: that many (1: one at a time, as before).
 static pthread_mutex_t warm_lock = PTHREAD_MUTEX_INITIALIZER;
+// Thread-safe program loader for warm-up: holds warm_lock only to claim/publish the slot, running the
+// expensive disk read, ZSTD decompress, SPIR-V reflection, and vkCreateShaderModule outside the lock.
+static Prog *prewarm_program_mt(const PipeRecipe *r) {
+    uint64_t hash = hash_words(r->huge, r->spv, sizeof r->spv) | 1;
+    pthread_mutex_lock(&warm_lock);
+    uint32_t slot = (uint32_t)(hash ^ (hash >> 29)) & (PIPE_TAB - 1);
+    for (;;) {
+        while (warm_programs[slot].hash && warm_programs[slot].hash != hash) slot = (slot + 1) & (PIPE_TAB - 1);
+        if (warm_programs[slot].hash == hash) {
+            if (warm_programs[slot].busy) { pthread_cond_wait(&warm_prog_cv, &warm_lock); continue; }
+            Prog *existing = warm_programs[slot].prog;
+            pthread_mutex_unlock(&warm_lock);
+            return existing;
+        }
+        warm_programs[slot].hash = hash;
+        warm_programs[slot].busy = true;
+        break;
+    }
+    pthread_mutex_unlock(&warm_lock);
+    Prog *p = calloc(1, sizeof *p);
+    if (p && !pipe_recipe_program(r, p)) {
+        if (p->vs) vkDestroyShaderModule(g_vk.dev, p->vs, NULL);
+        if (p->fs) vkDestroyShaderModule(g_vk.dev, p->fs, NULL);
+        free(p);
+        p = NULL;
+    }
+    pthread_mutex_lock(&warm_lock);
+    warm_programs[slot].prog = p;
+    warm_programs[slot].busy = false;
+    pthread_cond_broadcast(&warm_prog_cv);
+    pthread_mutex_unlock(&warm_lock);
+    return p;
+}
 static _Atomic uint32_t g_warm_dups;  // (warm-up pipelines the game had built first)
 static bool warm_graphics_pipeline_mt(const PipeRecipe *r, uint64_t hash, bool use_libraries) {
     pthread_mutex_lock(&warm_lock);
@@ -6984,15 +7066,12 @@ static bool warm_graphics_pipeline_mt(const PipeRecipe *r, uint64_t hash, bool u
         return false;
     }
     pipe_tab[slot].key = hash;  // (claimed)
-    Pipe *pp = calloc(1, sizeof *pp);
-    bool in_range = false;
-    if (pp) {
-        memcpy((uint8_t *)&pp->k + PIPE_STATE_OFFSET, r->state, sizeof r->state);
-        in_range = r->spv[0] && pp->k.ncolor <= 8 && pp->k.poly_fill <= 3 && pp->k.topo_class <= 2;
-        if (in_range) pp->k.prog = prewarm_program(r, use_libraries);
-    }
     pthread_mutex_unlock(&warm_lock);
+    Pipe *pp = calloc(1, sizeof *pp);
     if (!pp) return false;
+    memcpy((uint8_t *)&pp->k + PIPE_STATE_OFFSET, r->state, sizeof r->state);
+    bool in_range = r->spv[0] && pp->k.ncolor <= 8 && pp->k.poly_fill <= 3 && pp->k.topo_class <= 2;
+    if (in_range) pp->k.prog = prewarm_program_mt(r);
     // (the program's libraries outside warm_lock: a driver compile, 100 ms and more when the pipeline cache doesn't have
     // it - under the lock it held up the game's own draws, which take that lock to add a pipeline while the warm-up runs
     // in the background: 50 s before the first frame on a 4-thread run. Two threads asking for one library: shader_lib
@@ -7132,6 +7211,55 @@ static uint32_t *prioritize_first_scene(const PipeRecipe *recipes, uint32_t coun
     return order;
 }
 
+typedef struct {
+    const PipeRecipe *recipes;
+    PipeRecipe *kept;
+    uint32_t count, start;
+    uint64_t baseline, budget;
+    bool libraries;
+    _Atomic uint32_t next, done, graphics, compute, nkept;
+    _Atomic bool stop;
+} PrepRecJob;
+
+static int prep_rec_worker(void *arg) {
+    PrepRecJob *j = arg;
+    for (;;) {
+        if (atomic_load(&j->stop)) break;
+        uint32_t idx = atomic_fetch_add(&j->next, 1);
+        if (idx >= j->count) break;
+        const PipeRecipe *r = &j->recipes[idx];
+        uint64_t hash = pipe_recipe_hash(r);
+        bool built;
+        if (r->spv[1]) {
+            built = warm_graphics_pipeline_mt(r, hash, j->libraries);
+            if (built) atomic_fetch_add(&j->graphics, 1);
+        } else {
+            pthread_mutex_lock(&warm_lock);
+            built = prewarm_compute(r, hash);
+            pthread_mutex_unlock(&warm_lock);
+            if (built) atomic_fetch_add(&j->compute, 1);
+        }
+        if (built && j->kept) {
+            uint32_t k = atomic_fetch_add(&j->nkept, 1);
+            j->kept[k] = *r;
+        }
+        uint32_t d = atomic_fetch_add(&j->done, 1) + 1;
+        if (d % 16 == 0 || j->start + d >= j->count) {
+            uint32_t cur = j->start + d;
+            if (cur > j->count) cur = j->count;
+            pthread_mutex_lock(&warm_lock);
+            FILE *pf = fopen("cache/prepare.progress", "w");
+            if (pf) { fprintf(pf, "%u %u 2\n", cur, j->count); fclose(pf); }
+            pthread_mutex_unlock(&warm_lock);
+            if (j->budget && plat_private_bytes() > j->baseline + j->budget) {
+                atomic_store(&j->stop, true);
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 #define RECORDED_NEXT "cache/prepare-pipelines.next"
 static int prepare_recorded_pipelines(void) {
     extern void vk_headless_init(void);
@@ -7160,29 +7288,31 @@ static int prepare_recorded_pipelines(void) {
     const char *limit = getenv("ODYSSEY_PRECOMPILE_MEM_MB");
     uint64_t budget = (limit ? strtoull(limit, NULL, 10) : 3072ull) * 1048576ull;
     uint64_t baseline = plat_private_bytes();
-    uint32_t next = start, graphics = 0, compute = 0;
     // ODYSSEY_PREP_KEPT_OUT=<file> (tools/make_pipeline_seed.py): the recipes this pass could build, as a seed file -
     // what of an older seed still names shaders of the current translator
     const char *kept_out = getenv("ODYSSEY_PREP_KEPT_OUT");
     PipeRecipe *kept = kept_out ? malloc(h.count * sizeof *kept) : NULL;
-    uint32_t nkept = 0;
-    while (next < h.count) {
-        const PipeRecipe *r = &recipes[next++];
-        uint64_t hash = pipe_recipe_hash(r);
-        bool built = r->spv[1] ? warm_graphics_pipeline(r, hash, libraries) : prewarm_compute(r, hash);
-        if (r->spv[1]) graphics += built;
-        else compute += built;
-        if (built && kept) kept[nkept++] = *r;
-        if ((next - start) % 16 == 0 || next == h.count) {
-            f = fopen("cache/prepare.progress", "w");
-            if (f) { fprintf(f, "%u %u 2\n", next, h.count); fclose(f); }
-            if (budget && plat_private_bytes() > baseline + budget) break;
-        }
+    PrepRecJob job = {.recipes = recipes, .kept = kept, .count = h.count, .start = start,
+                      .baseline = baseline, .budget = budget, .libraries = libraries};
+    atomic_store(&job.next, start);
+    int nthreads = warm_threads();
+    if (nthreads > 1) {
+        SDL_Thread *th[32];
+        int started = 0;
+        for (int i = 0; i < nthreads; i++)
+            if ((th[started] = SDL_CreateThread(prep_rec_worker, "prep-pipe", &job))) started++;
+        if (!started) prep_rec_worker(&job);
+        for (int i = 0; i < started; i++) SDL_WaitThread(th[i], NULL);
+    } else {
+        prep_rec_worker(&job);
     }
+    uint32_t next = atomic_load(&job.next);
+    if (next > h.count) next = h.count;
+    uint32_t graphics = atomic_load(&job.graphics), compute = atomic_load(&job.compute), nkept = atomic_load(&job.nkept);
     free(recipes);
     vk_pipeline_cache_save();
-    LOG("[prep] recorded %u graphics and %u compute pipelines, %u unavailable (%u..%u of %u)\n",
-        graphics, compute, next - start - graphics - compute, start, next, h.count);
+    LOG("[prep] recorded %u graphics and %u compute pipelines on %d threads, %u unavailable (%u..%u of %u)\n",
+        graphics, compute, nthreads, next - start - graphics - compute, start, next, h.count);
     LOG("[prep]   left out: %u already there or no room, %u state out of range, %u without their shaders, %u failed to build\n",
         g_warm_miss[0], g_warm_miss[1], g_warm_miss[2], g_warm_miss[3]);
     if (kept) {
@@ -7255,19 +7385,24 @@ void vk_pipeline_prewarm(bool build) {
             if ((th[started] = SDL_CreateThread(warm_worker, "warmup", job))) started++;
         atomic_fetch_sub(&job->running, nthreads - started);
         if (!started) atomic_store(&job->running, 1), warm_worker(job);
-        // (wait for the first scene's pipelines - or all, with no first-scene list or ODYSSEY_PREWARM_BG=0)
-        bool wait_all = !bg_env || !nfirst || !started;
+        // Wait for the first scene's pipelines; if first-scene-pipelines.bin hasn't been recorded yet
+        // (first boot after setup/driver update), cap the synchronous wait to 256 pipelines / 2.0 s and
+        // let the rest finish in the background instead of stalling boot for the full 15 s budget.
+        bool wait_all = !bg_env || !started;
+        uint32_t sync_target = nfirst ? nfirst : (h.count < 256 ? h.count : 256);
+        uint64_t sync_budget = nfirst ? time_budget : (time_budget < 2000000000ull ? time_budget : 2000000000ull);
+        if (!nfirst) job->first = sync_target;
         uint64_t half_mem = 0;
         uint32_t half_warmed = 0;
-        while (!wait_all && atomic_load(&job->running) > 0 && atomic_load(&job->attempted) < nfirst && !atomic_load(&job->stop) &&
-               plat_now_ns() - t0 < time_budget) {
-            if (!half_mem && atomic_load(&job->attempted) >= nfirst / 2)  // (the budget's measure: below)
+        while (!wait_all && atomic_load(&job->running) > 0 && atomic_load(&job->attempted) < sync_target && !atomic_load(&job->stop) &&
+               plat_now_ns() - t0 < sync_budget) {
+            if (!half_mem && atomic_load(&job->attempted) >= sync_target / 2)  // (the budget's measure: below)
                 half_mem = plat_private_bytes(), half_warmed = atomic_load(&job->warmed);
             SDL_DelayNS(2000000);
         }
         // (the attempted count is claimed before the build: let those already started finish)
         while (!wait_all && atomic_load(&job->running) > 0 && atomic_load(&job->warmed) + g_warm_miss[0] + g_warm_miss[1] +
-               g_warm_miss[2] + g_warm_miss[3] < nfirst && plat_now_ns() - t0 < time_budget)
+               g_warm_miss[2] + g_warm_miss[3] < sync_target && plat_now_ns() - t0 < sync_budget)
             SDL_DelayNS(2000000);
         if (wait_all || atomic_load(&job->running) == 0) {
             for (int i = 0; i < started; i++) SDL_WaitThread(th[i], NULL);

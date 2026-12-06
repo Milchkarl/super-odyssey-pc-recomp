@@ -201,50 +201,57 @@ static int gpu_score(uint32_t i, const VkPhysicalDeviceProperties *p) {
     return p->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p->deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
 }
 
-// Whether the card gpu_score picks is NVIDIA's (before the instance: a short-lived one of our own, without Streamline)
-static bool chosen_gpu_is_nvidia(void) {
-    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
-    VkInstance inst;
-    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return true;  // (as before: Streamline decides)
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(inst, &n, NULL);
-    VkPhysicalDevice pd[16];
-    if (n > 16) n = 16;
-    vkEnumeratePhysicalDevices(inst, &n, pd);
-    int best = -1;
-    uint32_t vendor = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pd[i], &p);
-        int sc = gpu_score(i, &p);
-        if (sc > best) best = sc, vendor = p.vendorID;
+// Cached best Vulkan 1.3 physical device properties across pre-device boot probes (Streamline, low-end detection,
+// shader preparation identity) so startup creates at most one throwaway VkInstance instead of three.
+static bool probe_best_gpu(VkPhysicalDeviceProperties *out) {
+    if (g_vk.props.vendorID) { *out = g_vk.props; return true; }
+    static bool probed, valid;
+    static VkPhysicalDeviceProperties cached;
+    static char cached_gpu[sizeof g_settings.gpu];
+    static char cached_env[32];
+    const char *env = getenv("ODYSSEY_GPU");
+    if (!env) env = "";
+    if (!probed || strcmp(cached_gpu, g_settings.gpu) != 0 || strcmp(cached_env, env) != 0) {
+        probed = true;
+        valid = false;
+        memset(&cached, 0, sizeof cached);
+        snprintf(cached_gpu, sizeof cached_gpu, "%s", g_settings.gpu);
+        snprintf(cached_env, sizeof cached_env, "%s", env);
+        VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+        VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
+        VkInstance inst;
+        if (vkCreateInstance(&ci, NULL, &inst) == VK_SUCCESS) {
+            uint32_t n = 0;
+            vkEnumeratePhysicalDevices(inst, &n, NULL);
+            VkPhysicalDevice pd[16];
+            if (n > 16) n = 16;
+            vkEnumeratePhysicalDevices(inst, &n, pd);
+            int best = -1;
+            for (uint32_t i = 0; i < n; i++) {
+                VkPhysicalDeviceProperties p;
+                vkGetPhysicalDeviceProperties(pd[i], &p);
+                int sc = gpu_score(i, &p);
+                if (sc > best) best = sc, cached = p, valid = true;
+            }
+            vkDestroyInstance(inst, NULL);
+        }
     }
-    vkDestroyInstance(inst, NULL);
-    if (vendor && vendor != 0x10de) LOG("[streamline] not used: the card that draws isn't NVIDIA's\n");
-    return !vendor || vendor == 0x10de;
+    if (valid) *out = cached;
+    return valid;
+}
+
+// Whether the card gpu_score picks is NVIDIA's (before the instance: reuses probe_best_gpu)
+static bool chosen_gpu_is_nvidia(void) {
+    VkPhysicalDeviceProperties p;
+    if (!probe_best_gpu(&p)) return true;  // (as before: Streamline decides)
+    if (p.vendorID && p.vendorID != 0x10de) LOG("[streamline] not used: the card that draws isn't NVIDIA's\n");
+    return !p.vendorID || p.vendorID == 0x10de;
 }
 // The VkPhysicalDeviceType of the card gpu_score will pick, -1 without one: for a first start's settings, before any
-// window or device (runtime/settings.c settings_low_end) - a short-lived instance, as chosen_gpu_is_nvidia's
+// window or device (runtime/settings.c settings_low_end)
 int vk_first_start_gpu_type(void) {
-    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
-    VkInstance inst;
-    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return -1;
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(inst, &n, NULL);
-    VkPhysicalDevice pd[16];
-    if (n > 16) n = 16;
-    vkEnumeratePhysicalDevices(inst, &n, pd);
-    int best = -1, type = -1;
-    for (uint32_t i = 0; i < n; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pd[i], &p);
-        int sc = gpu_score(i, &p);
-        if (sc > best) best = sc, type = (int)p.deviceType;
-    }
-    vkDestroyInstance(inst, NULL);
-    return best < 0 ? -1 : type;
+    VkPhysicalDeviceProperties p;
+    return probe_best_gpu(&p) ? (int)p.deviceType : -1;
 }
 // (the menu's Graphics card list: the Vulkan 1.3 cards found at start, by name)
 static char g_gpu_names[8][VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -2612,8 +2619,14 @@ void ui_window_init(void) {
         else pthread_detach(probe);
     }
     vk_astc_gpu_selftest();  // (ODYSSEY_ASTC_SELFTEST only: the GPU and CPU ASTC decoders on random blocks)
-    extern void vk_fsr3_init(void);
-    vk_fsr3_init();
+    {
+        extern void vk_fsr3_init(void);
+        static pthread_t fsr_probe;
+        if (getenv("ODYSSEY_FSR3_PROBE_SYNC") ||
+            pthread_create(&fsr_probe, NULL, (void *(*)(void *))vk_fsr3_init, NULL))
+            vk_fsr3_init();
+        else pthread_detach(fsr_probe);
+    }
 #endif
     create_swapchain();
     vk_exec_init();
@@ -2715,31 +2728,10 @@ static const char *const prep_same_as[][2] = {{"50739c27e9a1.1", "0.4.7"}};
 static void prep_identity(char out[128]) {
     static char id[128];
     static bool done;
-    if (!done) {  // (before the renderer's own device: a short-lived instance, the GPU chosen as pick_device does)
+    if (!done) {  // (reuses probe_best_gpu: avoids a duplicate throwaway VkInstance on startup)
         done = true;
-        VkPhysicalDeviceProperties best = g_vk.props;
-        if (!best.vendorID) {
-            VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-            VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
-            VkInstance inst;
-            if (vkCreateInstance(&ci, NULL, &inst) == VK_SUCCESS) {
-                uint32_t n = 0;
-                vkEnumeratePhysicalDevices(inst, &n, NULL);
-                VkPhysicalDevice pd[16];
-                if (n > 16) n = 16;
-                vkEnumeratePhysicalDevices(inst, &n, pd);
-                int best_score = -1;
-                for (uint32_t i = 0; i < n; i++) {
-                    VkPhysicalDeviceProperties p;
-                    vkGetPhysicalDeviceProperties(pd[i], &p);
-                    int score = gpu_score(i, &p);
-                    if (score < 0) continue;
-                    if (score > best_score) best_score = score, best = p;
-                }
-                vkDestroyInstance(inst, NULL);
-            }
-        }
-        if (best.vendorID)
+        VkPhysicalDeviceProperties best = {0};
+        if (probe_best_gpu(&best) && best.vendorID)
             snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d", best.vendorID, best.deviceID, best.driverVersion,
                      PREP_ID, PREP_REV, pbin_wanted(best.vendorID));
     }
