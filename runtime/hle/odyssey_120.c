@@ -46,7 +46,7 @@ void input_native_tick_begin(void);
 void input_native_tick_end(void);
 
 bool odyssey_native_120_enabled(void) {
-    if (!hooks_ok || settings_game_hz() == 60) return false;
+    if (!hooks_ok || settings_game_hz() <= 60) return false;
     extern bool odyssey_scene_cadence_warming(void);
     // 1.4.1's asynchronous scene setup expects one framework draw per gameplay
     // tick. Extra loading draws can leave the first stage draw without a valid
@@ -67,6 +67,8 @@ static bool unprepared_scene(void) {
     return known_only && hooks_ok && !__atomic_load_n(&last_draw_known, __ATOMIC_RELAXED);
 }
 int odyssey_native_hz(void) {
+    int want = settings_game_hz();
+    if (want < 60) return want;  // 30 / 40 / 45 FPS caps (#244): VI paces at cap, GameplayClock catches up 60 Hz logic
     if (!odyssey_native_120_enabled()) return 60;
     if (unprepared_scene()) return 60;
 #ifndef __APPLE__
@@ -563,11 +565,18 @@ static void framework_calc(Cpu *c) {
     // Repeat complete fixed updates, never a larger physics timestep. Keep
     // loading, non-stage scenes and the host settings menu on stock timing.
     extern bool odyssey_scene_cadence_warming(void);
-    bool active = recover_60 && settings_game_hz() == 60 && stage_draw_ns && now-stage_draw_ns<100000000ull &&
+    int cap_hz = settings_game_hz();
+    bool low_cap = cap_hz < 60;
+    bool active = (low_cap || (recover_60 && cap_hz == 60)) && stage_draw_ns && now - stage_draw_ns < 200000000ull &&
                   !menu_is_open() && !odyssey_scene_cadence_warming();
-    unsigned steps=gameplay_clock_steps(&recovery_clock,now,active);
-    uint64_t framework=c->x[0];
-    for (unsigned i=0;i<steps;i++) { c->x[0]=framework; original_framework_calc(c); }
+    unsigned steps = gameplay_clock_steps(&recovery_clock, now, active);
+    uint64_t framework = c->x[0];
+    for (unsigned i = 0; i < steps; i++) {
+        c->x[0] = framework;
+        if (steps > 1 && i == 0) input_native_tick_begin();
+        original_framework_calc(c);
+        if (steps > 1 && i == 0) input_native_tick_end();
+    }
 }
 
 static void controller_calc(Cpu *c) {

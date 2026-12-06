@@ -33,7 +33,10 @@ struct KThread {
     uint32_t wait_tag, wait_result;
     KThread *wnext;
     KThread *snext;        // in WaitSynchronization (g_syncwaiters)
+    KObject *sync_objs[16];
+    int sync_n;            // > 16 means wake on any signal
     pthread_cond_t cond;   // each thread sleeps on its own condition; wakers signal it directly
+    pthread_cond_t gcond;  // core gate condition: gate_leave wakes only gate_best(g)
     // in-place reboot (kernel_stop_threads): thread_main's setjmp point, where the thread unwinds to and ends
     jmp_buf unwind;
     bool started, finished, joined;  // (joined: its host thread collected - kernel.c reap_finished)

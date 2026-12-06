@@ -166,6 +166,17 @@ static VkImageAspectFlags aspect_of(uint32_t f) {
 }
 
 static bool format_supports(VkFormat f, VkFormatFeatureFlags want) {
+    static VkFormatFeatureFlags opt_cache[256];
+    static uint8_t opt_valid[256];
+    if ((uint32_t)f < 256 && g_vk.phys) {
+        if (!opt_valid[f]) {
+            VkFormatProperties p;
+            vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
+            opt_cache[f] = p.optimalTilingFeatures;
+            opt_valid[f] = 1;
+        }
+        return (opt_cache[f] & want) == want;
+    }
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
     return (p.optimalTilingFeatures & want) == want;
@@ -359,15 +370,38 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkFormat vf = mf.vf;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     b->astc_bw = b->astc_bh = 0;
+    b->bc_fmt = 0;
     bool astc_fmt = vf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && vf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
-    if (!format_supports(vf, need) || (astc_fmt && !g_vk.feat_astc)) {  // (ASTC only with the feature on: device.c)
-        bool astc = astc_fmt;
+    bool bc_any = vf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && vf <= VK_FORMAT_BC7_SRGB_BLOCK;
+    if (!format_supports(vf, need) || (astc_fmt && !g_vk.feat_astc) || (bc_any && !g_vk.feat_bc)) {
         const FormatInfo *fi = t->layout.fmt;
-        if (astc && fi && fi->bpb == 16) {  // desktop GPUs: decoded on the CPU into an RGBA8 image of the same colour space
+        if (astc_fmt && fi && fi->bpb == 16) {  // desktop GPUs: decoded on the CPU into an RGBA8 image of the same colour space
             b->astc_bw = fi->bw;
             b->astc_bh = fi->bh;
             b->astc_srgb = t->format >= 0x87;
             vf = b->astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        } else if (vf == VK_FORMAT_BC1_RGB_UNORM_BLOCK || vf == VK_FORMAT_BC1_RGBA_UNORM_BLOCK ||
+                   vf == VK_FORMAT_BC1_RGB_SRGB_BLOCK || vf == VK_FORMAT_BC1_RGBA_SRGB_BLOCK) {
+            b->bc_fmt = 1;
+            vf = (vf == VK_FORMAT_BC1_RGB_SRGB_BLOCK || vf == VK_FORMAT_BC1_RGBA_SRGB_BLOCK) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        } else if (vf == VK_FORMAT_BC2_UNORM_BLOCK || vf == VK_FORMAT_BC2_SRGB_BLOCK) {
+            b->bc_fmt = 2;
+            vf = vf == VK_FORMAT_BC2_SRGB_BLOCK ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        } else if (vf == VK_FORMAT_BC3_UNORM_BLOCK || vf == VK_FORMAT_BC3_SRGB_BLOCK) {
+            b->bc_fmt = 3;
+            vf = vf == VK_FORMAT_BC3_SRGB_BLOCK ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        } else if (vf == VK_FORMAT_BC4_UNORM_BLOCK) {
+            b->bc_fmt = 4;  // Switch nn::font glyph sheets (#193 Adreno 750)
+            vf = VK_FORMAT_R8G8B8A8_UNORM;
+        } else if (vf == VK_FORMAT_BC4_SNORM_BLOCK) {
+            b->bc_fmt = 5;
+            vf = VK_FORMAT_R8G8B8A8_SNORM;
+        } else if (vf == VK_FORMAT_BC5_UNORM_BLOCK) {
+            b->bc_fmt = 6;
+            vf = VK_FORMAT_R8G8B8A8_UNORM;
+        } else if (vf == VK_FORMAT_R4G4B4A4_UNORM_PACK16 || vf == VK_FORMAT_B4G4R4A4_UNORM_PACK16) {
+            b->bc_fmt = 7;
+            vf = VK_FORMAT_R8G8B8A8_UNORM;
         } else {
             static int nlog;
             if (nlog++ < 20) LOG("[vk] format %d (nvn %#x) not supported: RGBA8 instead\n", vf, t->format);
@@ -816,6 +850,83 @@ static void snorm_convert_cpu(const uint8_t *src, void *dst, uint64_t npix, uint
     }
 }
 
+// CPU fallback decoder for BC1/BC2/BC3/BC4/BC5 and R4G4B4A4 on GPUs lacking textureCompressionBC (e.g. Adreno #193).
+static void bc_decode_alpha_blk(const uint8_t *blk, uint8_t out[16], bool is_signed) {
+    int a0 = is_signed ? (int8_t)blk[0] : blk[0], a1 = is_signed ? (int8_t)blk[1] : blk[1];
+    int pal[8];
+    pal[0] = a0; pal[1] = a1;
+    if (a0 > a1) {
+        for (int i = 1; i <= 6; i++) pal[1 + i] = ((7 - i) * a0 + i * a1) / 7;
+    } else {
+        for (int i = 1; i <= 4; i++) pal[1 + i] = ((5 - i) * a0 + i * a1) / 5;
+        pal[6] = is_signed ? -128 : 0; pal[7] = is_signed ? 127 : 255;
+    }
+    uint64_t bits = 0;
+    for (int i = 0; i < 6; i++) bits |= (uint64_t)blk[2 + i] << (8 * i);
+    for (int i = 0; i < 16; i++) out[i] = (uint8_t)pal[(bits >> (3 * i)) & 7];
+}
+static void bc_decode_rgb565_blk(const uint8_t *blk, uint8_t rgba[16][4], bool allow_punch) {
+    uint16_t c0 = (uint16_t)(blk[0] | (blk[1] << 8)), c1 = (uint16_t)(blk[2] | (blk[3] << 8));
+    uint8_t pal[4][4];
+    pal[0][0] = (uint8_t)(((c0 >> 11) & 31) * 255 / 31); pal[0][1] = (uint8_t)(((c0 >> 5) & 63) * 255 / 63); pal[0][2] = (uint8_t)((c0 & 31) * 255 / 31); pal[0][3] = 255;
+    pal[1][0] = (uint8_t)(((c1 >> 11) & 31) * 255 / 31); pal[1][1] = (uint8_t)(((c1 >> 5) & 63) * 255 / 63); pal[1][2] = (uint8_t)((c1 & 31) * 255 / 31); pal[1][3] = 255;
+    if (!allow_punch || c0 > c1) {
+        for (int c = 0; c < 3; c++) { pal[2][c] = (uint8_t)((2 * pal[0][c] + pal[1][c]) / 3); pal[3][c] = (uint8_t)((pal[0][c] + 2 * pal[1][c]) / 3); }
+        pal[2][3] = pal[3][3] = 255;
+    } else {
+        for (int c = 0; c < 3; c++) { pal[2][c] = (uint8_t)((pal[0][c] + pal[1][c]) / 2); pal[3][c] = 0; }
+        pal[2][3] = 255; pal[3][3] = 0;
+    }
+    uint32_t bits = (uint32_t)blk[4] | ((uint32_t)blk[5] << 8) | ((uint32_t)blk[6] << 16) | ((uint32_t)blk[7] << 24);
+    for (int i = 0; i < 16; i++) memcpy(rgba[i], pal[(bits >> (2 * i)) & 3], 4);
+}
+static void bc_decode_cpu(uint8_t bc_fmt, const uint8_t *src, uint32_t w, uint32_t h, uint32_t wb, uint32_t hb, uint8_t *dst) {
+    if (bc_fmt == 7) {  // R4G4B4A4 -> R8G8B8A8
+        const uint16_t *p = (const uint16_t *)src;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint16_t v = p[y * wb + x];
+                uint8_t *o = dst + ((uint64_t)y * w + x) * 4;
+                o[0] = (uint8_t)(((v >> 12) & 15) * 17); o[1] = (uint8_t)(((v >> 8) & 15) * 17);
+                o[2] = (uint8_t)(((v >> 4) & 15) * 17);  o[3] = (uint8_t)((v & 15) * 17);
+            }
+        return;
+    }
+    uint32_t bpb = (bc_fmt == 1 || bc_fmt == 4 || bc_fmt == 5) ? 8 : 16;
+    for (uint32_t by = 0; by < hb; by++) {
+        for (uint32_t bx = 0; bx < wb; bx++) {
+            const uint8_t *blk = src + ((uint64_t)by * wb + bx) * bpb;
+            uint8_t px[16][4];
+            if (bc_fmt == 1) {
+                bc_decode_rgb565_blk(blk, px, true);
+            } else if (bc_fmt == 2) {
+                bc_decode_rgb565_blk(blk + 8, px, false);
+                for (int i = 0; i < 16; i++) {
+                    uint8_t nib = (i & 1) ? (blk[i / 2] >> 4) : (blk[i / 2] & 15);
+                    px[i][3] = (uint8_t)(nib * 17);
+                }
+            } else if (bc_fmt == 3) {
+                uint8_t a[16];
+                bc_decode_alpha_blk(blk, a, false);
+                bc_decode_rgb565_blk(blk + 8, px, false);
+                for (int i = 0; i < 16; i++) px[i][3] = a[i];
+            } else if (bc_fmt == 4 || bc_fmt == 5) {
+                uint8_t r[16];
+                bc_decode_alpha_blk(blk, r, bc_fmt == 5);
+                for (int i = 0; i < 16; i++) { px[i][0] = r[i]; px[i][1] = 0; px[i][2] = 0; px[i][3] = 255; }
+            } else {  // BC5_UNORM
+                uint8_t r[16], g[16];
+                bc_decode_alpha_blk(blk, r, false);
+                bc_decode_alpha_blk(blk + 8, g, false);
+                for (int i = 0; i < 16; i++) { px[i][0] = r[i]; px[i][1] = g[i]; px[i][2] = 0; px[i][3] = 255; }
+            }
+            for (uint32_t py = 0; py < 4 && by * 4 + py < h; py++)
+                for (uint32_t px_ = 0; px_ < 4 && bx * 4 + px_ < w; px_++)
+                    memcpy(dst + ((uint64_t)(by * 4 + py) * w + (bx * 4 + px_)) * 4, px[py * 4 + px_], 4);
+        }
+    }
+}
+
 static uint64_t full_hash_budget, full_hash_budget_frame;
 
 // Four independent lanes (one serial multiply chain ran at ~1.5 bytes/cycle; dynamic textures are hashed every
@@ -1120,7 +1231,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 (unsigned long long)total, (unsigned long long)h, t->flags, (unsigned long long)frame);
     }
     bool snorm_sub = b->guest_format == mf.vf && !b->debandable && !b->hdr_window;  // (create_image: SNORM drawn as floats)
-    if (b->format != mf.vf && !b->astc_bw && !snorm_sub) return;  // unsupported format: nothing sensible to copy
+    if (b->format != mf.vf && !b->astc_bw && !b->bc_fmt && !snorm_sub) return;  // unsupported format: nothing sensible to copy
     // ODYSSEY_LOG_UPLOAD_MS=<ms>: uploads that took longer (texture, format, size, the ASTC decode's share)
     static double log_up = -2;
     if (log_up == -2) log_up = getenv("ODYSSEY_LOG_UPLOAD_MS") ? atof(getenv("ODYSSEY_LOG_UPLOAD_MS")) : -1;
@@ -1161,6 +1272,26 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                                                         l.h < level_h(b, lv) || tex_scaled(b) ? l.h : level_h(b, lv), 1}};
                 vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
     vk_checkpoint(cb, "upload image %p %ux%ux%u lv %u layer %u fmt %d", (void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageExtent.depth, rg.imageSubresource.mipLevel, rg.imageSubresource.baseArrayLayer, (int)b->format);
+                vk_copy_buffer_to_image(cb, b, s.buf, &rg);
+                continue;
+            }
+            if (b->bc_fmt) {  // CPU BC1-BC5 / R4G4B4A4 decode fallback (#193)
+                const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
+                uint64_t bsz = (uint64_t)l.wb * l.hb * fi->bpb;
+                uint8_t *blocks = malloc(bsz ? bsz : 1);
+                if (!blocks) return;
+                if (linear) {
+                    if (!nvn_linear_copy_rows(blocks, bsz, src, total, t->stride, (uint64_t)l.wb * fi->bpb, l.hb)) {
+                        free(blocks); return;
+                    }
+                } else tegra_deswizzle(src, blocks, l.wb, l.hb, 1, fi->bpb, l.block_height_log2, l.block_depth_log2);
+                VkSpan s = vk_transient((uint64_t)l.w * l.h * 4, 16);
+                bc_decode_cpu(b->bc_fmt, blocks, l.w, l.h, l.wb, l.hb, s.ptr);
+                free(blocks);
+                VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l.w, .bufferImageHeight = l.h,
+                                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
+                                        .imageExtent = {l.w < level_w(b, lv) || tex_scaled(b) ? l.w : level_w(b, lv),
+                                                        l.h < level_h(b, lv) || tex_scaled(b) ? l.h : level_h(b, lv), 1}};
                 vk_copy_buffer_to_image(cb, b, s.buf, &rg);
                 continue;
             }
@@ -1479,9 +1610,11 @@ static ViewEnt view_tab[VIEW_TAB];
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
 static void views_forget(TexBackend *b) {
+    if (!b || !b->view_count) return;  // fast path: skip O(16384) scan when this texture has no cached views
     vk_view_gen++;
     for (int i = 0; i < VIEW_TAB; i++)
         if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; }
+    b->view_count = 0;
 }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
@@ -1506,8 +1639,13 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
         return VK_NULL_HANDLE;
     }
     ViewEnt *e = &view_tab[slot];
-    if (e->b) { defer((Dead){.view = e->view}); vk_view_gen++; }  // evict (16 probes taken)
+    if (e->b) {
+        if (e->b->view_count > 0) e->b->view_count--;
+        defer((Dead){.view = e->view});
+        vk_view_gen++;
+    }  // evict (16 probes taken)
     *e = (ViewEnt){b, k1, k2, v};
+    if (b->view_count < UINT16_MAX) b->view_count++;
     return v;
 }
 

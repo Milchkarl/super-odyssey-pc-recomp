@@ -33,7 +33,8 @@ static inline int settings_display_height(int mode) {
 enum { ANISO_GAME = 0 };
 // Frame rate: FPS_90 / FPS_120 draw 90 / 120 times a second with gameplay at its 60 (runtime/hle/odyssey_120.c); FPS_60
 // as on the Switch
-enum { FPS_60 = 0, FPS_90 = 1, FPS_120 = 2, FPS_72, FPS_100, FPS_144, FPS_165, FPS_180, FPS_240, FPS_80, FPS_AUTO, FPS_COUNT };  // (FPS_80: #239, a third of 240 Hz)
+enum { FPS_60 = 0, FPS_90 = 1, FPS_120 = 2, FPS_72, FPS_100, FPS_144, FPS_165, FPS_180, FPS_240, FPS_80,
+       FPS_30, FPS_40, FPS_45, FPS_AUTO, FPS_COUNT };  // (FPS_80: #239; FPS_30/40/45: #244 low-end & Deck OLED caps)
 int settings_fps_hz(int frame_rate);  // FPS_* -> frames per second (60, 90, 120, 72 ...; FPS_AUTO: from the display)
 int settings_game_hz(void);           // the chosen frame rate's frames per second
 extern volatile int g_display_hz;     // (the renderer) the display's refresh rate, whole Hz (0: not known)
@@ -58,7 +59,7 @@ enum { PROMPTS_AUTO = 0, PROMPTS_CONTROLLER = 1, PROMPTS_KEYBOARD = 2, PROMPTS_S
 // Language preference (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
 // host locale ($LC_ALL / $LC_MESSAGES / $LANG); the rest are the codes of the languages the game has text for.
-enum { LANG_AUTO = 0, LANG_PT_BR = 12, N_LANGUAGES = 13 };
+enum { LANG_AUTO = 0, LANG_PT_BR = 12, LANG_ES_419 = 13, N_LANGUAGES = 14 };
 // The menu's own language: Auto follows the game's (when this menu has a translation for it), or a fixed one
 // (the same list as the game's: an index into g_language_codes / g_language_names, 0 = Auto; a language with no
 // translation file in lang/ shows the menu in English)

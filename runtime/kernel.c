@@ -1,4 +1,7 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <errno.h>  // (a platform call's reason, in the svc 0x74/0x75 errors)
 #include <stdlib.h>
 #include <string.h>
@@ -73,9 +76,14 @@ static KThread *g_syncwaiters;
 static void wake(KThread *t) { pthread_cond_signal(&t->cond); }
 
 void kernel_signal(KObject *o) {
-    // caller holds g_klock
+    // caller holds g_klock: wake only threads actually waiting on `o` (avoids 440 Hz global thundering herd)
     o->signaled = true;
-    for (KThread *t = g_syncwaiters; t; t = t->snext) wake(t);
+    for (KThread *t = g_syncwaiters; t; t = t->snext) {
+        if (t->sync_n > 16) { wake(t); continue; }
+        for (int i = 0; i < t->sync_n; i++) {
+            if (t->sync_objs[i] == o) { wake(t); break; }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ time
@@ -323,6 +331,7 @@ static void *thread_main(void *arg) {
 static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int prio, int core) {
     KThread *t = calloc(1, sizeof *t);
     pthread_cond_init(&t->cond, NULL);
+    pthread_cond_init(&t->gcond, NULL);
     t->obj.type = KOBJ_THREAD;
     t->entry = entry;
     t->prio = prio;
@@ -436,7 +445,8 @@ static void gate_leave(KThread *t) {
     t->gate_held = false;
     if (g->owner == t) g->owner = NULL;
     gate_update_preempt(g);
-    pthread_cond_broadcast(&g->cv);
+    KThread *next = gate_best(g);
+    if (next) pthread_cond_signal(&next->gcond);
     pthread_mutex_unlock(&g->m);
 }
 
@@ -473,7 +483,7 @@ static void gate_enter(KThread *t) {
         gate_update_preempt(g);
         struct timespec ts;
         deadline(&ts, 2000000);
-        pthread_cond_timedwait(&g->cv, &g->m, &ts);
+        pthread_cond_timedwait(&t->gcond, &g->m, &ts);
         if (g_rt_unwind) { give_up = true; break; }
         if (plat_now_ns() - t0 > GATE_GIVE_UP_MS * 1000000ull) {
             static _Atomic int nlog;
@@ -774,14 +784,16 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
             }
     }
     for (;;) {
+        t->sync_n = count;
         for (int i = 0; i < count; i++) {
             KObject *o = handle_get(hs[i]);
-            if (!o) { r = R_INVALID_HANDLE; goto out; }
-            if (o->signaled) { *index = i; r = R_OK; goto out; }
+            if (!o) { t->sync_n = 0; r = R_INVALID_HANDLE; goto out; }
+            if (i < 16) t->sync_objs[i] = o;
+            if (o->signaled) { t->sync_n = 0; *index = i; r = R_OK; goto out; }
         }
-        if (t->cancel) { t->cancel = false; r = R_CANCELLED; goto out; }
-        if (g_rt_unwind) { r = R_CANCELLED; goto out; }
-        if (timeout == 0) { r = R_TIMEOUT; goto out; }
+        if (t->cancel) { t->cancel = false; t->sync_n = 0; r = R_CANCELLED; goto out; }
+        if (g_rt_unwind) { t->sync_n = 0; r = R_CANCELLED; goto out; }
+        if (timeout == 0) { t->sync_n = 0; r = R_TIMEOUT; goto out; }
         t->in_sync_wait = true;
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
@@ -789,6 +801,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
         t->in_sync_wait = false;
+        t->sync_n = 0;
         if (!ok) { r = R_TIMEOUT; goto out; }
     }
 out:
@@ -936,8 +949,15 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x0D: {  // SetThreadPriority
         KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
-        if (o && (KThread *)o == t_cur) plat_thread_guest_priority(guest_prio_high((int)x[1]));  // (its own: see thread_main)
+        if (o && o->type == KOBJ_THREAD) {
+            KThread *th = (KThread *)o;
+            th->prio = (int)x[1];
+            bool high = guest_prio_high(th->prio);
+            if (th == t_cur) plat_thread_guest_priority(high);
+#ifdef _WIN32
+            else if (th->win_handle) SetThreadPriority((HANDLE)th->win_handle, high ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+#endif
+        }
         x[0] = o ? R_OK : R_INVALID_HANDLE;
         break;
     }

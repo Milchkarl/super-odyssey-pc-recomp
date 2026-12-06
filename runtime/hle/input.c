@@ -588,6 +588,8 @@ void input_reset(void) {
     memset(keys_down, 0, sizeof keys_down);
     recompute_keyboard();
     atomic_store(&pending_presses, 0);
+    atomic_store(&shake_pad_down, false);
+    atomic_store(&walk_pad_down, false);
     input_cappy_reset_presses();
     mouse_forget();
 }
@@ -818,10 +820,32 @@ static void motion_push(uint64_t now) {
         // -4 with ODYSSEY_PAD_STYLE=dual threw Cappy down to roll on the ground; as a Pro Controller, a spin)
         bool downflick = now < atomic_load(&downflick_inject_until_ns);
         bool upflick = !downflick && now < atomic_load(&upflick_inject_until_ns);
-        bool flip = (mot.shake_ticks++ / 3) & 1;
-        f[0] = 0, f[1] = flip ? 3.5f : -3.5f, f[2] = -1;
-        f[3] = upflick ? up_turn : downflick ? -up_turn : 0, f[4] = upflick || downflick ? 0 : flick ? 4.0f : 0,
-        f[5] = upflick || downflick || flick ? 0 : flip ? 1.5f : -1.5f;
+        uint32_t tk = mot.shake_ticks++;
+        if (upflick || downflick || flick) {
+            // Directional flick (#204): 6-tick (30 ms) gyro pre-roll fills SMO's 6-sample gyro average BEFORE the
+            // accel spike arrives; then one finite impulse (ticks 6..11), then neutral settle so it never double-triggers homing.
+            float gx = upflick ? up_turn : downflick ? -up_turn : 0.0f;
+            float gy = (upflick || downflick) ? 0.0f : 4.0f;
+            if (tk < 6) {
+                f[0] = 0; f[1] = 0; f[2] = -1;
+                f[3] = gx; f[4] = gy; f[5] = 0;
+            } else if (tk < 12) {
+                f[0] = 0; f[1] = (tk < 9) ? 3.5f : -3.5f; f[2] = -1;
+                f[3] = gx; f[4] = gy; f[5] = 0;
+            } else {
+                f[0] = 0; f[1] = 0; f[2] = -1;
+                f[3] = 0; f[4] = 0; f[5] = 0;
+            }
+        } else {
+            // Held Shake (#168): 10-tick (50 ms) cycle with a 4-tick neutral rest window so SMO cleanly re-arms
+            // continuous rolls and 33 ms frames don't self-cancel +3.5/-3.5 in one read.
+            uint32_t ph = tk % 10;
+            f[0] = 0; f[2] = -1;
+            f[3] = 0; f[4] = 0;
+            if (ph < 3) { f[1] = 3.5f; f[5] = 1.5f; }
+            else if (ph < 6) { f[1] = -3.5f; f[5] = -1.5f; }
+            else { f[1] = 0.0f; f[5] = 0.0f; }
+        }
         // (Tests for #204 / #168 - the Spin throw button with a gyro controller gives fewer spins than the keyboard:
         // ODYSSEY_SHAKE_KEEP_POSE=1 keeps the controller's real pose while it shakes, where the level one below replaces
         // it - a flat controller reads (-1, -1, 1) as the game has it, so the pose turns half a turn as the swing begins -
@@ -877,6 +901,7 @@ int input_motion_calibration(void) {
 }
 
 static void motion_open(void) {
+    if (motion_src_id == DSU_JOYSTICK_ID) return;  // don't clobber an active DSU motion stream on pad events (#156)
     bool a = false, g = false;
     SDL_Gamepad *src = pad;
     // (Steam's virtual controller: it lists a gyro and an accelerometer but sends zeros - the owner's Deck 2026-11-19)
@@ -1106,12 +1131,14 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
     // in one burst: within 20 ms these states were filled at the game's clock between its reports, a repeat of the
     // last reading, and aiming with it stuttered. Its reports carry their own times, so it gets 60 ms.)
     uint64_t live_ns = motion_src_id && switch2_owns(motion_src_id) ? 60000000ull : 20000000ull;
-    bool sensor_live = live && mot.has_gyro && mot.last_push_ns && now - mot.last_push_ns < live_ns && !shake_held(now);
+    bool shaking = shake_held(now);
+    bool sensor_live = live && mot.has_gyro && mot.last_push_ns && now - mot.last_push_ns < live_ns && !shaking;
     if (!sensor_live) {
         uint64_t prev = mot.last_push_ns;
         uint64_t due = prev && now > prev ? (now - prev) / MOTION_TICK_NS : 1;
         bool gap = due > 16;
         if (due > 16) due = 16;
+        if (shaking && due > 3) due = 3;  // cap synthetic shake batch to one half-phase so 33 ms frames don't self-cancel (#168/#204)
         if (!due && !mot.hist_n) due = 1;
         for (uint64_t i = 0; i < due; i++) motion_push(now);
         // (the rest of a 5 ms step carried to the next read: #185 - set to now, it was dropped at every read, and the
@@ -1281,7 +1308,7 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
         if (e->gsensor.which == DSU_JOYSTICK_ID) {  // (hle/dsu.c)
-            if (e->gsensor.sensor == SDL_SENSOR_INVALID) { if (motion_src_id == DSU_JOYSTICK_ID) motion_open(); break; }
+            if (e->gsensor.sensor == SDL_SENSOR_INVALID) { if (motion_src_id == DSU_JOYSTICK_ID) { motion_src_id = 0; motion_open(); } break; }
             if (motion_src_id != DSU_JOYSTICK_ID) motion_use_dsu();
         }
         motion_event(&e->gsensor);
@@ -1308,6 +1335,25 @@ void input_handle_event(const SDL_Event *e) {
         if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && abs(e->gaxis.value) > 16000)
             kbprompts_note_device(false), pointer_note_device(true);
         recompute_pad();
+        if (pad) {
+            // Rising-edge detection for triggers bound to Spin / Up / Down / Screenshot actions (20413c8 miss)
+            static bool prev_lt, prev_rt;
+            bool lt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000;
+            bool rt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000;
+            if (lt && !prev_lt) {
+                if (g_settings.spin_pad == PADB_LTRIGGER) atomic_store(&spin_pad_pressed, true);
+                if (g_settings.shot_pad == PADB_LTRIGGER) atomic_store(&shot_pad_pressed, true);
+                if (g_settings.up_pad == PADB_LTRIGGER) atomic_store(&up_pad_pressed, true);
+                if (g_settings.down_pad == PADB_LTRIGGER) atomic_store(&down_pad_pressed, true);
+            }
+            if (rt && !prev_rt) {
+                if (g_settings.spin_pad == PADB_RTRIGGER) atomic_store(&spin_pad_pressed, true);
+                if (g_settings.shot_pad == PADB_RTRIGGER) atomic_store(&shot_pad_pressed, true);
+                if (g_settings.up_pad == PADB_RTRIGGER) atomic_store(&up_pad_pressed, true);
+                if (g_settings.down_pad == PADB_RTRIGGER) atomic_store(&down_pad_pressed, true);
+            }
+            prev_lt = lt; prev_rt = rt;
+        }
         {   // the shake button (Controls: "Shake button"): held -> the game sees a shaken controller (hid_sixaxis_states)
             int b = g_settings.motion_shake_pad;
             bool down = false;

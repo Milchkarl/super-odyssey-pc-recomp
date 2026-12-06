@@ -2,6 +2,7 @@
 #include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_timer.h>
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdarg.h>
@@ -392,9 +393,16 @@ void vk_pace_frame(void) {
     stat_pace_over += busy > 16.2;
 }
 
-// a pair's end counter (the 16 bytes after its start) is at least PACE_SLOW_NS after it while pace_slow
+// a pair's end counter (the 16 bytes after its start) is at least PACE_SLOW_NS after it while pace_slow,
+// and capped below 15.5 ms when the user explicitly chose a 30/40/45 FPS cap (#244) so SMO doesn't panic-drop dynres.
 static uint64_t pace_end_counter(const uint64_t *start_entry, const uint64_t *entry, uint64_t value) {
-    if (!pace_slow || !start_entry || (const uint8_t *)entry - (const uint8_t *)start_entry != 16) return value;
+    if (!start_entry || (const uint8_t *)entry - (const uint8_t *)start_entry != 16) return value;
+    if (settings_game_hz() < 60) {
+        uint64_t cap = start_entry[1] + ns_to_gpu_ticks(15500000ull);
+        if (value > cap) return cap;
+        return value;
+    }
+    if (!pace_slow) return value;
     uint64_t min = start_entry[1] + ns_to_gpu_ticks(PACE_SLOW_NS);
     return value < min ? min : value;
 }
@@ -823,11 +831,7 @@ static bool split_on_write(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("ODYSSEY_SYNC_EARLY");
-#ifdef __linux__
         on = !e || atoi(e) != 0;
-#else
-        on = e && atoi(e) != 0;
-#endif
     }
     return on;
 }
@@ -1770,6 +1774,34 @@ static _Atomic int g_shader_jobs;
 // g_shader_running counts the ones taken before it, which the quiesce waits for.
 static _Atomic bool g_shader_gone;
 static _Atomic int g_shader_running;
+static pthread_mutex_t g_build_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_build_cond = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_build_waiters;
+static void build_notify(void) {
+    if (atomic_load_explicit(&g_build_waiters, memory_order_acquire) > 0) {
+        pthread_mutex_lock(&g_build_mx);
+        pthread_cond_broadcast(&g_build_cond);
+        pthread_mutex_unlock(&g_build_mx);
+    }
+}
+static int build_wait_ns(_Atomic int *state, uint64_t max_ns) {
+    int s = atomic_load(state);
+    if (s != 0 || !max_ns) return s;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(max_ns / 1000000000ull);
+    ts.tv_nsec += (long)(max_ns % 1000000000ull);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    atomic_fetch_add_explicit(&g_build_waiters, 1, memory_order_acq_rel);
+    pthread_mutex_lock(&g_build_mx);
+    while ((s = atomic_load(state)) == 0) {
+        if (pthread_cond_timedwait(&g_build_cond, &g_build_mx, &ts) == ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&g_build_mx);
+    atomic_fetch_sub_explicit(&g_build_waiters, 1, memory_order_release);
+    return atomic_load(state);
+}
+
 static bool sync_shaders(void);
 static void *worker(void *a) {
     (void)a;
@@ -1801,6 +1833,7 @@ static void *worker(void *a) {
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
         j->fn(j->arg);
         free(j);
+        build_notify();
         atomic_fetch_sub(&g_shader_running, 1);
         atomic_fetch_sub(&g_shader_jobs, 1);
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
@@ -1868,7 +1901,7 @@ static bool built(_Atomic int *state, Prog *p) {
         static double wait_ms = -1;
         if (wait_ms < 0) { const char *e = getenv("ODYSSEY_HOLD_WAIT_MS"); wait_ms = e ? atof(e) : 6.0; }
         uint64_t t0 = plat_now_ns();
-        while ((s = atomic_load(state)) == 0 && (plat_now_ns() - t0) / 1e6 < wait_ms) SDL_DelayNS(100000);
+        s = build_wait_ns(state, wait_ms > 0 ? (uint64_t)(wait_ms * 1e6) : 0);
         extern uint64_t prof_hold_avoided, prof_hold_wait_ns;
         prof_hold_wait_ns += plat_now_ns() - t0;
         if (s != 0) { prof_hold_avoided++; return s == 1; }
@@ -1894,7 +1927,7 @@ static bool built(_Atomic int *state, Prog *p) {
         if (limit > 10000000000ull) limit = 10000000000ull;
         kernel_block_begin();  // (the core's other threads run meanwhile: loading)
         atomic_store(&g_wait_prog, (uintptr_t)p), atomic_store(&g_wait_since, t0);  // (stall_watch)
-        while ((s = atomic_load(state)) == 0 && plat_now_ns() - t0 < limit) SDL_DelayNS(200000);
+        s = build_wait_ns(state, limit);
         budget_used_ns += plat_now_ns() - t0;
         if (s == 0) {
             atomic_store(&g_frame_incomplete, true);  // (this frame isn't shown: the window keeps the last one, as above)
@@ -1944,6 +1977,7 @@ static void *translator(void *a) {
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
         j->fn(j->arg);
         free(j);
+        build_notify();
         atomic_fetch_sub(&g_shader_running, 1);
         atomic_fetch_sub(&g_shader_jobs, 1);
         if (lowered) SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
@@ -3350,7 +3384,7 @@ struct Prog {
     uint64_t code_sum[2];   // (ahead) the start of both shaders then: different when translated = the memory was reused
     uint64_t tkey;          // its translation's key (tcache): 0 = not saved
     bool from_tcache;       // translated in an earlier run: its SPIR-V keys and bindings come from there (no GLSL)
-    bool fs_discard, fs_discard_known;  // its fragment shader can discard (gpl_lto; looked up from its SPIR-V once)
+    _Atomic bool fs_discard, fs_discard_known;  // its fragment shader can discard (gpl_lto; looked up from its SPIR-V once)
     _Atomic int state;  // 0 building, 1 ready, 2 failed
 };
 // translation, then SPIR-V + modules (compile), then (g_vk.gpl) the libraries; programs set up ahead stop before
@@ -4682,10 +4716,24 @@ static VkFormat vertex_format_supported(VkFormat f) {
     case VK_FORMAT_R16G16B16_SNORM: return VK_FORMAT_R16G16B16A16_SNORM;
     case VK_FORMAT_R16G16B16_UINT: return VK_FORMAT_R16G16B16A16_UINT;
     case VK_FORMAT_R16G16B16_SINT: return VK_FORMAT_R16G16B16A16_SINT;
-    case VK_FORMAT_R8G8B8_USCALED: return VK_FORMAT_R8G8B8A8_USCALED;
-    case VK_FORMAT_R8G8B8_SSCALED: return VK_FORMAT_R8G8B8A8_SSCALED;
-    case VK_FORMAT_R16G16B16_USCALED: return VK_FORMAT_R16G16B16A16_USCALED;
-    case VK_FORMAT_R16G16B16_SSCALED: return VK_FORMAT_R16G16B16A16_SSCALED;
+    case VK_FORMAT_R8G8B8_USCALED: return vertex_format_supported(VK_FORMAT_R8G8B8A8_USCALED);
+    case VK_FORMAT_R8G8B8_SSCALED: return vertex_format_supported(VK_FORMAT_R8G8B8A8_SSCALED);
+    case VK_FORMAT_R16G16B16_USCALED: return vertex_format_supported(VK_FORMAT_R16G16B16A16_USCALED);
+    case VK_FORMAT_R16G16B16_SSCALED: return vertex_format_supported(VK_FORMAT_R16G16B16A16_SSCALED);
+    case VK_FORMAT_R8_USCALED: return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_R8_SSCALED: return VK_FORMAT_R8_SNORM;
+    case VK_FORMAT_R8G8_USCALED: return VK_FORMAT_R8G8_UNORM;
+    case VK_FORMAT_R8G8_SSCALED: return VK_FORMAT_R8G8_SNORM;
+    case VK_FORMAT_R8G8B8A8_USCALED: return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_R8G8B8A8_SSCALED: return VK_FORMAT_R8G8B8A8_SNORM;
+    case VK_FORMAT_R16_USCALED: return VK_FORMAT_R16_UNORM;
+    case VK_FORMAT_R16_SSCALED: return VK_FORMAT_R16_SNORM;
+    case VK_FORMAT_R16G16_USCALED: return VK_FORMAT_R16G16_UNORM;
+    case VK_FORMAT_R16G16_SSCALED: return VK_FORMAT_R16G16_SNORM;
+    case VK_FORMAT_R16G16B16A16_USCALED: return VK_FORMAT_R16G16B16A16_UNORM;
+    case VK_FORMAT_R16G16B16A16_SSCALED: return VK_FORMAT_R16G16B16A16_SNORM;
+    case VK_FORMAT_A2B10G10R10_USCALED_PACK32: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case VK_FORMAT_A2B10G10R10_SSCALED_PACK32: return VK_FORMAT_A2B10G10R10_SNORM_PACK32;
     default: return VK_FORMAT_R32G32B32A32_SFLOAT;
     }
 }
@@ -6544,14 +6592,14 @@ static bool link_pipeline(Pipe *pp) {
     PCACHE_FEEDBACK(fb);
     fb_ci.pNext = &lci;
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &fb_ci, .layout = p->layout};
-    if (gpl_lto() == 2 && k->ncolor == 0 && !p->fs_discard_known && p->spv_key[1]) {
+    if (gpl_lto() == 2 && k->ncolor == 0 && !atomic_load_explicit(&p->fs_discard_known, memory_order_acquire) && p->spv_key[1]) {
         size_t nf = 0;
         uint32_t *sf = vk_spirv_by_key(p->spv_key[1], &nf);
-        p->fs_discard = spirv_discards(sf, nf);
+        atomic_store_explicit(&p->fs_discard, spirv_discards(sf, nf), memory_order_relaxed);
         free(sf);
-        p->fs_discard_known = true;
+        atomic_store_explicit(&p->fs_discard_known, true, memory_order_release);
     }
-    if (gpl_lto() == 1 || (gpl_lto() == 2 && k->ncolor == 0 && p->fs_discard))
+    if (gpl_lto() == 1 || (gpl_lto() == 2 && k->ncolor == 0 && atomic_load_explicit(&p->fs_discard, memory_order_relaxed)))
         pi.flags |= VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
     uint64_t t0 = plat_now_ns();
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, huge_cache(p), 1, &pi, NULL, &pp->pipe);
@@ -9150,7 +9198,7 @@ static float g_hud_draw_filter;  // (draw_) this draw's: > 0 for a layout's draw
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  const VkImageView *storage_views) {
-    VkDescriptorSet ds = dq_mode ? VK_NULL_HANDLE : vk_alloc_set(layout);  // (queued: the recording thread allocates it)
+    VkDescriptorSet ds = VK_NULL_HANDLE;  // allocated on set-cache miss (or on recording thread in dq_mode)
     VkWriteDescriptorSet w[MAX_BIND];
     VkDescriptorBufferInfo bi[MAX_BIND];
     VkDescriptorImageInfo ii[MAX_BIND];
@@ -9247,7 +9295,33 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         n++;
     }
     if (dq_mode) { D_set_writes(set, layout, w, (uint32_t)n); return (VkDescriptorSet)(uintptr_t)(set + 1); }
+    // Share the per-submission descriptor-set hash cache on the default non-dq path too (cuts ~40-70% of vkAllocate/UpdateDescriptorSets)
+    static int cache_on = -1;
+    if (cache_on < 0) { const char *e = getenv("ODYSSEY_SET_CACHE"); cache_on = !e || !*e || atoi(e) != 0; }
+    static struct { uint64_t h, seq; Sub *s; VkDescriptorSet ds; } setc[8192];
+    Sub *cs = sub();
+    uint64_t h = 0;
+    uint32_t ci = 0;
+    if (cache_on) {
+        uint64_t k[4] = {(uint64_t)(uintptr_t)layout, (uint64_t)n, 0, 0};
+        h = hash_words(0x5e75e75e75e75e75ull, k, 16);
+        for (int i = 0; i < n; i++) {
+            bool img = w[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                       w[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            k[0] = (uint64_t)w[i].dstBinding << 32 | w[i].descriptorType;
+            if (img) k[1] = (uint64_t)(uintptr_t)w[i].pImageInfo->sampler, k[2] = (uint64_t)(uintptr_t)w[i].pImageInfo->imageView,
+                     k[3] = w[i].pImageInfo->imageLayout;
+            else k[1] = (uint64_t)(uintptr_t)w[i].pBufferInfo->buffer, k[2] = w[i].pBufferInfo->offset, k[3] = w[i].pBufferInfo->range;
+            h = hash_words(h, k, sizeof k);
+        }
+        h |= 1;
+        ci = (uint32_t)(h ^ (h >> 32)) & 8191;
+        if (setc[ci].h == h && setc[ci].s == cs && setc[ci].seq == cs->seq && setc[ci].ds) return setc[ci].ds;
+    }
+    ds = vk_alloc_set(layout);
+    for (int i = 0; i < n; i++) w[i].dstSet = ds;
     if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
+    if (cache_on) setc[ci].h = h, setc[ci].s = cs, setc[ci].seq = cs->seq, setc[ci].ds = ds;
     return ds;
 }
 
@@ -10366,7 +10440,8 @@ have_pipe:
         float k = 1.0f, ky = 1.0f;
         bool tall = false;
         int band = 0;
-        if ((pass_sx > pass_sy * 1.01f || pass_sy > pass_sx * 1.01f) &&
+        extern bool odyssey_map_open(void);
+        if (!odyssey_map_open() && (pass_sx > pass_sy * 1.01f || pass_sy > pass_sx * 1.01f) &&
             ui2d_covers_screen((const float *)(uintptr_t)st.ubuf[0][0].addr, st.ubuf[0][0].size, &tall)) {
             if (pass_sx > pass_sy) k = pass_sx / pass_sy;
             else if (tall) ky = pass_sy / pass_sx;

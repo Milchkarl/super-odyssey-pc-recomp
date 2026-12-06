@@ -583,6 +583,7 @@ static void create_device(void) {
     b->samplerAnisotropy = h->samplerAnisotropy;
     g_vk.feat_aniso = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
+    g_vk.feat_bc = h->textureCompressionBC != 0;
     // (ASTC: Intel's integrated GPUs, Adreno and Apple's decode it themselves, and textures.c made ASTC images there
     // without the feature on - outside Vulkan's rules, on the driver #163 / #199 / #234 crash in. Off: decoded on the
     // CPU, as on desktop GPUs)

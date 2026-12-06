@@ -47,6 +47,7 @@ typedef struct {
     bool placed_heap;  // coherent GPU-owned heap mapped at the guest address (Linux experiment)
     VkDeviceSize placed_align;
     bool feat_aniso;  // samplerAnisotropy enabled (textures.c: the Anisotropic filtering setting)
+    bool feat_bc;     // textureCompressionBC enabled (textures.c: else CPU BC1-BC5 decode for Adreno #193)
     bool feat_astc;   // textureCompressionASTC_LDR enabled: ASTC images made as such (textures.c; else decoded on the CPU)
     bool features_depth_clamp;  // depthClamp enabled (exec.c: nvnCommandBufferSetDepthClamp)
     bool feat_fill_non_solid;   // fillModeNonSolid enabled (exec.c: wireframe / recipe_formats_ok)
@@ -150,6 +151,8 @@ typedef struct TexBackend {
     uint32_t pending_w, pending_h, pending_stride;
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
     bool astc_srgb;
+    uint8_t bc_fmt;     // CPU decode fallback when !feat_bc or format unsupported (#193): 1=BC1, 2=BC2, 3=BC3, 4=BC4U, 5=BC4S, 6=BC5U, 7=R4G4B4A4
+    uint16_t view_count; // live entries in textures.c view_tab (0 skips 16384-slot scan in views_forget)
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     int8_t kbp;        // the game's button icon sheet (nvn/kbprompts.c): 1 yes, -1 no, 0 not looked at
     uint32_t kbp_gen;  // what its icons showed at its last upload (kbprompts_generation)

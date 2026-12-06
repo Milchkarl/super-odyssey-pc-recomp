@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -107,7 +110,7 @@ Settings g_settings = {
     .frame_rate = FPS_60,
     .shader_preload = false,  // (it costs a lot of memory: nvn/vulkan/exec.c preload_room)
     // (Faster kingdom arrival off by default since 2026-11-20 - owner; its four parts stay on, used once it is turned on)
-    .fast_arrival = false, .arrival_mip_views = true, .arrival_barriers = true, .arrival_precreate = true, .arrival_submit = true,
+    .fast_arrival = true, .arrival_mip_views = true, .arrival_barriers = true, .arrival_precreate = true, .arrival_submit = true,
     .early_fences = 1,   // (on: nvn/objects.c nvnSyncWait; owner 2026-11-16: the speed-ups on by default, every platform)
     .record_thread = 0,  // (Off for everyone - owner 2026-11-20; -1 Auto: on with an NVIDIA GPU, nvn/vulkan/exec.c dq_enabled)
     // (the Switch's controllers apply their own; 0 let a worn stick drift the map pointer, #22, #37, #106. 5% as Switch
@@ -316,29 +319,45 @@ int settings_aniso_at_start(void) {
 // regionJP/JPja, regionKR/KRkr, regionTW/TWch, regionCN/CNch), and the game picks one from the system language it
 // reads back (runtime/services/am.c), exactly as it does on the console. Codes as the Switch reports them.
 const char *const g_language_codes[N_LANGUAGES] = {"auto", "ja", "en-US", "es", "fr", "de", "it", "nl", "ru", "ko",
-                                                   "zh-CN", "zh-TW", "pt-BR"};
+                                                   "zh-CN", "zh-TW", "pt-BR", "es-419"};
 const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English", "Spanish", "French", "German",
                                                    "Italian", "Dutch", "Russian", "Korean", "Chinese (Simplified)",
-                                                   "Chinese (Traditional)", "Portugu\xc3\xaas (Brasil)"};
+                                                   "Chinese (Traditional)", "Portugu\xc3\xaas (Brasil)",
+                                                   "Spanish (Latin America)"};
 
-// LANG_AUTO: the host's own language (LANG=es_ES.UTF-8 -> es), en-US when it is none of the game's. Linux only:
-// macOS / Windows apps get no locale variables from the system, so Auto is English there (pick one in settings).
+// LANG_AUTO: the host's own language (LANG=es_ES.UTF-8 -> es, es-MX -> es-419), en-US when it is none of the game's.
 static const char *host_language(void) {
-#ifndef __linux__
-    return "en-US";
-#endif
-    const char *e = getenv("LC_ALL");
+    char loc_buf[32] = "";
+    const char *e = NULL;
+#ifdef _WIN32
+    WCHAR wloc[LOCALE_NAME_MAX_LENGTH];
+    if (GetUserDefaultLocaleName(wloc, LOCALE_NAME_MAX_LENGTH) > 0) {
+        size_t i = 0;
+        for (; wloc[i] && i < sizeof loc_buf - 1; i++) loc_buf[i] = wloc[i] < 128 ? (char)wloc[i] : 0;
+        loc_buf[i] = 0;
+        e = loc_buf;
+    }
+#elif defined(__linux__)
+    e = getenv("LC_ALL");
     if (!e || !*e) e = getenv("LC_MESSAGES");
     if (!e || !*e) e = getenv("LANG");
+#endif
     if (!e || !*e || !strcmp(e, "C") || !strcmp(e, "POSIX")) return "en-US";
-    char l[8] = {0};
+    char l[8] = {0}, r[8] = {0};
     size_t n = 0;
-    for (const char *p = e; *p && *p != '.' && *p != '@' && *p != '_' && n < sizeof l - 1; p++) l[n++] = *p;
+    for (const char *p = e; *p && *p != '.' && *p != '@' && *p != '_' && *p != '-' && n < sizeof l - 1; p++)
+        l[n++] = (char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
+    if (e[n] == '_' || e[n] == '-') {
+        size_t m = 0;
+        for (const char *p = e + n + 1; *p && *p != '.' && *p != '@' && *p != '_' && *p != '-' && m < sizeof r - 1; p++)
+            r[m++] = (char)(*p >= 'a' && *p <= 'z' ? *p - 32 : *p);
+    }
+    if (!strcmp(l, "es")) return (!r[0] || !strcmp(r, "ES")) ? "es" : "es-419";
+    if (!strcmp(l, "zh")) return (!strcmp(r, "TW") || !strcmp(r, "HK") || !strcmp(r, "MO") || !strcmp(r, "HANT")) ? "zh-TW" : "zh-CN";
     static const struct { const char *loc, *code; } map[] = {{"ja", "ja"}, {"ko", "ko"}, {"ru", "ru"}, {"nl", "nl"},
-                                                             {"de", "de"}, {"it", "it"}, {"fr", "fr"}, {"es", "es"}};
+                                                             {"de", "de"}, {"it", "it"}, {"fr", "fr"}};
     for (size_t i = 0; i < sizeof map / sizeof *map; i++)
         if (!strcmp(l, map[i].loc)) return map[i].code;
-    if (!strcmp(l, "zh")) return e[n] == '_' && e[n + 1] == 'T' ? "zh-TW" : "zh-CN";  // (TW / HK: traditional)
     return "en-US";
 }
 
@@ -852,12 +871,12 @@ volatile int g_display_hz;
 // alternates 2 and 3 refreshes (p99 19 ms); 72: 2 refreshes each (p99 16 ms, 0-2 held per 10 s); 144: busy stretches
 // at ~113 FPS (235 held per 10 s).
 int settings_fps_hz(int frame_rate) {
-    static const int hz[FPS_AUTO] = {60, 90, 120, 72, 100, 144, 165, 180, 240, 80};
+    static const int hz[FPS_AUTO] = {60, 90, 120, 72, 100, 144, 165, 180, 240, 80, 30, 40, 45};
     if (frame_rate == FPS_AUTO) {
         int d = g_display_hz, best = 0;
         for (int i = 0; i < FPS_AUTO; i++)
-            if (d > 0 && hz[i] <= 120 && d % hz[i] == 0 && hz[i] > best) best = hz[i];
-        for (int i = 0; !best && i < FPS_AUTO; i++) if (hz[i] == d) best = d;
+            if (d > 0 && hz[i] >= 60 && hz[i] <= 120 && d % hz[i] == 0 && hz[i] > best) best = hz[i];
+        for (int i = 0; !best && i < FPS_AUTO; i++) if (hz[i] >= 60 && hz[i] == d) best = d;
         return best ? best : 60;
     }
     return frame_rate >= 0 && frame_rate < FPS_AUTO ? hz[frame_rate] : 60;

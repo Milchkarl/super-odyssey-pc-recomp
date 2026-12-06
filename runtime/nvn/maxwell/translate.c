@@ -932,19 +932,26 @@ static void emit_tex(Ctx *c, uint64_t w, bool bindless) {
     } else if (lod_mode == 1) {
         strcpy(lod, ", level(0)");
     }
+    char aoffi_expr[192] = "";
     if (aoffi) {
         c->reg_used[pr] = 1;
-        sprintf(off, ", int2(int(r%d << 28) >> 28, int(r%d << 24) >> 28)", pr, pr);
+        // MSL sample(..., int2 offset) requires a compile-time constant; shift UVs by texel offset for runtime AOFFI (#231).
+        if (ncoord == 2)
+            sprintf(aoffi_expr, " + float2(float(int(r%d << 28) >> 28), float(int(r%d << 24) >> 28)) / float2(max(t%d.get_width(), 1u), max(t%d.get_height(), 1u))",
+                    pr, pr, slot, slot);
+        else if (ncoord == 3)
+            sprintf(aoffi_expr, " + float3(float(int(r%d << 28) >> 28), float(int(r%d << 24) >> 28), float(int(r%d << 20) >> 28)) / float3(max(t%d.get_width(), 1u), max(t%d.get_height(), 1u), max(t%d.get_depth(), 1u))",
+                    pr, pr, pr, slot, slot, slot);
         pr++;
     }
     if (dc) { c->reg_used[pr] = 1; sprintf(dref, "as_type<float>(r%d)", pr); pr++; }
     const char *vec = ncoord == 1 ? "" : ncoord == 2 ? "float2" : "float3";
     char call[1024];
     if (dc)
-        sprintf(call, "float4(t%d.sample_compare(s%d, %s(%s)%s%s, %s%s%s))", slot, slot, vec, coords, array ? ", " : "",
+        sprintf(call, "float4(t%d.sample_compare(s%d, %s(%s)%s%s%s, %s%s%s))", slot, slot, vec, coords, aoffi_expr, array ? ", " : "",
                 layer, dref, lod, off);
     else
-        sprintf(call, "t%d.sample(s%d, %s(%s)%s%s%s%s)", slot, slot, vec, coords, array ? ", " : "", layer, lod, off);
+        sprintf(call, "t%d.sample(s%d, %s(%s)%s%s%s%s%s)", slot, slot, vec, coords, aoffi_expr, array ? ", " : "", layer, lod, off);
     write_tex_result(c, slot, call, mask, d, RZ, false, false);
 }
 
@@ -1109,13 +1116,10 @@ static void emit_tmml(Ctx *c, uint64_t w, uint32_t pc, bool bindless) {
         const char *vt = ncoord[ttype] == 1 ? "" : ncoord[ttype] == 2 ? "vec2" : "vec3";
         sp(&c->body, "    { vec2 lod_ = textureQueryLod(t%d, %s(%s));\n", slot, vt, co);
     } else {
+        // MSL calculate_clamped_lod / calculate_unclamped_lod return scalar float and take no array layer (#231).
         const char *mt = ncoord[ttype] == 1 ? "" : ncoord[ttype] == 2 ? "float2" : "float3";
-        char lay[64] = "";
-        if (ttype == 1 || ttype == 3 || ttype == 7) {  // array layer: MSL takes it after the coords
-            c->reg_used[a] = 1;
-            sprintf(lay, ", uint(r%d)", a);
-        }
-        sp(&c->body, "    { float2 lod_ = t%d.calculate_unclamped_lod(s%d, %s(%s)%s);\n", slot, slot, mt, co, lay);
+        sp(&c->body, "    { float2 lod_ = float2(t%d.calculate_clamped_lod(s%d, %s(%s)), t%d.calculate_unclamped_lod(s%d, %s(%s)));\n",
+           slot, slot, mt, co, slot, slot, mt, co);
     }
     int r = d;
     if ((mask & 1) && r != RZ) { c->reg_used[r] = 1; sp(&c->body, "      r%d = uint(max(lod_.x, 0.0f) * 256.0f);\n", r); }
@@ -2400,8 +2404,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             const char *e = getenv("ODYSSEY_SOFT_RADIUS");
             sp(&s, "const float SOFT_R = %.3f;\n", e ? (float)atof(e) : 2.0f);
         }
-        sp(&s, "const vec2 SOFT_DISC[8] = vec2[8](vec2(-0.613, 0.617), vec2(0.170, -0.040), vec2(-0.299, 0.792),\n"
-               "    vec2(0.645, 0.493), vec2(-0.651, 0.718), vec2(0.421, 0.027), vec2(-0.818, -0.410), vec2(0.020, -0.931));\n"
+        // Isotropic 8-tap Vogel spiral disc (even 4-quadrant coverage, eliminates directional shadow shimmer, #203)
+        sp(&s, "const vec2 SOFT_DISC[8] = vec2[8](vec2( 0.250,  0.000), vec2(-0.319,  0.292), vec2( 0.049, -0.557),\n"
+               "    vec2( 0.431,  0.499), vec2(-0.742, -0.130), vec2( 0.654, -0.509), vec2(-0.228,  0.872), vec2(-0.483, -0.841));\n"
                "float softRot() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853; }\n"
                "float softShadow(sampler2DShadow src, vec3 p, vec4 rs) {\n"
                "    vec2 texel = 1.0 / vec2(textureSize(src, 0));\n"
