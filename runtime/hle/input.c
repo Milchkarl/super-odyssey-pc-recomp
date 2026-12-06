@@ -820,32 +820,13 @@ static void motion_push(uint64_t now) {
         // -4 with ODYSSEY_PAD_STYLE=dual threw Cappy down to roll on the ground; as a Pro Controller, a spin)
         bool downflick = now < atomic_load(&downflick_inject_until_ns);
         bool upflick = !downflick && now < atomic_load(&upflick_inject_until_ns);
-        uint32_t tk = mot.shake_ticks++;
-        if (upflick || downflick || flick) {
-            // Directional flick (#204): 6-tick (30 ms) gyro pre-roll fills SMO's 6-sample gyro average BEFORE the
-            // accel spike arrives; then one finite impulse (ticks 6..11), then neutral settle so it never double-triggers homing.
-            float gx = upflick ? up_turn : downflick ? -up_turn : 0.0f;
-            float gy = (upflick || downflick) ? 0.0f : 4.0f;
-            if (tk < 6) {
-                f[0] = 0; f[1] = 0; f[2] = -1;
-                f[3] = gx; f[4] = gy; f[5] = 0;
-            } else if (tk < 12) {
-                f[0] = 0; f[1] = (tk < 9) ? 3.5f : -3.5f; f[2] = -1;
-                f[3] = gx; f[4] = gy; f[5] = 0;
-            } else {
-                f[0] = 0; f[1] = 0; f[2] = -1;
-                f[3] = 0; f[4] = 0; f[5] = 0;
-            }
-        } else {
-            // Held Shake (#168): 10-tick (50 ms) cycle with a 4-tick neutral rest window so SMO cleanly re-arms
-            // continuous rolls and 33 ms frames don't self-cancel +3.5/-3.5 in one read.
-            uint32_t ph = tk % 10;
-            f[0] = 0; f[2] = -1;
-            f[3] = 0; f[4] = 0;
-            if (ph < 3) { f[1] = 3.5f; f[5] = 1.5f; }
-            else if (ph < 6) { f[1] = -3.5f; f[5] = -1.5f; }
-            else { f[1] = 0.0f; f[5] = 0.0f; }
-        }
+        // (1.2.5's shake, kept: a 30 ms turn before the shake's rise, then stillness - tried for #204 on 2026-12-06 -
+        // left in-air presses with no throw at all, keyboard and gyro alike; the game reads a turn before the rise as
+        // the swing's end. Measure any change here with 3+ runs of the spin test: see the motion-swing notes.)
+        bool flip = (mot.shake_ticks++ / 3) & 1;
+        f[0] = 0, f[1] = flip ? 3.5f : -3.5f, f[2] = -1;
+        f[3] = upflick ? up_turn : downflick ? -up_turn : 0, f[4] = upflick || downflick ? 0 : flick ? 4.0f : 0,
+        f[5] = upflick || downflick || flick ? 0 : flip ? 1.5f : -1.5f;
         // (Tests for #204 / #168 - the Spin throw button with a gyro controller gives fewer spins than the keyboard:
         // ODYSSEY_SHAKE_KEEP_POSE=1 keeps the controller's real pose while it shakes, where the level one below replaces
         // it - a flat controller reads (-1, -1, 1) as the game has it, so the pose turns half a turn as the swing begins -
