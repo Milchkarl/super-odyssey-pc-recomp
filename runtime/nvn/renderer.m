@@ -996,9 +996,9 @@ static id<MTLSamplerState> sampler_for(NvnSamplerDesc *d) {
         }
     }
     sd.sAddressMode = modes[0]; sd.tAddressMode = modes[1]; sd.rAddressMode = modes[2];
-    if (d->border_color[0] > 0.5f && d->border_color[1] > 0.5f && d->border_color[2] > 0.5f)
+    if (d->border[0] > 0.5f && d->border[1] > 0.5f && d->border[2] > 0.5f)
         sd.borderColor = MTLSamplerBorderColorOpaqueWhite;
-    else if (d->border_color[3] > 0.5f)
+    else if (d->border[3] > 0.5f)
         sd.borderColor = MTLSamplerBorderColorOpaqueBlack;
     else
         sd.borderColor = MTLSamplerBorderColorTransparentBlack;
