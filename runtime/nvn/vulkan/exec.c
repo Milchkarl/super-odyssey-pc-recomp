@@ -109,7 +109,7 @@ static uint64_t stat_upload_bytes;
 static int prof = -1;
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
-static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+static uint64_t cum_exec, cum_exec_sub, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
 uint64_t prof_up_ns = ~0ull;  // textures.c upload checks (~0: profiling off)
@@ -151,6 +151,8 @@ bool g_debug_frame;
 static char stats_text[2048];
 static bool log_linear(void);
 void vk_collect_dead(void);
+void vk_defer_destroy_buffer(VkBuffer buf, VmaAllocation mem);
+void vk_reaper_drain(void);
 
 // ================================================================== submissions
 // A submission = optional upload command buffer + the main one, signalling the timeline with its number.
@@ -1698,7 +1700,7 @@ static void ring_retire(void) {  // (after each submission; the ring's own chunk
     uint64_t done = vk_completed_seq();
     for (int i = nscr - 1; i >= 0 && nscr > 1; i--) {
         if (i == scr_active || scr[i].seq > done || scr[i].seq + 1200 > submit_seq) continue;
-        vmaDestroyBuffer(g_vk.vma, scr[i].buf, scr[i].mem);
+        vk_defer_destroy_buffer(scr[i].buf, scr[i].mem);
         scr[i] = scr[--nscr];
         if (scr_active == nscr) scr_active = i;
         static int nlog;
@@ -2180,7 +2182,7 @@ bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 extern uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (device.c: the last present's parts)
 extern _Atomic uint64_t g_last_prefetch_ns;  // (textures.c: last vk_tex_prefetch duration)
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
-    static uint64_t last_t, l_exec, l_wait, l_draws, l_subs;
+    static uint64_t last_t, l_exec, l_sub, l_wait, l_draws, l_subs;
     static int nauto;
     uint64_t now = SDL_GetTicksNS();
     static uint64_t hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: the threshold; 50 when prof=1, 22 auto)
@@ -2192,16 +2194,16 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
         extern bool odyssey_scene_warming(void);
         if (prof || (!odyssey_scene_warming() && nauto < 25)) {
             if (!prof) nauto++;
-            uint64_t dt = now - last_t, ex = cum_exec - l_exec, wt = cum_wait - l_wait;
+            uint64_t dt = now - last_t, ex = cum_exec - l_exec, sb = cum_exec_sub - l_sub, wt = cum_wait - l_wait;
             uint64_t pf = atomic_load_explicit(&g_last_prefetch_ns, memory_order_relaxed);
-            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (of which GPU waits %.1f) + present %.1f + prefetch %.1f + other %.1f; %llu draws, "
+            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (list %.1f, submit %.1f, GPU waits %.1f) + present %.1f + prefetch %.1f + other %.1f; %llu draws, "
                 "%llu submits, compiles %d, links %d; present: GPU wait %.1f, acquire %.1f, present call %.1f\n",
-                (unsigned long long)frame, dt / 1e6, ex / 1e6, wt / 1e6, present_ns / 1e6, pf / 1e6,
+                (unsigned long long)frame, dt / 1e6, ex / 1e6, (ex > sb ? ex - sb : 0) / 1e6, sb / 1e6, wt / 1e6, present_ns / 1e6, pf / 1e6,
                 ((double)dt - ex - present_ns - pf) / 1e6, (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
                 atomic_load(&stat_compiles), atomic_load(&stat_links), g_pw_wait_ns / 1e6, g_pw_acquire_ns / 1e6, g_pw_present_ns / 1e6);
         }
     }
-    last_t = now; l_exec = cum_exec; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
+    last_t = now; l_exec = cum_exec; l_sub = cum_exec_sub; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
 }
 
 // Off-render-thread memory & VRAM telemetry snapshot (eliminates 48-71 ms D3DKMT / K32GetProcessMemoryInfo
@@ -9287,9 +9289,11 @@ static void vc_free_dead(bool all) {
     int k = 0;
     for (int i = 0; i < vc_ndead; i++) {
         if (!all && vc_dead[i].seq > done) { vc_dead[k++] = vc_dead[i]; continue; }
-        vmaDestroyBuffer(g_vk.vma, vc_dead[i].b, vc_dead[i].m);
+        if (all) vmaDestroyBuffer(g_vk.vma, vc_dead[i].b, vc_dead[i].m);
+        else vk_defer_destroy_buffer(vc_dead[i].b, vc_dead[i].m);
     }
     vc_ndead = k;
+    if (all) vk_reaper_drain();
 }
 
 static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it are done)
@@ -13561,7 +13565,11 @@ void backend_execute(uint64_t handle) {
     cum_exec += SDL_GetTicksNS() - exec_t0;
     static int sync_submit = -1;
     if (sync_submit < 0) sync_submit = getenv("ODYSSEY_SYNC_SUBMIT") ? 1 : 0;
+    uint64_t sub_t0 = SDL_GetTicksNS();
     renderer_submit();
+    uint64_t sub_dt = SDL_GetTicksNS() - sub_t0;
+    cum_exec_sub += sub_dt;
+    cum_exec += sub_dt;
     vk_render_unlock();
     if (sync_submit) renderer_flush();  // (the wait outside the lock)
 }
