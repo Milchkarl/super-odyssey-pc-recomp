@@ -1518,8 +1518,11 @@ void vk_tex_prefetch(void) {
     static bool idle_loading;
     uint64_t inits = nvn_texture_inits();
     if (inits == idle_inits && loading == idle_loading) return;
+    // In play, allow prefetching up to 4 MB when ASTC is GPU-decoded or native (stays inside the 3 ms frame budget
+    // and prevents first-draw stalls on streamed textures during traversal); keep 256 KB only for CPU-decoded ASTC.
+    uint64_t play_cap = (g_vk.feat_astc || vk_astc_gpu_ready()) ? (4u << 20) : (256u << 10);
     NvnTexture *c[64];
-    int n = nvn_untouched_textures(c, 64, loading ? 0 : 256u << 10);  // (in play, small ones only: see below)
+    int n = nvn_untouched_textures(c, 64, loading ? 0 : play_cap);
     if (!n) { idle_inits = inits, idle_loading = loading; return; }
     uint64_t t0 = SDL_GetTicksNS();
     static uint64_t done, total_ns;
@@ -1546,7 +1549,7 @@ void vk_tex_prefetch(void) {
         }
         // (in play, small ones only: a large one - a CPU-decoded ASTC texture - can take tens of ms, and it may never
         // be drawn; while a stage loads or settles, all)
-        if (!loading && tegra_total_size(&t->layout) > (256u << 10)) continue;
+        if (!loading && tegra_total_size(&t->layout) > play_cap) continue;
         t_prefetch = true;
         TexBackend *b = tex_backend(t);  // (not vk_tex: no read for frame interpolation's bookkeeping)
         if (!b->gpu_owned) upload_texture(t, b);

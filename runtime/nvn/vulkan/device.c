@@ -425,12 +425,17 @@ void vk_device_fault_report(void) {
             (unsigned long long)vend[i].vendorFaultData);
 }
 
+static bool dyn_state_wanted(void) {
+    const char *e = getenv("ODYSSEY_DYN_STATE");
+    return !e || !*e || atoi(e) != 0;
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[32];
+    const char *ext[40];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -540,6 +545,44 @@ static void create_device(void) {
             ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
         }
     }
+    // Dynamic pipeline state extensions (ODYSSEY_DYN_STATE=0 disables): move vertex input, blend/write-mask/a2c,
+    // polygon mode, and depth clamp out of pipeline keys so cold boot & traversal link 5-10x fewer pipelines and
+    // shadow-map depth-clamp draws never recompile pre-rasterization shader libraries (#160).
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    bool has_eds3 = false, has_vids = false, want_dyn_dc = false;
+    if (dyn_state_wanted()) {
+        if (has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &eds3_have};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
+            g_vk.dyn_poly_mode = eds3_have.extendedDynamicState3PolygonMode != 0;
+            want_dyn_dc = eds3_have.extendedDynamicState3DepthClampEnable != 0;
+            g_vk.dyn_blend = eds3_have.extendedDynamicState3ColorBlendEnable &&
+                             eds3_have.extendedDynamicState3ColorBlendEquation &&
+                             eds3_have.extendedDynamicState3ColorWriteMask &&
+                             eds3_have.extendedDynamicState3AlphaToCoverageEnable;
+            if (g_vk.dyn_poly_mode || want_dyn_dc || g_vk.dyn_blend) {
+                has_eds3 = true;
+                ext[n_ext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+            }
+        }
+        if (has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vids_have};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
+            if (vids_have.vertexInputDynamicState) {
+                has_vids = true;
+                g_vk.dyn_vertex_input = true;
+                vids_en.vertexInputDynamicState = VK_TRUE;
+                ext[n_ext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+            }
+        }
+    }
     free(ep);
 
     // features the backend relies on (all present on current desktop drivers)
@@ -647,6 +690,22 @@ static void create_device(void) {
     g_vk.storage_write_without_format = b->shaderStorageImageWriteWithoutFormat;
     if (g_vk.placed_heap) { placed.pNext = f.pNext; f.pNext = &placed; }
     if (g_pw_enabled) { pidf.presentId = VK_TRUE, pwf.presentWait = VK_TRUE, pwf.pNext = f.pNext; f.pNext = &pidf; }
+    if (g_vk.dyn_blend && !h->independentBlend) g_vk.dyn_blend = false;
+    g_vk.dyn_depth_clamp = want_dyn_dc && g_vk.features_depth_clamp;
+    if (has_eds3) {
+        eds3_en.extendedDynamicState3PolygonMode = g_vk.dyn_poly_mode ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3DepthClampEnable = g_vk.dyn_depth_clamp ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3ColorBlendEnable = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3ColorBlendEquation = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3ColorWriteMask = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3AlphaToCoverageEnable = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.pNext = f.pNext;
+        f.pNext = &eds3_en;
+    }
+    if (has_vids) {
+        vids_en.pNext = f.pNext;
+        f.pNext = &vids_en;
+    }
     if (!h->shaderInt64) LOG("[vk] warning: no shaderInt64 (64-bit address math in shaders)\n");
     static const float prios[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     VkDeviceQueueCreateInfo qis[5];
@@ -674,6 +733,29 @@ static void create_device(void) {
     }
 #endif
     VK_CHECK(create_dev(g_vk.phys, &di, NULL, &g_vk.dev));
+    if (g_vk.dyn_poly_mode) {
+        g_vk.fn_set_polygon_mode = (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetPolygonModeEXT");
+        if (!g_vk.fn_set_polygon_mode) g_vk.dyn_poly_mode = false;
+    }
+    if (g_vk.dyn_depth_clamp) {
+        g_vk.fn_set_depth_clamp_enable = (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthClampEnableEXT");
+        if (!g_vk.fn_set_depth_clamp_enable) g_vk.dyn_depth_clamp = false;
+    }
+    if (g_vk.dyn_blend) {
+        g_vk.fn_set_color_blend_enable = (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEnableEXT");
+        g_vk.fn_set_color_blend_equation = (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEquationEXT");
+        g_vk.fn_set_color_write_mask = (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorWriteMaskEXT");
+        g_vk.fn_set_a2c_enable = (PFN_vkCmdSetAlphaToCoverageEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetAlphaToCoverageEnableEXT");
+        if (!g_vk.fn_set_color_blend_enable || !g_vk.fn_set_color_blend_equation ||
+            !g_vk.fn_set_color_write_mask || !g_vk.fn_set_a2c_enable)
+            g_vk.dyn_blend = false;
+    }
+    if (g_vk.dyn_vertex_input) {
+        g_vk.fn_set_vertex_input = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetVertexInputEXT");
+        if (!g_vk.fn_set_vertex_input) g_vk.dyn_vertex_input = false;
+    }
+    LOG("[vk] dynamic state: vertex_input=%d blend=%d poly_mode=%d depth_clamp=%d\n",
+        (int)g_vk.dyn_vertex_input, (int)g_vk.dyn_blend, (int)g_vk.dyn_poly_mode, (int)g_vk.dyn_depth_clamp);
 #ifdef _WIN32
     vk_sl_device_ready(g_vk.inst, g_vk.phys, g_vk.dev, g_vk.qfam);
 #endif
@@ -2732,7 +2814,7 @@ static bool g_prepare_skipped;  // (the player said Later: not this start)
 #ifndef PREP_ID
 #define PREP_ID "dev"
 #endif
-#define PREP_REV 2  // (2, 0.5.2: saved translations labelled with PREP_ID - prepared once more so they match)
+#define PREP_REV 3  // (3: VK_EXT_extended_dynamic_state3 / VK_EXT_vertex_input_dynamic_state pipeline libraries)
 // (a mark written the old way for the same shader sources: {PREP_ID "." PREP_REV, its "app <version>"} - 0.4.7 was
 // released from these sources, so its players are not prepared once more; void as soon as either changes)
 static const char *const prep_same_as[][2] = {{"50739c27e9a1.1", "0.4.7"}};
@@ -2743,8 +2825,8 @@ static void prep_identity(char out[128]) {
         done = true;
         VkPhysicalDeviceProperties best = {0};
         if (probe_best_gpu(&best) && best.vendorID)
-            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d", best.vendorID, best.deviceID, best.driverVersion,
-                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID));
+            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d", best.vendorID, best.deviceID, best.driverVersion,
+                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted());
     }
     memcpy(out, id, 128);
 }

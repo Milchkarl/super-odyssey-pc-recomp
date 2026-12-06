@@ -56,6 +56,18 @@ typedef struct {
     bool headless;  // the shader preparation's process (device.c vk_headless_init)
     bool cache_control;  // pipelineCreationCacheControl: "only if the driver has it compiled" (exec.c libs_from_cache)
     bool storage_write_without_format;
+    // Dynamic pipeline states (ODYSSEY_DYN_STATE=0 disables): collapse PipeKey to cut cold-boot/traversal pipelines 5-10x
+    bool dyn_poly_mode;     // VK_EXT_extended_dynamic_state3: polygonMode
+    bool dyn_depth_clamp;   // VK_EXT_extended_dynamic_state3: depthClampEnable (when features_depth_clamp)
+    bool dyn_blend;         // VK_EXT_extended_dynamic_state3: colorBlendEnable/Equation, colorWriteMask, alphaToCoverageEnable
+    bool dyn_vertex_input;  // VK_EXT_vertex_input_dynamic_state: vkCmdSetVertexInputEXT
+    PFN_vkCmdSetPolygonModeEXT fn_set_polygon_mode;
+    PFN_vkCmdSetDepthClampEnableEXT fn_set_depth_clamp_enable;
+    PFN_vkCmdSetColorBlendEnableEXT fn_set_color_blend_enable;
+    PFN_vkCmdSetColorBlendEquationEXT fn_set_color_blend_equation;
+    PFN_vkCmdSetColorWriteMaskEXT fn_set_color_write_mask;
+    PFN_vkCmdSetAlphaToCoverageEnableEXT fn_set_a2c_enable;
+    PFN_vkCmdSetVertexInputEXT fn_set_vertex_input;
     // window
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
