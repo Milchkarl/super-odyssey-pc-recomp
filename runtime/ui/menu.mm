@@ -984,8 +984,8 @@ static void mem_note_shadows(void) {
     int q = g_settings.shadow_quality;
     double f2 = q == 2 ? 16 : q == 1 ? 4 : 1;
     double base = t[1] ? t[1] / f2 : 20.0 * 1048576;  // (Switch: not told apart from the other textures - about 20 MB)
-    std::string n = std::string(tr("Graphics memory for the shadow maps:")) + " Switch ~" + mem_mb(base) + ", High ~" +
-                    mem_mb(base * 4) + ", Ultra ~" + mem_mb(base * 16) + ".";
+    std::string n = std::string(tr("Graphics memory for the shadow maps:")) + " Switch ~" + mem_mb(base) + ", " +
+                    tr("High") + " ~" + mem_mb(base * 4) + ", " + tr("Ultra") + " ~" + mem_mb(base * 16) + ".";
     opt_next_note(n.c_str());
 }
 static void mem_note_pixels(const char *what, double bytes_per_px, bool output) {
@@ -1248,14 +1248,13 @@ static void tab_display(void) {
     opt_section("HDR");
     {
         int st = vk_hdr_state();  // (0: no HDR10 from this display, 1: offered, 2: the window is HDR10)
-        char d[700];
-        snprintf(d, sizeof d, "Shows the game in HDR on an HDR display: the sun, lava, glowing coins and lit clouds go "
+        std::string desc = tr("Shows the game in HDR on an HDR display: the sun, lava, glowing coins and lit clouds go "
                               "brighter than the game's white, as the game's own lighting has them, instead of being "
-                              "flattened into it. Below the highlights the picture stays the game's. Changes at once.%s",
-                 st == 0 ? "\n\nThis display offers no HDR right now: turn HDR on in the system's display settings "
-                           "(Windows: Settings > Display > Use HDR), then here." : "");
+                              "flattened into it. Below the highlights the picture stays the game's. Changes at once.");
+        if (st == 0) desc += std::string("\n\n") + tr("This display offers no HDR right now: turn HDR on in the system's "
+                            "display settings (Windows: Settings > Display > Use HDR), then here.");
         mem_note_pixels("Graphics memory for HDR:", 16, false);
-        if (opt_toggle("HDR", &g_settings.hdr, false, d)) vk_request_swapchain_remake();
+        if (opt_toggle("HDR", &g_settings.hdr, false, desc.c_str())) vk_request_swapchain_remake();
     }
     {
         static const char *tm[] = {"Vanilla", "HDR"};
