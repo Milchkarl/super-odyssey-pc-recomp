@@ -879,6 +879,7 @@ static _Atomic bool autosave_running;
 static _Atomic uint64_t autosave_ns;  // (how long the last one took: a big cache is saved less often)
 static void *autosave_thread(void *a) {
     (void)a;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
     uint64_t t0 = plat_now_ns();
     bool pcache = atomic_load(&autosave_pcache);
     if (pcache) vk_pipeline_cache_save();  // (the big one: only when the driver compiled something)
@@ -897,16 +898,32 @@ static void pcache_autosave(void) {
     static int on = -1;
     if (on < 0) on = !getenv("ODYSSEY_NO_AUTOSAVE");
     if (!on) return;
-    static uint64_t last;
-    uint64_t now = plat_now_ns(), every = 30000000000ull;
-    if (atomic_load(&autosave_ns) * 20 > every) every = atomic_load(&autosave_ns) * 20;
-    if (!last) last = now;
-    if (now - last < every || (!atomic_load(&g_pcache_dirty) && !atomic_load(&g_lists_dirty)) ||
-        atomic_load(&autosave_running))
-        return;
-    last = now;
-    atomic_store(&autosave_pcache, atomic_exchange(&g_pcache_dirty, 0) != 0);
-    atomic_store(&g_lists_dirty, 0);
+    static uint64_t last_list, last_pcache;
+    uint64_t now = plat_now_ns();
+    if (!last_list) last_list = last_pcache = now;
+    if (atomic_load(&autosave_running)) return;
+    unsigned pdirty = atomic_load(&g_pcache_dirty);
+    unsigned ldirty = atomic_load(&g_lists_dirty);
+    if (!pdirty && !ldirty) return;
+    // Defer the heavy vkGetPipelineCacheData() dump (hundreds of MB) to menus/loading screens or >=120 s intervals
+    // so it doesn't spike RAM and contend on driver locks during active gameplay; small recipe/drawn lists still save every 30 s.
+    extern bool odyssey_scene_warming(void);
+    bool quiet = !menu_overlay_lockfree() || odyssey_scene_warming();
+    uint64_t pcache_every = 120000000000ull;
+    if (atomic_load(&autosave_ns) * 40 > pcache_every) pcache_every = atomic_load(&autosave_ns) * 40;
+    bool want_pcache = pdirty > 0 && ((quiet && now - last_pcache >= 15000000000ull) ||
+                                      (pdirty >= 16 && now - last_pcache >= pcache_every));
+    bool want_lists = ldirty > 0 && now - last_list >= 30000000000ull;
+    if (!want_pcache && !want_lists) return;
+    if (want_pcache) {
+        last_pcache = last_list = now;
+        atomic_store(&g_pcache_dirty, 0);
+        atomic_store(&g_lists_dirty, 0);
+    } else {
+        last_list = now;
+        atomic_store(&g_lists_dirty, 0);
+    }
+    atomic_store(&autosave_pcache, want_pcache);
     atomic_store(&autosave_running, true);
     pthread_t t;
     if (pthread_create(&t, NULL, autosave_thread, NULL) == 0) pthread_detach(t);

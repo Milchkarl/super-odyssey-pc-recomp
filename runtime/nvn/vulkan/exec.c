@@ -3001,8 +3001,9 @@ static void begin_pass(void) {
         if (!t) continue;
         renderer_mark_gpu_owned(t);
         if (((t->flags & 0x10) || t->stride) && log_linear()) {  // (a linear texture drawn into: the CPU may read it - PaintObj)
-            static int n;
-            if (n++ < 200) LOG("[linear] draw into linear %p addr %llx %ux%u f%#x stride %llu (frame %llu)\n", (void *)t,
+            static int n, lim = -1;
+            if (lim < 0) lim = getenv("ODYSSEY_LOG_LINEAR") ? 200 : 8;
+            if (n++ < lim) LOG("[linear] draw into linear %p addr %llx %ux%u f%#x stride %llu (frame %llu)\n", (void *)t,
                                (unsigned long long)t->addr, t->width, t->height, t->format, (unsigned long long)t->stride,
                                (unsigned long long)renderer_present_count());
         }
@@ -3494,6 +3495,7 @@ struct Prog {
     _Atomic bool urgent;    // a draw waits for it: its next step goes to the urgent queues
     _Atomic int urged;      // (the step an urgent job was queued for + 1)
     bool ahead;             // set up ahead of its first draw (renderer_program_hint): failures logged once one needs it
+    bool known_ahead;       // ahead program in known_programs.txt / drawn_programs.bin (gets priority in preload_room)
     bool fail_told, drawn, cache_tried, frame_hold_recorded;
     bool huge;              // a shader the drivers took minutes and GBs for: see translate_program
     uint64_t spv_key[2];    // its SPIR-V (the disk cache's names, shaders.c): the key of its saved libraries (pbin_path)
@@ -3903,7 +3905,7 @@ static bool tcache_use(Prog *p) {
     return true;
 }
 
-static bool preload_room(void);
+static bool preload_room(bool known);
 static void build_census(const Prog *p, int kind, uint64_t t0);
 static void compile_program(void *arg) {
     Prog *p = arg;
@@ -3966,7 +3968,7 @@ static void compile_program(void *arg) {
     if (huge_ahead < 0) huge_ahead = getenv("ODYSSEY_HUGE_AHEAD") != NULL;
     // (menu, Video: Preload area shaders - the libraries of everything a stage sets up, right away: from the saved
     // binaries a few ms each on the low-priority workers, so nothing is left to load at a first draw)
-    bool preload = g_settings.shader_preload && !settings_low_memory() && !g_vk.headless && preload_room();
+    bool preload = g_settings.shader_preload && !settings_low_memory() && !g_vk.headless && preload_room(p->known_ahead);
     if (g_vk.gpl && p->ahead && ((!atomic_load(&p->urgent) && !preload) || (p->huge && !p->drawn && !huge_ahead))) {
         atomic_store(&p->step, PSTEP_LIBS);
         return;
@@ -3980,29 +3982,49 @@ static void compile_program(void *arg) {
     atomic_store(&p->state, 1);
 }
 
-// Preload area shaders, within a memory budget: the driver keeps its libraries for good (NVIDIA: ~17 MB a program,
-// also once destroyed), and most programs a stage sets up are never drawn - with it on, a few stages took the process
-// to 48 GB in RAM (61 GB committed; 10 GB without it, 2026-11-12). It stops once the process holds a quarter of the
-// machine's RAM or 8 GB, whichever is less (ODYSSEY_PRELOAD_MEM_MB=<MB> sets it); from then on a program's libraries
-// are built at its first draw (from the driver's cache: 1-3 ms), as without the setting.
-static bool preload_room(void) {
-    static uint64_t budget, checked_ns;
-    static _Atomic bool full;
-    if (!budget) {
+// Preload area shaders, within a memory budget scaled to system RAM: <=16 GB keeps ram/4 (4 GB on Deck/16 GB);
+// >=24 GB scales to min(ram/3, 16 GB) so 32-64+ GB PCs don't cut off mid-kingdom at 8 GB. Never-drawn (unknown) ahead
+// shaders stop earlier (min(75% budget, 8 GB)) so they never crowd out known/drawn-before shaders.
+static bool preload_room(bool known) {
+    static _Atomic uint64_t budget, checked_ns, cached_used;
+    static _Atomic bool full_known, full_unknown;
+    uint64_t b = atomic_load_explicit(&budget, memory_order_relaxed);
+    if (!b) {
         const char *e = getenv("ODYSSEY_PRELOAD_MEM_MB");
-        uint64_t ram = plat_total_ram(), b = ram / 4;
-        if (!b || b > (8ull << 30)) b = 8ull << 30;
-        budget = e ? strtoull(e, NULL, 10) << 20 : b;
+        if (e) {
+            b = strtoull(e, NULL, 10) << 20;
+        } else {
+            uint64_t ram = plat_total_ram();
+            b = ram >= (24ull << 30) ? ram / 3 : ram / 4;
+            uint64_t cap = ram >= (24ull << 30) ? (16ull << 30) : (8ull << 30);
+            if (!b || b > cap) b = cap;
+        }
+        if (!b) b = 8ull << 30;
+        atomic_store_explicit(&budget, b, memory_order_relaxed);
     }
     uint64_t now = plat_now_ns();
-    if (now - checked_ns < 200000000ull) return !atomic_load(&full);  // (looked at 5 times a second)
-    checked_ns = now;
-    uint64_t used = plat_resident_bytes();
-    bool over = used && used > budget;
-    if (over && !atomic_exchange(&full, true))
-        LOG("[shader] preloading stopped: the game holds %llu MB in RAM (budget %llu MB); libraries build at first draws\n",
-            (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20));
-    if (!over) atomic_store(&full, false);
+    uint64_t last = atomic_load_explicit(&checked_ns, memory_order_relaxed);
+    uint64_t used = atomic_load_explicit(&cached_used, memory_order_relaxed);
+    if (now - last >= 200000000ull &&
+        atomic_compare_exchange_strong_explicit(&checked_ns, &last, now, memory_order_relaxed, memory_order_relaxed)) {
+        used = plat_resident_bytes();
+        atomic_store_explicit(&cached_used, used, memory_order_relaxed);
+    }
+    uint64_t soft = (b * 3) / 4;
+    if (soft > (8ull << 30)) soft = 8ull << 30;
+    uint64_t lim = known ? b : soft;
+    bool over = used && used > lim;
+    if (known) {
+        if (over && !atomic_exchange(&full_known, true))
+            LOG("[shader] preloading stopped: the game holds %llu MB in RAM (budget %llu MB); libraries build at first draws\n",
+                (unsigned long long)(used >> 20), (unsigned long long)(b >> 20));
+        if (!over) atomic_store(&full_known, false);
+    } else {
+        if (over && !atomic_exchange(&full_unknown, true))
+            LOG("[shader] preloading unseen shaders paused at %llu MB (soft cap %llu MB; known shaders continue up to %llu MB)\n",
+                (unsigned long long)(used >> 20), (unsigned long long)(soft >> 20), (unsigned long long)(b >> 20));
+        if (!over) atomic_store(&full_unknown, false);
+    }
     return !over;
 }
 
@@ -4438,9 +4460,9 @@ static _Atomic int stat_ahead, stat_ahead_drawn;
 // The program for these shaders and keys, created (and its build queued) when new: for a draw (while builds block, built
 // right here), set up by the game ahead of its first draw (renderer_program_hint: low priority), or bound by a
 // submission about to run (prefetch_programs: urgent, never right here).
-enum { PF_DRAW, PF_AHEAD, PF_AHEAD_WARM, PF_PREFETCH };  // (warm: drawn in a scene's first frames before: urgent)
+enum { PF_DRAW, PF_AHEAD, PF_AHEAD_KNOWN, PF_AHEAD_WARM, PF_PREFETCH };  // (warm: drawn in a scene's first frames before: urgent)
 static Prog *program_for(NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey, int how) {
-    bool ahead = how == PF_AHEAD || how == PF_AHEAD_WARM;
+    bool ahead = how == PF_AHEAD || how == PF_AHEAD_KNOWN || how == PF_AHEAD_WARM;
     if (!(np->stage_mask & 1) || !(np->stage_mask & 2)) return NULL;
     // (the table's key, in memory only: 8 bytes a step - byte by byte over the code addresses and the whole vertex key
     // it was ~0.45% of the game's CPU time on a Steam Deck, at every draw)
@@ -4469,8 +4491,9 @@ static Prog *program_for(NvnProgram *np, const ShaderKey *vkey, const ShaderKey 
     p->vkey = *vkey;
     p->fkey = *fkey;
     p->ahead = ahead;
+    p->known_ahead = how == PF_AHEAD_KNOWN || how == PF_AHEAD_WARM;
     if (ahead) for (int i = 0; i < 2; i++) p->code_sum[i] = code_sum(p->code[i]);
-    if (how != PF_AHEAD) atomic_store(&p->urgent, true);
+    if (how != PF_AHEAD && how != PF_AHEAD_KNOWN) atomic_store(&p->urgent, true);
     prog_tab[slot].key = h;
     prog_tab[slot].prog = p;
     pthread_mutex_unlock(&prog_lock);
@@ -4485,7 +4508,7 @@ static Prog *program_for(NvnProgram *np, const ShaderKey *vkey, const ShaderKey 
     if (ahead) atomic_fetch_add(&stat_ahead, 1);
     // (here too: a program restored from the saved pipelines is never translated - soft shadow edges came only that way)
     if (!ahead) variant_record(p);
-    if (how == PF_AHEAD) queue_translate(translate_program, p, 1);
+    if (how == PF_AHEAD || how == PF_AHEAD_KNOWN) queue_translate(translate_program, p, 1);
     else if (how == PF_DRAW && sync_shaders()) prog_need(p);
     else prog_urge(p);
     return p;
@@ -4685,7 +4708,9 @@ void renderer_program_hint(NvnProgram *np, bool bulk) {
     base_keys(&vkey, &fkey);
     static int warm_whole = -1;  // (ODYSSEY_PREWARM_WARM=0, tests: warm programs too get their libraries at their first draw)
     if (warm_whole < 0) { const char *e = getenv("ODYSSEY_PREWARM_WARM"); warm_whole = e ? atoi(e) != 0 : 1; }
-    program_for(np, &vkey, &fkey, (warm && warm_whole) || (known && !bulk && known_whole) ? PF_AHEAD_WARM : PF_AHEAD);
+    program_for(np, &vkey, &fkey,
+                (warm && warm_whole) || (known && !bulk && known_whole) ? PF_AHEAD_WARM
+                                                                        : (known ? PF_AHEAD_KNOWN : PF_AHEAD));
 }
 
 // Lock-free render-thread cache in front of prog_lock (cleared on vk_exec_reset): cuts 1,500-2,400 mutex locks/frame.
@@ -6896,7 +6921,7 @@ static void link_or_build_pipeline(void *arg) {
     bool linked = g_vk.gpl && link_pipeline(pp);
     if (!linked) build_pipeline(pp);
     static _Atomic int n;
-    if (pp->async_link && !pp->k.prog->huge && atomic_fetch_add(&n, 1) < 8)
+    if (pp->async_link && !pp->k.prog->huge && pp->k.poly_fill != 1 && atomic_fetch_add(&n, 1) < 8)
         LOG("[shader] program fs=%llx: its fill-mode %d pipeline %s on a worker (state %d)\n",
             (unsigned long long)pp->k.prog->code[1], pp->k.poly_fill, linked ? "linked" : "built whole", atomic_load(&pp->state));
 }
@@ -6928,7 +6953,12 @@ static bool link_pipeline(Pipe *pp) {
     if (gpl_lto() == 1 || (gpl_lto() == 2 && k->ncolor == 0 && atomic_load_explicit(&p->fs_discard, memory_order_relaxed)))
         pi.flags |= VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
     uint64_t t0 = plat_now_ns();
-    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, huge_cache(p), 1, &pi, NULL, &pp->pipe);
+    // Non-LTO GPL fast-links assemble 4 already-compiled libraries without shader compilation; passing VK_NULL_HANDLE
+    // avoids contending on the driver's internal g_vk.pcache lock during background saves and worker compiles.
+    static int link_pcache = -1;
+    if (link_pcache < 0) link_pcache = getenv("ODYSSEY_LINK_PCACHE") && atoi(getenv("ODYSSEY_LINK_PCACHE"));
+    VkPipelineCache lcache = (link_pcache || (pi.flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT)) ? huge_cache(p) : VK_NULL_HANDLE;
+    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, lcache, 1, &pi, NULL, &pp->pipe);
     shader_time_log("link", p->code[1], t0);
     if (r != VK_SUCCESS) {
         static int n;
@@ -10669,9 +10699,26 @@ static void draw_(CmdRec *r, bool indexed) {
             if (n++ < 8) LOG("[shader] program fs=%llx: its %s library is made on a worker (its draws skipped until then)\n",
                              (unsigned long long)pr->code[1], fill & 2 ? "depth-clamp (shadow map)" : "line-mode");
         }
-        if (pr->huge || fill_lib_due) { pp->async_link = true; queue_job(link_or_build_pipeline, pp, 0); }
-        else if (g_vk.gpl && link_pipeline(pp)) {}
-        else if (!sync_shaders()) queue_job(build_pipeline, pp, 0);
+        // Cap synchronous GPL fast-linking on the render thread during active play (default 1.5 ms/frame):
+        // 1-2 cheap links still finish on frame 0 with zero pop-in, while traversal bursts of 10-25 new pipelines
+        // spill onto the multi-threaded worker pool instead of causing 35-80 ms frame spikes.
+        static double sync_link_ms = -1;
+        if (sync_link_ms < 0) { const char *e = getenv("ODYSSEY_SYNC_LINK_MS"); sync_link_ms = e ? atof(e) : 1.5; }
+        static uint64_t link_budget_frame = ~0ull, link_budget_ns = 0;
+        uint64_t cur_fr = renderer_present_count();
+        if (cur_fr != link_budget_frame) { link_budget_frame = cur_fr; link_budget_ns = 0; }
+        bool defer_link = !sync_shaders() && !g_draw_must_wait && g_vk.gpl &&
+                          (sync_link_ms <= 0 || link_budget_ns >= (uint64_t)(sync_link_ms * 1e6));
+        if (pr->huge || fill_lib_due || defer_link) { pp->async_link = true; queue_job(link_or_build_pipeline, pp, 0); }
+        else if (g_vk.gpl) {
+            uint64_t lt0 = plat_now_ns();
+            bool ok_link = link_pipeline(pp);
+            link_budget_ns += plat_now_ns() - lt0;
+            if (!ok_link) {
+                if (!sync_shaders()) queue_job(build_pipeline, pp, 0);
+                else run_job(build_pipeline, pp);
+            }
+        } else if (!sync_shaders()) queue_job(build_pipeline, pp, 0);
         else run_job(build_pipeline, pp);
     }
 have_pipe:

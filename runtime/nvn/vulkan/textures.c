@@ -1504,13 +1504,17 @@ static TexBackend *vk_tex_(NvnTexture *t, bool for_render) {
 // render targets (drawn into, not from memory) and not depth; in play only small ones. ODYSSEY_TEX_PREFETCH=0: off;
 // =<ms>: the budget (3).
 void vk_tex_prefetch(void) {
-    static double budget = -1;
-    if (budget < 0) { const char *e = getenv("ODYSSEY_TEX_PREFETCH"); budget = e ? atof(e) : 3.0; }
-    if (budget <= 0) return;
+    static double budget_env = -2;
+    if (budget_env == -2) { const char *e = getenv("ODYSSEY_TEX_PREFETCH"); budget_env = e ? atof(e) : -1.0; }
+    if (budget_env == 0) return;
     extern int nvn_untouched_textures(NvnTexture **out, int max, uint64_t max_bytes);
     extern uint64_t nvn_texture_inits(void);
     extern bool odyssey_scene_warming(void);  // (title, loading between stages, a stage's first 120 frames)
+    extern bool odyssey_native_120_enabled(void);
     bool loading = odyssey_scene_warming();
+    // Keep the full 3 ms budget while a stage loads, but tighten the in-play budget to fit inside an 8.3 ms (120 FPS)
+    // or 16.7 ms (60 FPS) frame so background texture prefetch never causes 20-30 ms frame spikes.
+    double budget = budget_env > 0 ? budget_env : (loading ? 3.0 : (odyssey_native_120_enabled() ? 0.75 : 1.5));
     // A whole scan that found nothing to upload is not repeated until a texture is initialized or a load starts: in play
     // it walked the whole texture table at every present for nothing - 3.7% of the render thread in Metro at 120 FPS
     // (the large textures it leaves for loads came back every time)
@@ -1518,9 +1522,9 @@ void vk_tex_prefetch(void) {
     static bool idle_loading;
     uint64_t inits = nvn_texture_inits();
     if (inits == idle_inits && loading == idle_loading) return;
-    // In play, allow prefetching up to 4 MB when ASTC is GPU-decoded or native (stays inside the 3 ms frame budget
-    // and prevents first-draw stalls on streamed textures during traversal); keep 256 KB only for CPU-decoded ASTC.
-    uint64_t play_cap = (g_vk.feat_astc || vk_astc_gpu_ready()) ? (4u << 20) : (256u << 10);
+    // In play, cap prefetched textures at 1 MB when ASTC is GPU-decoded/native (prevents a single multi-MB upload
+    // + compute decode from overshooting the 0.75-1.5 ms frame budget); keep 256 KB for CPU-decoded ASTC.
+    uint64_t play_cap = (g_vk.feat_astc || vk_astc_gpu_ready()) ? (1u << 20) : (256u << 10);
     NvnTexture *c[64];
     int n = nvn_untouched_textures(c, 64, loading ? 0 : play_cap);
     if (!n) { idle_inits = inits, idle_loading = loading; return; }
