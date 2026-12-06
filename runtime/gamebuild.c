@@ -273,7 +273,6 @@ static void add_zig_clang_flags(Args *a, const Tools *t) {
     add(a, "-Wno-pragma-pack");
     add(a, "-ferror-limit=19");
     add(a, "-fno-spell-checking");
-    add(a, "-fno-omit-frame-pointer");  // zig's cc1: -mframe-pointer=all
     add(a, "-fvectorize"), add(a, "-fslp-vectorize");
     add(a, "-DNDEBUG");
     add(a, "-Werror=date-time");
@@ -499,7 +498,8 @@ static void add_unit(Units *us, const char *src, const char *work, const char *s
             u->cold = file_cold(src, &g_hot[i]);  // (not the tables: modname_table)
             // subsdk0 is Odyssey's multimedia library (our videos decode through host FFmpeg); compiling it at -O0
             // saves significant cold-build time without affecting gameplay frame times (ODYSSEY_SUBSDK0_OPT=1 overrides).
-            if (i == 1 && !getenv("ODYSSEY_GAME_ALL_OPT") && (!getenv("ODYSSEY_SUBSDK0_OPT") || !atoi(getenv("ODYSSEY_SUBSDK0_OPT"))))
+            if (!strcmp(MODULES[i].name, "subsdk0") && !getenv("ODYSSEY_GAME_ALL_OPT") &&
+                (!getenv("ODYSSEY_SUBSDK0_OPT") || !atoi(getenv("ODYSSEY_SUBSDK0_OPT"))))
                 u->cold = true;
         }
     }
@@ -514,16 +514,25 @@ static void add_unit(Units *us, const char *src, const char *work, const char *s
 
 // The flags the game code was built with (GAMELIB_CFLAGS, part of its id). zig cc reads -march=<cpu> with its own CPU
 // names (x86_64_v3) and takes "-<feature>" off the end, so x86-64-v3 would be CPU "x86": the same CPU as -mcpu there.
-static void add_cflags(Args *a, const Tools *t, bool cold) {
+static void add_cflags(Args *a, const Tools *t, bool cold, int longest) {
     char buf[1024];
     snprintf(buf, sizeof buf, "%s", GAMELIB_CFLAGS);
     char *save = NULL;
     const char *march = gamelib_cpu_march();  // (an older CPU than the build's target: what it has - gamelib.c)
     char own[128];
+    // Tiered optimization: normal-sized generated files (longest < 1500 lines, ~90% of main & sdk) compile at -O2
+    // for materially better low-end CPU performance, while huge generated functions (>= 1500 lines) stay at -O1 to
+    // keep build times fast. ODYSSEY_GAME_OPT=1|2|3 overrides explicitly.
+    static int opt_env = -2;
+    if (opt_env == -2) {
+        const char *e = getenv("ODYSSEY_GAME_OPT");
+        opt_env = e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "2") ? 2 : e && !strcmp(e, "3") ? 3 : 0;
+    }
+    const char *opt = cold ? "-O0" : opt_env == 3 ? "-O3" : opt_env == 2 ? "-O2" : opt_env == 1 ? "-O1"
+                    : (longest > 0 && longest < 1500) ? "-O2" : "-O1";
     for (char *f = strtok_r(buf, " ", &save); f; f = strtok_r(NULL, " ", &save)) {
         if (march && !strncmp(f, "-march=", 7)) snprintf(own, sizeof own, "-march=%s", march), f = own;
-        if (!strcmp(f, "-O1") && getenv("ODYSSEY_GAME_OPT") && (!strcmp(getenv("ODYSSEY_GAME_OPT"), "2") || !strcmp(getenv("ODYSSEY_GAME_OPT"), "3")))
-            f = !strcmp(getenv("ODYSSEY_GAME_OPT"), "2") ? "-O2" : "-O3";
+        if (!strcmp(f, "-O1")) f = (char *)opt;
 #ifdef _WIN32
         if (zig_clang(t) && !strncmp(f, "-march=", 7)) {
             add_clang_cpu(a, f + 7);
@@ -543,14 +552,8 @@ static void add_cflags(Args *a, const Tools *t, bool cold) {
     // without. Crash reports still name functions (the symbol table). zig cc ignores -g0 (it adds -gdwarf-4 after it,
     // and the last one wins); -s, its "strip", is what leaves the debug info out. `zig clang` writes none without -g.
     if (t->zig && !zig_clang(t)) add(a, "-s");
-    // The optimization level the flags ask for: zig cc turns -O1 into clang's -O2 (its own "release" level). -O2 adds
-    // loop-load elimination, which with LICM took most of the time on the biggest files (clang -ftime-report on a
-    // Steam Deck); -O1 is what the project's own build (make, clang -O1) uses and was tested with.
-    // (ODYSSEY_GAME_OPT=2 / 3, tests: the game code at that level instead - a run-time comparison)
-    static const char *opt;
-    if (!opt) { const char *e = getenv("ODYSSEY_GAME_OPT"); opt = e && (!strcmp(e, "2") || !strcmp(e, "3")) ? (!strcmp(e, "2") ? "-O2" : "-O3") : "-O1"; }
-    if (t->zig && !zig_clang(t)) add(a, "-Xclang"), add(a, cold ? "-O0" : opt);
-    else if (t->zig) add(a, cold ? "-O0" : opt);  // (`zig clang` takes the level itself: -Xclang is zig cc's)
+    if (t->zig && !zig_clang(t)) add(a, "-Xclang"), add(a, opt);
+    else if (t->zig) add(a, opt);  // (`zig clang` takes the level itself: -Xclang is zig cc's)
 }
 
 // The longest function in a generated C file, in lines: a function starts at a line that begins with a name and ends
@@ -699,7 +702,7 @@ static void compile_args(const Tools *t, const Unit *u, Args *out) {
 #ifdef _WIN32
     if (zig_clang(t)) add_zig_clang_flags(&a, t);  // (zig cc's flags for the target that `zig clang` doesn't add)
 #endif
-    add_cflags(&a, t, u->cold);
+    add_cflags(&a, t, u->cold, u->generated ? u->longest : 0);
     // A file holding a giant function (over 3,000 lines: about 60 of the ~500, mostly system codecs and the video
     // decoder) without LICM's promotion: on those it alone took many minutes per file (sdk_053: 13 min, 104 s
     // without it, on a Steam Deck). The rest keep it - it keeps guest registers in host ones in loops.

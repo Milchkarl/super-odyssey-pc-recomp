@@ -89,6 +89,8 @@ static bool id_same(const char *id) {
     static const char *const same_as[][2] = {
         {"a1d43d90ca7ce979", "038563a1c29f433d"},
         {"3160f96268ec0856", "6e6e0ffe70f50a18"},  // ABI-identical gen.py snapshot & __restrict__ update
+        {"e131fcf1394f3a11", "6e6e0ffe70f50a18"},  // ABI-identical gen.py all_labels optimization
+        {"e131fcf1394f3a11", "3160f96268ec0856"},
     };
     size_t base = strlen(GAMELIB_ID);
     for (size_t i = 0; i < sizeof same_as / sizeof same_as[0]; i++) {

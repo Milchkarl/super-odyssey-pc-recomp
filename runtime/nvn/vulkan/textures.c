@@ -1606,18 +1606,42 @@ void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t 
 
 // ================================================================== views
 #define VIEW_TAB 16384
-typedef struct { TexBackend *b; uint64_t k1, k2; VkImageView view; } ViewEnt;
+typedef struct { TexBackend *b; uint64_t k1, k2; VkImageView view; int32_t tex_prev, tex_next; } ViewEnt;
 static ViewEnt view_tab[VIEW_TAB];
+
+static void view_unlink(int32_t idx1) {
+    ViewEnt *e = &view_tab[idx1 - 1];
+    TexBackend *b = e->b;
+    if (e->tex_prev) view_tab[e->tex_prev - 1].tex_next = e->tex_next;
+    else if (b && b->views_head == idx1) b->views_head = e->tex_next;
+    if (e->tex_next) view_tab[e->tex_next - 1].tex_prev = e->tex_prev;
+    e->tex_prev = e->tex_next = 0;
+}
+static void view_link(TexBackend *b, int32_t idx1) {
+    ViewEnt *e = &view_tab[idx1 - 1];
+    e->tex_prev = 0;
+    e->tex_next = b->views_head;
+    if (b->views_head) view_tab[b->views_head - 1].tex_prev = idx1;
+    b->views_head = idx1;
+}
 
 // Views may still be referenced by submitted or pending work: destroyed once that has completed.
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
 static void views_forget(TexBackend *b) {
-    if (!b || !b->view_count) return;  // fast path: skip O(16384) scan when this texture has no cached views
+    if (!b || !b->views_head) return;  // O(1) intrusive walk instead of scanning 16,384 slots
     vk_view_gen++;
-    for (int i = 0; i < VIEW_TAB; i++)
-        if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; }
-    b->view_count = 0;
+    int32_t idx1 = b->views_head;
+    b->views_head = 0;
+    while (idx1) {
+        ViewEnt *e = &view_tab[idx1 - 1];
+        int32_t next = e->tex_next;
+        defer((Dead){.view = e->view});
+        e->b = NULL;
+        e->view = VK_NULL_HANDLE;
+        e->tex_prev = e->tex_next = 0;
+        idx1 = next;
+    }
 }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
@@ -1643,12 +1667,12 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     }
     ViewEnt *e = &view_tab[slot];
     if (e->b) {
-        if (e->b->view_count > 0) e->b->view_count--;
+        view_unlink((int32_t)slot + 1);
         defer((Dead){.view = e->view});
         vk_view_gen++;
     }  // evict (16 probes taken)
-    *e = (ViewEnt){b, k1, k2, v};
-    if (b->view_count < UINT16_MAX) b->view_count++;
+    *e = (ViewEnt){b, k1, k2, v, 0, 0};
+    view_link(b, (int32_t)slot + 1);
     return v;
 }
 
@@ -1861,7 +1885,7 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     if (stest && mf > 1) { si.minLod = 0; si.maxLod = VK_LOD_CLAMP_NONE; si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = 16; }
     if (d->compare_mode) {
         si.compareEnable = VK_TRUE;
-        si.compareOp = getenv("ODYSSEY_NO_SHADOW") ? VK_COMPARE_OP_ALWAYS : compare_op(d->compare_func);
+        si.compareOp = ENV_ON("ODYSSEY_NO_SHADOW") ? VK_COMPARE_OP_ALWAYS : compare_op(d->compare_func);
     }
     VkSamplerCustomBorderColorCreateInfoEXT cb = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
     if (border) {

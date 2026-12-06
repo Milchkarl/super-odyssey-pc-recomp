@@ -831,8 +831,8 @@ static uint64_t builder_storage_size(uint64_t b) {
 NVN(nvnTextureBuilderGetStorageSize) { RET(builder_storage_size(A(0))); }
 NVN(nvnTextureBuilderGetStorageAlignment) { RET(is_linear(A(0)) ? nvn_linear_alignment(G(uint32_t, A(0), 8)) : 512); }
 
-static NvnTexture *texture_from_builder(uint64_t b) {
-    NvnTexture *t = calloc(1, sizeof *t);
+static void texture_fill_from_builder(uint64_t b, NvnTexture *t) {
+    memset(t, 0, sizeof *t);
     t->target = G(uint32_t, b, 0xC);
     t->flags = G(uint32_t, b, 8);
     t->width = G(uint32_t, b, 0x10);
@@ -851,8 +851,6 @@ static NvnTexture *texture_from_builder(uint64_t b) {
     t->pool_size = t->pool ? t->pool->size : 0;
     builder_layout(b, &t->layout);
     if (nvn_flags_linear(t->flags)) t->stride = builder_pitch(b, &t->layout);
-    t->debug_id = next_debug_id++;
-    return t;
 }
 
 // Host textures alive (nvnTextureInitialize .. nvnTextureFinalize). Their pointer sits in the guest object's first word,
@@ -932,26 +930,36 @@ static uint64_t tex_desc_hash(const NvnTexture *t) {
 // Deck in Cap Kingdom.)
 static _Atomic uint64_t g_tex_inits;
 uint64_t nvn_texture_inits(void) { return atomic_load(&g_tex_inits); }
-static NvnTexture *tex_by_desc(NvnTexture *n) {
+static NvnTexture *tex_by_desc(const NvnTexture *n) {
     static int off = -1;  // ODYSSEY_NO_TEX_DEDUP=1 (debug): every initialization its own host texture, as before
     if (off < 0) off = getenv("ODYSSEY_NO_TEX_DEDUP") != NULL;
-    if (off) { atomic_fetch_add(&g_tex_inits, 1); n->live = 1; tex_set_add(n); return n; }
+    if (off) {
+        NvnTexture *t = malloc(sizeof *t);
+        *t = *n;
+        t->debug_id = next_debug_id++;
+        atomic_fetch_add(&g_tex_inits, 1);
+        t->live = 1;
+        tex_set_add(t);
+        return t;
+    }
     uint64_t h = tex_desc_hash(n);
     pthread_mutex_lock(&g_tex_lock);
     NvnTexture **head = &g_tex_desc[h & (TEX_DESC_BUCKETS - 1)], *t = *head;
     while (t && !(t->desc_hash == h && !memcmp(t, n, TEX_DESC_END))) t = t->desc_next;
-    if (!t) {
-        t = n;
+    bool is_new = !t;
+    if (is_new) {
+        t = malloc(sizeof *t);
+        *t = *n;
+        t->debug_id = next_debug_id++;
         t->desc_hash = h;
         t->desc_next = *head;
         *head = t;
     }
-    if (t == n || (t->live <= 0 && !t->backend)) atomic_fetch_add(&g_tex_inits, 1);  // (new, or back in use with nothing on the GPU)
+    if (is_new || (t->live <= 0 && !t->backend)) atomic_fetch_add(&g_tex_inits, 1);  // (new, or back in use with nothing on the GPU)
     t->live++;
     t->release_at = 0;
     pthread_mutex_unlock(&g_tex_lock);
-    if (t != n) free(n);
-    else tex_set_add(t);
+    if (is_new) tex_set_add(t);
     return t;
 }
 
@@ -1072,7 +1080,9 @@ NVN(nvnTextureInitialize) {
                 old->width, old->height, old->format, (unsigned long long)c->x[30]);
         if ((total & 4095) == 0) LOG("[nvn] %llu texture inits, %llu over live ones\n", (unsigned long long)total, (unsigned long long)reinit);
     }
-    NvnTexture *t = tex_by_desc(texture_from_builder(A(1)));
+    NvnTexture tmp;
+    texture_fill_from_builder(A(1), &tmp);
+    NvnTexture *t = tex_by_desc(&tmp);
     t->guest_obj = A(0);
     if (t->flags & 2)
         LOG("[nvn] video texture %p: %ux%u fmt %#x flags %#x target %u addr %llx stride %llu\n", t, t->width, t->height,

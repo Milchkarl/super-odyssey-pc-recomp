@@ -2061,7 +2061,9 @@ static void workers_start(void) {
     // in about half of the Deck's Cap Kingdom walks (when Mario starts running into the town) and 50-63 ms arrivals;
     // with 2 + 1: none over 50 ms in 4 walks, the same frame rate (2026-11-20). ODYSSEY_SHADER_THREADS /
     // ODYSSEY_TRANSLATE_THREADS override.
-    if (SDL_GetNumLogicalCPUCores() <= 8) n = 2;
+    int cores = SDL_GetNumLogicalCPUCores();
+    if (cores <= 4) n = 1;
+    else if (cores <= 8) n = 2;
     if (getenv("ODYSSEY_SHADER_THREADS")) n = atoi(getenv("ODYSSEY_SHADER_THREADS")) > 0 ? atoi(getenv("ODYSSEY_SHADER_THREADS")) : 1;
     jobs_low_max = n > 1 ? n / 2 : 1;
     for (int i = 0; i < n; i++) { pthread_t t; pthread_create(&t, NULL, worker, NULL); }
@@ -3004,7 +3006,7 @@ static void begin_pass(void) {
                                (unsigned long long)t->addr, t->width, t->height, t->format, (unsigned long long)t->stride,
                                (unsigned long long)renderer_present_count());
         }
-        if ((t->target == 8 || t->target == 9) && getenv("ODYSSEY_LOG_CUBES")) {  // (who draws into cube maps)
+        if ((t->target == 8 || t->target == 9) && ENV_ON("ODYSSEY_LOG_CUBES")) {  // (who draws into cube maps)
             static int n;
             const NvnTextureView *cv = &st.rt.cview[i];
             if (n++ < 20000)
@@ -3529,7 +3531,7 @@ static VkPipelineLayout make_layout(Prog *p, int nsets, VkShaderStageFlags s0, V
 }
 
 static void save_glsl(const char *src, uint64_t addr, const char *suffix) {
-    if (!getenv("ODYSSEY_SAVE_MSL")) return;
+    if (!ENV_ON("ODYSSEY_SAVE_MSL")) return;
     mkdir("build/glsl", 0755);
     char path[256];
     snprintf(path, sizeof path, "build/glsl/%llx_%s.glsl", (unsigned long long)addr, suffix);
@@ -4686,9 +4688,27 @@ void renderer_program_hint(NvnProgram *np, bool bulk) {
     program_for(np, &vkey, &fkey, (warm && warm_whole) || (known && !bulk && known_whole) ? PF_AHEAD_WARM : PF_AHEAD);
 }
 
+// Lock-free render-thread cache in front of prog_lock (cleared on vk_exec_reset): cuts 1,500-2,400 mutex locks/frame.
+#define RT_PROG_CACHE 256
+static struct { uint64_t h; Prog *p; } rt_prog_cache[RT_PROG_CACHE];
+
 static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
-    Prog *p = program_for(np, vkey, fkey, PF_DRAW);
-    if (!p) return NULL;
+    Prog *p = NULL;
+    uint64_t h = 0;
+    if ((np->stage_mask & 3) == 3) {
+        h = prog_key_hash(np, vkey, fkey);
+        uint32_t s = (uint32_t)h & (RT_PROG_CACHE - 1);
+        if (rt_prog_cache[s].h == h) p = rt_prog_cache[s].p;
+    }
+    if (!p) {
+        p = program_for(np, vkey, fkey, PF_DRAW);
+        if (!p) return NULL;
+        if (h) {
+            uint32_t s = (uint32_t)h & (RT_PROG_CACHE - 1);
+            rt_prog_cache[s].h = h;
+            rt_prog_cache[s].p = p;
+        }
+    }
     if (!p->drawn) {
         p->drawn = true;
         drawn_add(p, false);
@@ -9453,6 +9473,7 @@ static int g_cs_n;  // (compute program table below)
 // programs, shared copies - and the heap import: its pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
     memset(prog_tab, 0, sizeof prog_tab);
+    memset(rt_prog_cache, 0, sizeof rt_prog_cache);
     memset(pipe_tab, 0, sizeof pipe_tab);
     g_cs_n = 0;
     gcopy_gen++;
@@ -9551,11 +9572,19 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                      !(sampled->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && desc->min_filter >= 2 && !desc->compare_mode
                          ? vk_dlss_surface_lod_bias(st.rt.depth->backend) : 0;
         if (bias < 0) {
-            NvnSamplerDesc adjusted = *desc;
-            adjusted.backend = NULL;
-            float limit = g_vk.props.limits.maxSamplerLodBias;
-            adjusted.lod_bias = fmaxf(-limit, fminf(limit, adjusted.lod_bias + bias));
-            smp = vk_sampler(&adjusted); // cached by sampler state; the guest descriptor stays untouched
+            uint32_t bbits;
+            memcpy(&bbits, &bias, 4);
+            if (desc->backend_biased && desc->biased_lod_bits == bbits) {
+                smp = (VkSampler)desc->backend_biased;
+            } else {
+                NvnSamplerDesc adjusted = *desc;
+                adjusted.backend = NULL;
+                float limit = g_vk.props.limits.maxSamplerLodBias;
+                adjusted.lod_bias = fmaxf(-limit, fminf(limit, adjusted.lod_bias + bias));
+                smp = vk_sampler(&adjusted); // cached by sampler state; the guest descriptor stays untouched
+                desc->backend_biased = (void *)smp;
+                desc->biased_lod_bits = bbits;
+            }
         } else
 #endif
             smp = vk_sampler(desc);
@@ -9640,10 +9669,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     VkDescriptorImageInfo ii[MAX_BIND];
     int n = 0;
     int sg = stage == 1 ? 1 : 0;
-    float rs[66][4] = {{1, 1, 0, 0}};  // ([65]: mirror mode, renderer.m)
     if (si->uses_gmem) { gmem_ready(); if (gwin_state == 1) gwin_select(stage); }  // (before cbuf 0: its addresses)
-    if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
-    rs[65][0] = g_mirror_w;
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set) continue;
@@ -9678,7 +9704,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         }
         n++;
     }
-    if (sg && p->fkey.glow_comp && getenv("ODYSSEY_HDR_DEBUG")) {  // (ODYSSEY_HDR_DEBUG=1: each composite program's bindings)
+    if (sg && p->fkey.glow_comp && ENV_ON("ODYSSEY_HDR_DEBUG")) {  // (ODYSSEY_HDR_DEBUG=1: each composite program's bindings)
         static const Prog *seen[64];
         static int nseen;
         bool known = false;
@@ -9702,6 +9728,12 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         if (b->binding == GMAP_BUFFER_INDEX) {  // (compute) this dispatch's fast-copy table: gfast_prepare
             bi[n] = ubo_span(vk_transient_copy(gmap_tab, sizeof gmap_tab, 256), sizeof gmap_tab);
         } else if (b->binding == 18) {
+            // Only initialize the 1 KB rscale table when binding 18 is actually used by this stage.
+            float rs[66][4];
+            memset(rs, 0, sizeof rs);
+            if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
+            else { rs[0][0] = 1.0f; rs[0][1] = 1.0f; }
+            rs[65][0] = g_mirror_w;
             // .z: bloom quality High (only the recognised composite reads it: maxwell/translate.c bloomUp)
             // .w: the distant view's smooth enlargement (only that recognised shader reads it: translate.c farSample)
             // (a layout's draw at HUD quality High: .z the enlargement's strength instead - its variant's hudSample)
@@ -9717,7 +9749,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             float k[20];
             comp_hdr_params(k);
             static float dbg_last[8] = {-1};
-            if (getenv("ODYSSEY_HDR_DEBUG") && memcmp(dbg_last, k + 4, sizeof dbg_last)) {  // (ODYSSEY_HDR_DEBUG=1: each new input layout)
+            if (ENV_ON("ODYSSEY_HDR_DEBUG") && memcmp(dbg_last, k + 4, sizeof dbg_last)) {  // (ODYSSEY_HDR_DEBUG=1: each new input layout)
                 memcpy(dbg_last, k + 4, sizeof dbg_last);
                 LOG("[hdr] composite (frame %llu, %d textures): mode %g peak %g scale %g exposure %g kinds %g %g %g %g %g\n",
                     (unsigned long long)renderer_present_count(), si->ntex, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[16]);
@@ -10419,7 +10451,7 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         for (int i = 0; i < nskip_vs; i++) if (st.program->stages[0].code_addr == skip_vs[i]) { stat_skipped++; return; }
-        if (g_debug_frame && getenv("ODYSSEY_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
+        if (g_debug_frame && ENV_ON("ODYSSEY_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
         g_cur_fs_hash = last_hash;
     }
     if (shadow_pass_extra(false)) return;
@@ -13221,7 +13253,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_CLEAR_COLOR: { g_write_gen++;
             snap_reason = "clear-color"; snapshots_invalidate(NULL);
             int index = (int)r->x[0];
-            if (getenv("ODYSSEY_LOG_CLEARS") && index < st.rt.ncolor && st.rt.color[index])
+            if (ENV_ON("ODYSSEY_LOG_CLEARS") && index < st.rt.ncolor && st.rt.color[index])
                 LOG("[cclear] frame %llu idx %d %ux%u f%#x mask %#x\n", (unsigned long long)renderer_present_count(), index,
                     st.rt.color[index]->width, st.rt.color[index]->height, st.rt.color[index]->format, (uint32_t)r->x[2]);
             if (ct_on() && index < st.rt.ncolor && st.rt.color[index])

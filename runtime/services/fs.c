@@ -438,9 +438,13 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
     uint64_t done = 0;
     while (done < size) {
         uint64_t o = off + done, n = size - done;
-        if (o >= ov[0].start) {  // appended region
-            int i = 0;
-            while (i < ov_n && !(o >= ov[i].start && o < ov[i].start + ((ov[i].size + 0xF) & ~0xFull))) i++;
+        if (o >= ov[0].start) {  // appended region (ov[].start is monotonically increasing: binary search)
+            int lo = 0, hi = ov_n;
+            while (lo + 1 < hi) {
+                int mid = (lo + hi) >> 1;
+                if (ov[mid].start <= o) lo = mid; else hi = mid;
+            }
+            int i = (o >= ov[lo].start && o < ov[lo].start + ((ov[lo].size + 0xF) & ~0xFull)) ? lo : ov_n;
             if (i == ov_n) { memset(dst + done, 0, n); done += n; break; }
             uint64_t in = o - ov[i].start, avail = ((ov[i].size + 0xF) & ~0xFull) - in;
             if (n > avail) n = avail;

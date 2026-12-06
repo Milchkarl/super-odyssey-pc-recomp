@@ -183,7 +183,39 @@ static int decode_voice(Voice *v, int ch, ChanState *cs, int16_t *out, int need)
                     out[y + n] = pcm[s * v->chans + ch];
                 }
             } else if (v->fmt == 6 && coefs) {
-                for (; n < want; n++) out[y + n] = adpcm_next(data, wb->size, start + cs->offset + n, coefs, cs);
+                // Decode DSP ADPCM frame-by-frame (14 samples per 8-byte frame) instead of s/14 and s%14 per sample.
+                uint32_t s = start + (uint32_t)cs->offset;
+                uint32_t frame = s / 14, rem = s % 14;
+                int16_t h0 = cs->h0, h1 = cs->h1;
+                while (n < want) {
+                    uint64_t hdr = (uint64_t)frame * 8;
+                    if (hdr >= wb->size) {
+                        while (n < want) out[y + n++] = 0;
+                        break;
+                    }
+                    uint8_t ps = data[hdr];
+                    int shift = 2048 << (ps & 15);
+                    int ci = (ps >> 4) & 7;
+                    int c0 = coefs[ci * 2], c1 = coefs[ci * 2 + 1];
+                    uint32_t end_in_frame = 14;
+                    if (end_in_frame - rem > (uint32_t)(want - n)) end_in_frame = rem + (uint32_t)(want - n);
+                    for (uint32_t k = rem; k < end_in_frame; k++) {
+                        uint64_t boff = hdr + 1 + (k >> 1);
+                        if (boff >= wb->size) { out[y + n++] = 0; continue; }
+                        uint8_t b = data[boff];
+                        int nib = (k & 1) ? (int8_t)(b << 4) >> 4 : (int8_t)b >> 4;
+                        int val = (nib * shift + c0 * h0 + c1 * h1 + 1024) >> 11;
+                        if (val > 32767) val = 32767;
+                        else if (val < -32768) val = -32768;
+                        h1 = h0;
+                        h0 = (int16_t)val;
+                        out[y + n++] = h0;
+                    }
+                    frame++;
+                    rem = 0;
+                }
+                cs->h0 = h0;
+                cs->h1 = h1;
             } else if (v->fmt == 3) {  // PCM float
                 const float *pcm = (const float *)data;
                 uint64_t nsamp = wb->size / 4 / v->chans;

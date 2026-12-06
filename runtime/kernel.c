@@ -434,8 +434,14 @@ static void gate_update_preempt(Gate *g) {  // (gate mutex held)
     g->preempt = g->owner && b && b->prio < g->owner->prio;
     bool any = false;
     for (int i = 0; i < GATE_CORES; i++) any |= g_gates[i].preempt;
-    if (any) __atomic_or_fetch(&g_fnprof, 2, __ATOMIC_RELAXED);
-    else __atomic_and_fetch(&g_fnprof, ~2, __ATOMIC_RELAXED);
+    // Avoid dirtying g_fnprof's cache line on every gate_enter/gate_leave when bit 1 hasn't changed:
+    // every lifted guest function reads g_fnprof on entry (FN_ENTER), so unconditional atomic RMW caused
+    // cross-core cache-line bouncing across all threads.
+    bool had = (__atomic_load_n(&g_fnprof, __ATOMIC_RELAXED) & 2) != 0;
+    if (any != had) {
+        if (any) __atomic_or_fetch(&g_fnprof, 2, __ATOMIC_RELAXED);
+        else __atomic_and_fetch(&g_fnprof, ~2, __ATOMIC_RELAXED);
+    }
 }
 
 static void gate_leave(KThread *t) {
@@ -456,6 +462,12 @@ static void gate_enter(KThread *t) {
     if (t->gate < 0) return;
     Gate *g = &g_gates[t->gate];
     pthread_mutex_lock(&g->m);
+    if (!g->owner && !g->waiters) {  // uncontended fast path: skip clock queries, waiter list link/unlink, and preempt update
+        g->owner = t;
+        t->gate_held = true;
+        pthread_mutex_unlock(&g->m);
+        return;
+    }
     t->gate_ticket = ++g->ticket;
     t->gnext = g->waiters;
     g->waiters = t;

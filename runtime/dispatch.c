@@ -339,10 +339,21 @@ static GuestFn dispatch_slow(Cpu *c) {
     return f;
 }
 
-// Always tail-calls, so chains of indirect jumps don't grow the host stack.
+// Always tail-calls guest code, so chains of indirect jumps don't grow the host stack.
+// HLE stubs are handled directly here (skipping dispatch_slow and TLS t_hle_fn bounce).
 void rt_dispatch(Cpu *c) {
-    unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
-    GuestFn f = dcache[h].addr == c->pc ? dcache[h].fn : dispatch_slow(c);
+    uint64_t pc = c->pc;
+    if (__builtin_expect(pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE, 0)) {
+        rt_unwind_point();
+        int i = (int)((pc - HLE_BASE) / 16);
+        if (__builtin_expect(i < hle_count && hle_slots[i].fn != NULL, 1)) {
+            hle_slots[i].fn(c);
+            kernel_gate_reenter();
+            return;
+        }
+    }
+    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
+    GuestFn f = dcache[h].addr == pc ? dcache[h].fn : dispatch_slow(c);
     __attribute__((musttail)) return f(c);
 }
 
