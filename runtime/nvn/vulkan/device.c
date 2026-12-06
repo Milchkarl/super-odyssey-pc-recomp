@@ -839,15 +839,20 @@ static void pcache_autosave(void) {
 // updated install prepares again instead of compiling the changed shaders while playing.
 #define PREPARED_MARK "cache/prepared-3"
 #define CACHE_START_MARKER "cache/starting"
-#define CACHE_START_TAG "vulkan-loading-cache-v3\n"
+#define CACHE_START_TAG "vulkan-loading-cache-v3"
 static _Atomic bool cache_start_pending;
-static bool cache_start_interrupted(void) {
-    char tag[sizeof CACHE_START_TAG];
+static int cache_start_interrupted_count(void) {
+    char tag[64];
     FILE *f = fopen(CACHE_START_MARKER, "r");
-    if (!f) return false;
-    bool pending = fgets(tag, sizeof tag, f) && !strcmp(tag, CACHE_START_TAG);
+    if (!f) return 0;
+    int count = 0;
+    if (fgets(tag, sizeof tag, f) && !strncmp(tag, CACHE_START_TAG, strlen(CACHE_START_TAG))) {
+        const char *colon = strchr(tag, ':');
+        count = colon ? atoi(colon + 1) : 1;
+        if (count < 1) count = 1;
+    }
     fclose(f);
-    return pending;
+    return count;
 }
 
 // A damaged record found in the SPIR-V pack last time (shaders.c pack_load): the pack set aside and the shaders
@@ -865,21 +870,23 @@ static void damaged_pack_aside(void) {
 
 void vk_cache_crash_guard(void) {
     damaged_pack_aside();
-    if (cache_start_interrupted()) {
+    int interrupted = cache_start_interrupted_count();
+    if (interrupted >= 2) {
+        // Only set caches aside after two consecutive interrupted starts (avoids nuking all prepared caches on
+        // a single user-aborted startup or transient OOM).
         recovering_pipeline_cache = true;
-        LOG("[vk] the last start ended early: the driver's pipeline caches are set aside (once)\n");
+        LOG("[vk] two consecutive starts ended early: the driver's pipeline caches are set aside (once)\n");
         remove("cache/vk_pipelines.bin.old");
         rename("cache/vk_pipelines.bin", "cache/vk_pipelines.bin.old");
         remove("cache/prepare.list");
         remove(PREPARED_MARK);
-        remove("cache/precompiled");  // (the marker before generations)
+        remove("cache/precompiled");
         remove("cache/precompile.list");
         remove("cache/precompile.next");
         remove("cache/precompile-v2.list");
         remove("cache/precompile-v2.next");
         remove("cache/precompile-v3.list");
         remove("cache/precompile-v3.next");
-        // Keep the captured render states. The recovery boot loads the recipes without building them.
         DIR *d = opendir("cache/pbin");
         for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
             if (e->d_name[0] == '.') continue;
@@ -888,14 +895,15 @@ void vk_cache_crash_guard(void) {
             remove(path);
         }
         if (d) closedir(d);
+        interrupted = 0;
+    } else if (interrupted == 1) {
+        LOG("[vk] previous start ended early; keeping prepared shader caches (will reset if this start also fails)\n");
     }
-    // (asked before the marker below: with it written, prepare_due takes this start for one that ended early - the
-    // warm-up's hold, vk_init's end)
     prep_due_at_start = !recovering_pipeline_cache && vk_prepare_due();
     mkdir("cache", 0755);
     FILE *f = fopen(CACHE_START_MARKER, "w");
     if (f) {
-        fputs(CACHE_START_TAG, f);
+        fprintf(f, "%s:%d\n", CACHE_START_TAG, interrupted + 1);
         fclose(f);
         atomic_store(&cache_start_pending, true);
     }
@@ -2508,9 +2516,12 @@ static void backend_present_locked(NvnTexture *t, bool handed) {
                 if (!minute_t0) minute_t0 = now, minute_f0 = total_frames;
                 if (now - minute_t0 >= 60.0) {
                     extern const char *odyssey_stage_name(void);
+                    extern void vk_cached_ram_bytes(uint64_t *priv_out, uint64_t *res_out);
+                    uint64_t rpriv = 0, rres = 0;
+                    vk_cached_ram_bytes(&rpriv, &rres);
                     LOG("[status] %.0f min: %s, %.1f FPS (lowest 2 s: %.1f), worst frame %.0f ms, memory %.1f GB in RAM, "
                         "%.1f GB committed\n", now / 60.0, odyssey_stage_name(), (total_frames - minute_f0) / (now - minute_t0),
-                        minute_low, minute_worst * 1000.0, plat_resident_bytes() / 1073741824.0, plat_private_bytes() / 1073741824.0);
+                        minute_low, minute_worst * 1000.0, rres / 1073741824.0, rpriv / 1073741824.0);
                     minute_t0 = now, minute_f0 = total_frames, minute_low = 1e9, minute_worst = 0;
                 }
             }
@@ -2796,7 +2807,7 @@ static bool prepare_due(bool log, char key[64]) {
     struct stat st;
     // A recovery boot runs with fresh driver caches. The cache guard clears the completion marker so the
     // next normal boot prepares the shaders again.
-    if (cache_start_interrupted()) { if (log) LOG("[prep] not this start: the last start ended early (a recovery start; the next one prepares)\n"); return false; }
+    if (recovering_pipeline_cache || cache_start_interrupted_count() >= 2) { if (log) LOG("[prep] not this start: two consecutive starts ended early (a recovery start; the next one prepares)\n"); return false; }
     bool requested = vk_prepare_requested();
     bool cached = vk_spirv_cache_available();
     // (PREPARED_MARK: a full pass finished, or was closed by the player - written below. A cache without it was
@@ -2861,7 +2872,7 @@ static void prep_seed(void) {
     char seed[1100];
     struct stat st;
     mkdir("cache", 0755);
-    if (stat("cache/graphics-pipelines.bin", &st) == 0) return;
+    if (stat("cache/graphics-pipelines.bin", &st) == 0 && st.st_size >= 64) return;
     if (rt_resource("pipeline-seed.bin.zst", "data/pipeline-seed.bin.zst", seed, sizeof seed))
         LOG("[prep] pipeline seed: %s\n", vk_seed_unpack(seed, "cache/graphics-pipelines.bin") ? "unpacked" : "unpacking failed");
     else

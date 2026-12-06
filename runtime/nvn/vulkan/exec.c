@@ -2137,6 +2137,52 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     last_t = now; l_exec = cum_exec; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
 }
 
+// Off-render-thread memory & VRAM telemetry snapshot (eliminates 48-71 ms D3DKMT / K32GetProcessMemoryInfo
+// stalls every 2 seconds on the presenting thread during streaming & traversal).
+static _Atomic uint64_t g_telem_heap_usage[VK_MAX_MEMORY_HEAPS];
+static _Atomic uint64_t g_telem_heap_budget[VK_MAX_MEMORY_HEAPS];
+static _Atomic uint32_t g_telem_heap_blocks[VK_MAX_MEMORY_HEAPS];
+static _Atomic uint64_t g_telem_ram_priv, g_telem_ram_res;
+static _Atomic bool g_telem_ready, g_telem_started;
+
+static void telemetry_sample_once(void) {
+    if (g_vk.vma) {
+        VkPhysicalDeviceMemoryProperties const *mp;
+        vmaGetMemoryProperties(g_vk.vma, &mp);
+        VmaBudget bud[VK_MAX_MEMORY_HEAPS];
+        vmaGetHeapBudgets(g_vk.vma, bud);
+        uint64_t vram = 0, vram_budget = 0;
+        for (uint32_t h = 0; h < mp->memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++) {
+            atomic_store_explicit(&g_telem_heap_usage[h], bud[h].usage, memory_order_relaxed);
+            atomic_store_explicit(&g_telem_heap_budget[h], bud[h].budget, memory_order_relaxed);
+            atomic_store_explicit(&g_telem_heap_blocks[h], bud[h].statistics.blockCount, memory_order_relaxed);
+            if (mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                vram += bud[h].usage;
+                vram_budget += bud[h].budget;
+            }
+        }
+        vk_overlay_memory(vram, vram_budget);
+    }
+    atomic_store_explicit(&g_telem_ram_priv, plat_private_bytes(), memory_order_relaxed);
+    atomic_store_explicit(&g_telem_ram_res, plat_resident_bytes(), memory_order_relaxed);
+    atomic_store_explicit(&g_telem_ready, true, memory_order_release);
+}
+
+static int telemetry_thread_fn(void *arg) {
+    (void)arg;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+    for (;;) {
+        telemetry_sample_once();
+        SDL_Delay(1500);
+    }
+    return 0;
+}
+
+void vk_cached_ram_bytes(uint64_t *priv_out, uint64_t *res_out) {
+    if (priv_out) *priv_out = atomic_load_explicit(&g_telem_ram_priv, memory_order_relaxed);
+    if (res_out) *res_out = atomic_load_explicit(&g_telem_ram_res, memory_order_relaxed);
+}
+
 const char *renderer_stats(void) {
     { extern void vk_gmem_trace_report(void); vk_gmem_trace_report(); }
     static int dumps;
@@ -2155,26 +2201,24 @@ const char *renderer_stats(void) {
         extern void vk_alias_stats(void);
         vk_alias_stats();
     }
-    {   // GPU memory: what this process uses of each device-local heap's budget, and live images / views
+    {   // Read off-thread VRAM / RAM snapshots so presenting never stalls on WDDM / K32GetProcessMemoryInfo.
         VkPhysicalDeviceMemoryProperties const *mp;
         vmaGetMemoryProperties(g_vk.vma, &mp);
-        VmaBudget bud[VK_MAX_MEMORY_HEAPS];
-        vmaGetHeapBudgets(g_vk.vma, bud);
-        uint64_t vram = 0, vram_budget = 0;
         size_t n = strlen(stats_text);
-        for (uint32_t h = 0; h < mp->memoryHeapCount && n < sizeof stats_text - 64; h++) {
+        for (uint32_t h = 0; h < mp->memoryHeapCount && h < VK_MAX_MEMORY_HEAPS && n < sizeof stats_text - 64; h++) {
             if (!(mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-            vram += bud[h].usage;
-            vram_budget += bud[h].budget;
-            snprintf(stats_text + n, sizeof stats_text - n, ", vram%u %.0f/%.0fMB (%u allocs)", h, bud[h].usage / 1048576.0,
-                     bud[h].budget / 1048576.0, bud[h].statistics.blockCount);
+            uint64_t u = atomic_load_explicit(&g_telem_heap_usage[h], memory_order_relaxed);
+            uint64_t b = atomic_load_explicit(&g_telem_heap_budget[h], memory_order_relaxed);
+            uint32_t blk = atomic_load_explicit(&g_telem_heap_blocks[h], memory_order_relaxed);
+            snprintf(stats_text + n, sizeof stats_text - n, ", vram%u %.0f/%.0fMB (%u allocs)", h, u / 1048576.0,
+                     b / 1048576.0, blk);
             n = strlen(stats_text);
         }
-        vk_overlay_memory(vram, vram_budget);
         extern int vk_live_textures(void);
-        // (ram: the process's private memory - committed on Windows, anonymous + swapped on Linux; in RAM: resident)
+        uint64_t ram_priv = atomic_load_explicit(&g_telem_ram_priv, memory_order_relaxed);
+        uint64_t ram_res = atomic_load_explicit(&g_telem_ram_res, memory_order_relaxed);
         snprintf(stats_text + n, sizeof stats_text - n, ", %d textures, ram %llu MB (in RAM %llu MB)", vk_live_textures(),
-                 (unsigned long long)(plat_private_bytes() >> 20), (unsigned long long)(plat_resident_bytes() >> 20));
+                 (unsigned long long)(ram_priv >> 20), (unsigned long long)(ram_res >> 20));
         if (g_vk.pbin) {  // (libraries created from saved data / compiled and saved)
             n = strlen(stats_text);
             extern uint32_t vk_libs_shared_take(void);
@@ -2197,6 +2241,8 @@ const char *renderer_stats(void) {
         extern uint64_t vk_gmem_size(void);
         if (hist_at == -2) hist_at = getenv("ODYSSEY_HEAP_HIST") ? atoi(getenv("ODYSSEY_HEAP_HIST")) : -1;
         if (log_mem) {
+            VmaBudget bud[VK_MAX_MEMORY_HEAPS];
+            vmaGetHeapBudgets(g_vk.vma, bud);
             extern uint64_t nvn_record_bytes(void);
             n = strlen(stats_text);
             snprintf(stats_text + n, sizeof stats_text - n,
@@ -2333,6 +2379,10 @@ void vk_exec_init(void) {
         if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &prof_qp) != VK_SUCCESS) prof_qp = VK_NULL_HANDLE;
     }
     st_defaults();
+    if (!g_vk.headless && !atomic_exchange(&g_telem_started, true)) {
+        SDL_Thread *t = SDL_CreateThread(telemetry_thread_fn, "vk-telem", NULL);
+        if (t) SDL_DetachThread(t);
+    }
 }
 
 void renderer_texture_scale(NvnTexture *t, float *sx, float *sy);
@@ -3385,6 +3435,7 @@ struct Prog {
     uint64_t tkey;          // its translation's key (tcache): 0 = not saved
     bool from_tcache;       // translated in an earlier run: its SPIR-V keys and bindings come from there (no GLSL)
     _Atomic bool fs_discard, fs_discard_known;  // its fragment shader can discard (gpl_lto; looked up from its SPIR-V once)
+    bool mod_busy;  // per-program guard while prog_modules() loads SPIR-V & creates VkShaderModules off prog_mod_lock
     _Atomic int state;  // 0 building, 1 ready, 2 failed
 };
 // translation, then SPIR-V + modules (compile), then (g_vk.gpl) the libraries; programs set up ahead stop before
@@ -3434,49 +3485,67 @@ static void prog_failed(Prog *p) {
 // back here; if a write to it ever failed, modules are made at set-up as before. ODYSSEY_EAGER_MODULES=1: as before.
 extern _Atomic bool vk_spirv_cache_failed;
 static pthread_mutex_t prog_mod_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t prog_mod_cv = PTHREAD_COND_INITIALIZER;
+static bool spirv_discards(const uint32_t *w, size_t n);
 static bool prog_modules(Prog *p) {
     pthread_mutex_lock(&prog_mod_lock);
-    if ((!p->vs || !p->fs) && p->spv_key[0] && p->spv_key[1]) {
-        size_t nv = 0, nf = 0;
-        uint32_t *sv = vk_spirv_by_key(p->spv_key[0], &nv), *sf = sv ? vk_spirv_by_key(p->spv_key[1], &nf) : NULL;
-        // A saved SPIR-V that can't be read back (a damaged record in cache/shaders.pack - a crash or power loss while
-        // it was written; the index trusts the record's header): made again from the game's shader code, still where
-        // the program found it, and stored again (the newer record wins at the next start). Taken only when it comes
-        // out the same (the same keys: the same GLSL) - shader memory used for something else since gives other keys.
-        // Before, the program went on with no modules, and the Steam Deck's driver crashed on the pipeline (#180).
-        bool remade = false;
-        if ((!sv || !sf) && p->code[0] && p->code[1] && p->cmax[0] && p->cmax[1]) {
-            free(sv), free(sf);
-            sv = sf = NULL;
-            ShaderKey fk = p->fkey;
-            ShaderInfo *vi = maxwell_translate((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], STAGE_VERTEX, &p->vkey), *fi = NULL;
-            if (vi && vi->msl) {
-                fk.vs_out_mask = vi->out_mask;
-                fi = maxwell_translate((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], STAGE_FRAGMENT, &fk);
-            }
-            if (vi && vi->msl && fi && fi->msl) {
-                uint32_t *a = vk_glsl_to_spirv(vi->msl, STAGE_VERTEX, "vs", &nv);
-                uint64_t ka = vk_spirv_last_key;
-                uint32_t *b = a ? vk_glsl_to_spirv(fi->msl, STAGE_FRAGMENT, "fs", &nf) : NULL;
-                uint64_t kb = vk_spirv_last_key;
-                if (a && b && ka == p->spv_key[0] && kb == p->spv_key[1]) sv = a, sf = b, remade = true;
-                else free(a), free(b);
-            }
-            if (vi) maxwell_free(vi);
-            if (fi) maxwell_free(fi);
-        }
-        if (sv && sf) {
-            if (!p->vs) p->vs = vk_module(sv, nv);
-            if (!p->fs) p->fs = vk_module(sf, nf);
-        }
-        static int n;
-        if (n < 20 && (remade || !sv || !sf))
-            n++, LOG("[shader] SPIR-V of vs=%llx fs=%llx not readable in the cache: %s\n", (unsigned long long)p->code[0],
-                     (unsigned long long)p->code[1], remade ? "made again from the game's shader code" : "program unavailable");
-        free(sv);
-        free(sf);
+    while (p->mod_busy) pthread_cond_wait(&prog_mod_cv, &prog_mod_lock);
+    if ((p->vs && p->fs) || !p->spv_key[0] || !p->spv_key[1]) {
+        bool ok = p->vs && p->fs;
+        pthread_mutex_unlock(&prog_mod_lock);
+        return ok;
     }
+    p->mod_busy = true;
+    pthread_mutex_unlock(&prog_mod_lock);
+
+    // Disk read, ZSTD decompress, fallback translate, and vkCreateShaderModule run completely in parallel!
+    size_t nv = 0, nf = 0;
+    uint32_t *sv = vk_spirv_by_key(p->spv_key[0], &nv), *sf = sv ? vk_spirv_by_key(p->spv_key[1], &nf) : NULL;
+    bool remade = false;
+    if ((!sv || !sf) && p->code[0] && p->code[1] && p->cmax[0] && p->cmax[1]) {
+        free(sv), free(sf);
+        sv = sf = NULL;
+        ShaderKey fk = p->fkey;
+        ShaderInfo *vi = maxwell_translate((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], STAGE_VERTEX, &p->vkey), *fi = NULL;
+        if (vi && vi->msl) {
+            fk.vs_out_mask = vi->out_mask;
+            fi = maxwell_translate((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], STAGE_FRAGMENT, &fk);
+        }
+        if (vi && vi->msl && fi && fi->msl) {
+            uint32_t *a = vk_glsl_to_spirv(vi->msl, STAGE_VERTEX, "vs", &nv);
+            uint64_t ka = vk_spirv_last_key;
+            uint32_t *b = a ? vk_glsl_to_spirv(fi->msl, STAGE_FRAGMENT, "fs", &nf) : NULL;
+            uint64_t kb = vk_spirv_last_key;
+            if (a && b && ka == p->spv_key[0] && kb == p->spv_key[1]) sv = a, sf = b, remade = true;
+            else free(a), free(b);
+        }
+        if (vi) maxwell_free(vi);
+        if (fi) maxwell_free(fi);
+    }
+    VkShaderModule vs_m = VK_NULL_HANDLE, fs_m = VK_NULL_HANDLE;
+    if (sv && sf) {
+        if (!atomic_load_explicit(&p->fs_discard_known, memory_order_relaxed)) {
+            atomic_store_explicit(&p->fs_discard, spirv_discards(sf, nf), memory_order_relaxed);
+            atomic_store_explicit(&p->fs_discard_known, true, memory_order_release);
+        }
+        vs_m = vk_module(sv, nv);
+        fs_m = vk_module(sf, nf);
+    }
+    static _Atomic int n;
+    if ((remade || !sv || !sf) && atomic_fetch_add(&n, 1) < 20)
+        LOG("[shader] SPIR-V of vs=%llx fs=%llx not readable in the cache: %s\n", (unsigned long long)p->code[0],
+            (unsigned long long)p->code[1], remade ? "made again from the game's shader code" : "program unavailable");
+    free(sv);
+    free(sf);
+
+    pthread_mutex_lock(&prog_mod_lock);
+    if (!p->vs) p->vs = vs_m;
+    else if (vs_m) vkDestroyShaderModule(g_vk.dev, vs_m, NULL);
+    if (!p->fs) p->fs = fs_m;
+    else if (fs_m) vkDestroyShaderModule(g_vk.dev, fs_m, NULL);
+    p->mod_busy = false;
     bool ok = p->vs && p->fs;
+    pthread_cond_broadcast(&prog_mod_cv);
     pthread_mutex_unlock(&prog_mod_lock);
     return ok;
 }
@@ -4006,6 +4075,15 @@ static void variant_append(const VariantRec *rp) {  // (cache/shader-variants.bi
     VariantRec r = *rp;
     uint64_t id = hash_words(1, &r, sizeof r);
     pthread_mutex_lock(&lock);
+    static bool loaded;  // load existing records from earlier boots so shader-variants.bin never grows with duplicates
+    if (!loaded) {
+        loaded = true;
+        FILE *ef = fopen("cache/shader-variants.bin", "rb");
+        VariantHeader eh;
+        if (ef && fread(&eh, sizeof eh, 1, ef) == 1 && eh.magic == VARIANT_MAGIC && eh.key_size == sizeof(ShaderKey))
+            for (VariantRec o; nseen < 4096 && fread(&o, sizeof o, 1, ef) == 1;) seen[nseen++] = hash_words(1, &o, sizeof o);
+        if (ef) fclose(ef);
+    }
     bool dup = false;
     for (int i = 0; i < nseen && !dup; i++) dup = seen[i] == id;
     if (!dup && nseen < 4096) {
@@ -4040,7 +4118,9 @@ static VariantRec *variants_load(int *n);
 typedef struct { VariantRec prog; uint32_t fills, reserved; } FillRec;  // (fills: bit f = poly_fill f)
 #define FILLS_MAGIC 0x314C4946u  // "FIL1"
 static void fill_record(const Prog *p, int fill) {
-    if (g_vk.headless || fill == 1 || fill < 0 || fill > 3) return;
+    // Never record prewarmed programs (which have code[0]==0): hashing NULL wrote bogus all-zero FillRecs
+    // that triggered a Boot-2 short prep and wiped prepared-compute.bin!
+    if (g_vk.headless || !p->code[0] || !p->code[1] || !p->cmax[0] || !p->cmax[1] || fill == 1 || fill < 0 || fill > 3) return;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t seen[4096];
     static int nseen;
@@ -5191,14 +5271,23 @@ static bool pbin_init(void) {
 static bool lib_key(VkGraphicsPipelineCreateInfo *pi, VkGraphicsPipelineLibraryFlagsEXT part, VkPipelineBinaryKeyKHR *out) {
     const void *next = pi->pNext;
     VkPipelineCreateFlags flags = pi->flags;
+    // Strip fail/capture bits so cached_only lookups compute the exact same driver key as captured binaries.
+    VkPipelineCreateFlags2CreateInfoKHR *f2 = NULL;
+    VkPipelineCreateFlags2KHR f2_saved = 0;
+    if (next && ((const VkBaseInStructure *)next)->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+        f2 = (VkPipelineCreateFlags2CreateInfoKHR *)next;
+        f2_saved = f2->flags;
+        f2->flags &= ~(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR);
+    }
     VkGraphicsPipelineLibraryCreateInfoEXT li = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
                                                  .pNext = (void *)pi->pNext, .flags = part};
     pi->pNext = &li;
-    pi->flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
-    if (gpl_lto()) pi->flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;  // (as create_lib_in makes it)
+    pi->flags = (flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    if (gpl_lto()) pi->flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
     VkPipelineCreateInfoKHR pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, .pNext = pi};
     *out = (VkPipelineBinaryKeyKHR){.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
     bool ok = pf_pipeline_key(g_vk.dev, &pc, out) == VK_SUCCESS && out->keySize <= VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
+    if (f2) f2->flags = f2_saved;
     pi->pNext = next;
     pi->flags = flags;
     return ok;
@@ -5382,6 +5471,15 @@ static void pbin_migrate(Prog *p, bool frag, int fill) {
     static int nseen;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&lock);
+    static bool loaded;  // load existing records from earlier boots so shader-variants.bin never grows with duplicates
+    if (!loaded) {
+        loaded = true;
+        FILE *ef = fopen("cache/shader-variants.bin", "rb");
+        VariantHeader eh;
+        if (ef && fread(&eh, sizeof eh, 1, ef) == 1 && eh.magic == VARIANT_MAGIC && eh.key_size == sizeof(ShaderKey))
+            for (VariantRec o; nseen < 4096 && fread(&o, sizeof o, 1, ef) == 1;) seen[nseen++] = hash_words(1, &o, sizeof o);
+        if (ef) fclose(ef);
+    }
     bool dup = false;
     for (int i = 0; i < nseen; i++) dup |= seen[i] == h;
     bool go = !dup && nseen < 640;
@@ -5520,7 +5618,7 @@ static VkPipeline shader_lib_make(Prog *p, bool frag, int fill, bool cached_only
 // was compiled once per program: a quarter of a first session's compiles (Cap Kingdom, 100 s: 1924 compiles, 1461
 // distinct). A library made once now serves every program with that content (libraries are never destroyed; layouts
 // with the same sets, bindings and types are compatible). ODYSSEY_SHARED_LIBS=0: one per program, as before.
-#define SLBITS 14
+#define SLBITS 17
 static struct { uint64_t k[3]; VkPipeline lib; bool busy; } slib_tab[1 << SLBITS];
 static uint32_t slib_n;
 static pthread_mutex_t slib_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5668,22 +5766,36 @@ static bool pm_build_compute(Prog *p, const uint32_t *spv, size_t size, const ui
 
 static _Atomic int pm_driver_only;
 static int pm_prep_huge;
-// Headless shader preparation: deduplicate identical (spv_key, stage, fill) libraries across the 31,570 programs
-// using slib_tab with a sentinel handle so each unique stage library is compiled and saved once, then immediately destroyed.
+// Headless shader preparation: deduplicate identical (spv_key, stage, fill) libraries across all 32,000+ programs.
+// Sentinel (VkPipeline)2 = compiled into g_vk.pcache (valid for both known & driver-only callers);
+// sentinel (VkPipeline)1 = compiled driver-cache-only (a known=true item still compiles into g_vk.pcache and upgrades to 2).
 static bool pm_shader_lib_prep(Prog *p, bool frag, int fill) {
     static int on = -1;
     if (on < 0) on = !getenv("ODYSSEY_SHARED_LIBS") || atoi(getenv("ODYSSEY_SHARED_LIBS")) != 0;
     uint64_t k[3];
     bool mine = false;
+    bool need_pcache = !t_driver_cache_only;
     if (on && p->spv_key[frag ? 1 : 0]) {
         slib_key(p, frag, fill, k);
-        VkPipeline s = slib_claim(k, false, &mine);
-        if (s) { atomic_fetch_add(&stat_lib_shared, 1); return true; }
+        pthread_mutex_lock(&slib_lock);
+        int e = slib_find(k, true);
+        if (e >= 0) {
+            while (slib_tab[e].busy) pthread_cond_wait(&slib_cv, &slib_lock);
+            uintptr_t sv = (uintptr_t)slib_tab[e].lib;
+            if (sv == 2 || (sv == 1 && !need_pcache)) {
+                pthread_mutex_unlock(&slib_lock);
+                atomic_fetch_add(&stat_lib_shared, 1);
+                return true;
+            }
+            slib_tab[e].busy = true;
+            mine = true;
+        }
+        pthread_mutex_unlock(&slib_lock);
     }
     VkPipeline lib = shader_lib_make(p, frag, fill, false, false);
     bool ok = lib != VK_NULL_HANDLE;
     if (lib) vkDestroyPipeline(g_vk.dev, lib, NULL);
-    if (mine) slib_done(k, ok ? (VkPipeline)(uintptr_t)1 : VK_NULL_HANDLE);
+    if (mine) slib_done(k, ok ? (VkPipeline)(uintptr_t)(need_pcache ? 2 : 1) : VK_NULL_HANDLE);
     return ok;
 }
 
@@ -5866,9 +5978,9 @@ static void pc_variants(const PcProg *pp) {
             uint64_t kf = vk_spirv_last_key;
             if (sv && sf) {
                 int slot = atomic_fetch_add(&pc_items_n, 1);
-                // (for the driver's own disk cache only, flag 2: not into the game's pipeline cache, read whole into
-                // memory at every start - a player's settings use few of them)
-                if (slot < pc_items_cap) pc_items[slot] = (FullPrepItem){.program = {{kv, kf}}, .huge = huge | 2u};
+                // Persist active settings variants (soft shadows, deband, bloom, HUD) in g_vk.pcache too (~600 libs)
+                // so NVIDIA's 1 GB global DXCache never evicts them between boots.
+                if (slot < pc_items_cap) pc_items[slot] = (FullPrepItem){.program = {{kv, kf}}, .huge = (uint32_t)huge};
                 else atomic_fetch_sub(&pc_items_n, 1);
                 tcache_put_setup(&r->vkey, &r->fkey, st[0].code, st[0].size, st[1].code, st[1].size, vi, fi, kv, kf, sv, nv,
                                  sf, nf, huge);
@@ -6316,6 +6428,9 @@ static int pc_compare_items(const void *a, const void *b) {
     const FullPrepItem *first = a, *second = b;
     bool first_compute = first->local[0] != 0, second_compute = second->local[0] != 0;
     if (first_compute != second_compute) return first_compute ? -1 : 1;
+    // Compile pcache-backed (known=true, !(huge & 2)) programs BEFORE driver-cache-only items.
+    bool first_drv = (first->huge & 2) != 0, second_drv = (second->huge & 2) != 0;
+    if (first_drv != second_drv) return first_drv ? 1 : -1;
     return memcmp(first, second, sizeof *first);
 }
 
@@ -6464,9 +6579,11 @@ int vk_prepare_main(const char *list) {
     extern void vk_pcache_load_headless(void);
     extern void vk_pipeline_cache_save(void);
     if (all || !bins) vk_pcache_load_headless();
-    if (!bins) {  // (one round: the cache holds what is compiled, so the process's memory is the cache - no NVIDIA here)
+    if (!bins) {
         LOG("[prep] no pipeline binaries on this GPU: compiled into the pipeline cache\n");
-        pm_mem_limit = 0;
+        // Keep multi-round memory capping on NVIDIA (which retains driver memory per unlinked GPL compile);
+        // vk_pipeline_cache_save() + vk_pcache_load_headless() persists cache/vk_pipelines.bin across rounds.
+        if (g_vk.props.vendorID != 0x10de) pm_mem_limit = 0;
     }
     pm_prep_huge = getenv("ODYSSEY_PREP_HUGE") && atoi(getenv("ODYSSEY_PREP_HUGE"));
     pthread_t th[NT_MAX];
@@ -6483,7 +6600,10 @@ int vk_prepare_main(const char *list) {
     LOG("[prep] %d programs (%d..%d of %d; %d for the driver's cache only) in %.1f s, %d compute pipelines, %u libraries restored, %u rebuilt and saved, %d unavailable, %llu MB\n",
         next - pm_base, pm_base, next, pm_n, atomic_load(&pm_driver_only), (double)(plat_now_ns() - t0) / 1e9, atomic_load(&pm_compute_built),
         atomic_load(&stat_bin_loads), atomic_load(&stat_bin_saves), atomic_load(&pm_failed), (unsigned long long)(plat_private_bytes() >> 20));
-    bool compute_saved = !all || next < pm_n || save_prepared_compute();
+    // Never overwrite cache/prepared-compute.bin during a partial variants/fills-only pass (which has 0 compute items).
+    const char *vonly_env = getenv("ODYSSEY_PREP_VARIANTS_ONLY");
+    bool is_vonly = vonly_env && atoi(vonly_env) != 0;
+    bool compute_saved = !all || is_vonly || next < pm_n || save_prepared_compute();
     free(pm_items);
     if (!compute_saved) {
         LOG("[prep] could not save prepared compute programs\n");
@@ -6505,43 +6625,44 @@ int vk_prepare_main(const char *list) {
 // the interface parts, by the state they bake in (render thread; collisions of the 64-bit keys are ignored as for
 // whole pipelines)
 #define LIB_TAB 8192
-static struct { uint64_t key; VkPipeline lib; } vi_tab[LIB_TAB], fo_tab[LIB_TAB];
-// (the warm-up's threads build pipelines too - at start and, since 2026-11-24, in the background while the game draws:
-// a slot found free by two threads at once could pair one's key with the other's library - a wrong vertex layout or
-// blend for that pipeline. Only a new pipeline's link comes here, not each draw.)
+typedef struct { uint64_t key; VkPipeline lib; bool busy; } LibEntry;
+static LibEntry vi_tab[LIB_TAB], fo_tab[LIB_TAB];
 static pthread_mutex_t lib_lock = PTHREAD_MUTEX_INITIALIZER;
-static VkPipeline vertex_input_lib_(const PipeKey *k);
-static VkPipeline fragment_output_lib_(const PipeKey *k);
+static pthread_cond_t lib_cv = PTHREAD_COND_INITIALIZER;
+
+static int lib_claim(LibEntry *tab, uint64_t h, VkPipeline *out_existing) {
+    pthread_mutex_lock(&lib_lock);
+    for (;;) {
+        uint32_t slot = (uint32_t)(h ^ (h >> 29)) & (LIB_TAB - 1), probes = 0;
+        while (tab[slot].key && tab[slot].key != h && ++probes < LIB_TAB) slot = (slot + 1) & (LIB_TAB - 1);
+        if (tab[slot].key == h) {
+            if (tab[slot].busy) { pthread_cond_wait(&lib_cv, &lib_lock); continue; }
+            *out_existing = tab[slot].lib;
+            pthread_mutex_unlock(&lib_lock);
+            return -1;
+        }
+        if (tab[slot].key) { *out_existing = VK_NULL_HANDLE; pthread_mutex_unlock(&lib_lock); return -2; }  // full
+        tab[slot].key = h;
+        tab[slot].busy = true;
+        pthread_mutex_unlock(&lib_lock);
+        return (int)slot;
+    }
+}
+static void lib_publish(LibEntry *tab, int slot, VkPipeline lib) {
+    pthread_mutex_lock(&lib_lock);
+    tab[slot].lib = lib;
+    tab[slot].busy = false;
+    pthread_cond_broadcast(&lib_cv);
+    pthread_mutex_unlock(&lib_lock);
+}
+
 static VkPipeline vertex_input_lib(const PipeKey *k) {
-    pthread_mutex_lock(&lib_lock);
-    VkPipeline v = vertex_input_lib_(k);
-    pthread_mutex_unlock(&lib_lock);
-    return v;
-}
-static VkPipeline fragment_output_lib(const PipeKey *k) {
-    pthread_mutex_lock(&lib_lock);
-    VkPipeline v = fragment_output_lib_(k);
-    pthread_mutex_unlock(&lib_lock);
-    return v;
-}
-
-static VkPipeline lib_lookup(void *tab_, uint64_t h, bool *found) {
-    struct { uint64_t key; VkPipeline lib; } *tab = tab_;
-    uint32_t slot = (uint32_t)(h ^ (h >> 29)) & (LIB_TAB - 1), probes = 0;
-    while (tab[slot].key && tab[slot].key != h && ++probes < LIB_TAB) slot = (slot + 1) & (LIB_TAB - 1);
-    *found = tab[slot].key == h;
-    return *found ? tab[slot].lib : (VkPipeline)(uintptr_t)(slot + 1u);  // (not found: the free slot, + 1)
-}
-
-static VkPipeline vertex_input_lib_(const PipeKey *k) {
     uint64_t h = hash_words(0x5bd1e995ull, k->attr_fmt, offsetof(PipeKey, blend) - offsetof(PipeKey, attr_fmt));
     h = hmix(h, &k->topo_class, 1);
     if (!h) h = 1;
-    bool found;
-    VkPipeline v = lib_lookup(vi_tab, h, &found);
-    if (found) return v;
-    uint32_t slot = (uint32_t)(uintptr_t)v - 1u;
-    if (vi_tab[slot].key) return VK_NULL_HANDLE;  // (table full)
+    VkPipeline existing = VK_NULL_HANDLE;
+    int slot = lib_claim(vi_tab, h, &existing);
+    if (slot < 0) return existing;
     VkVertexInputAttributeDescription va[32];
     VkVertexInputBindingDescription vb[17];
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
@@ -6565,21 +6686,19 @@ static VkPipeline vertex_input_lib_(const PipeKey *k) {
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pVertexInputState = &vi,
                                        .pInputAssemblyState = &ia, .pDynamicState = &dy};
     VkPipeline lib = create_lib(&pi, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
-    if (lib) { vi_tab[slot].key = h; vi_tab[slot].lib = lib; }
+    lib_publish(vi_tab, slot, lib);
     return lib;
 }
 
-static VkPipeline fragment_output_lib_(const PipeKey *k) {
+static VkPipeline fragment_output_lib(const PipeKey *k) {
     uint64_t h = hash_words(0x27d4eb2dull, k->color, offsetof(PipeKey, attr_fmt) - offsetof(PipeKey, color));
     h = hash_words(h, k->blend, sizeof k->blend);
     h = hmix(h, &k->blend_on, 2);  // (blend_on, a2c)
     h = hash_words(h, k->write_mask, sizeof k->write_mask);
     if (!h) h = 1;
-    bool found;
-    VkPipeline v = lib_lookup(fo_tab, h, &found);
-    if (found) return v;
-    uint32_t slot = (uint32_t)(uintptr_t)v - 1u;
-    if (fo_tab[slot].key) return VK_NULL_HANDLE;
+    VkPipeline existing = VK_NULL_HANDLE;
+    int slot = lib_claim(fo_tab, h, &existing);
+    if (slot < 0) return existing;
     VkPipelineColorBlendAttachmentState cba[8] = {0};
     for (uint32_t i = 0; i < k->ncolor; i++) {
         cba[i].colorWriteMask = k->write_mask[i];
@@ -6605,7 +6724,7 @@ static VkPipeline fragment_output_lib_(const PipeKey *k) {
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .pColorBlendState = &cb,
                                        .pMultisampleState = &ms, .pDynamicState = &dy};
     VkPipeline lib = create_lib(&pi, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
-    if (lib) { fo_tab[slot].key = h; fo_tab[slot].lib = lib; }
+    lib_publish(fo_tab, slot, lib);
     return lib;
 }
 
@@ -6657,7 +6776,8 @@ static bool link_pipeline(Pipe *pp) {
         return false;
     }
     atomic_fetch_add(&stat_links, 1);
-    (void)fb;  // (a fast link adds nothing worth the cache's 267 MB rewrite: redone in microseconds, and the recipes keep it)
+    if ((pi.flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) && !(fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT))
+        atomic_fetch_add(&g_pcache_dirty, 1);
     atomic_store(&pp->state, 1);
     return true;
 }
@@ -6711,7 +6831,7 @@ static uint32_t load_first_scene_keys(uint64_t keys[FIRST_SCENE_PIPELINES]) {
     if (!f) return 0;
     PipeRecipeHeader h;
     bool ok = fread(&h, sizeof h, 1, f) == 1 && h.version == 1 && h.size == sizeof *keys &&
-              h.count <= FIRST_SCENE_PIPELINES && !memcmp(h.uuid, g_vk.props.pipelineCacheUUID, sizeof h.uuid) &&
+              h.count <= FIRST_SCENE_PIPELINES &&
               fread(keys, sizeof *keys, h.count, f) == h.count && fgetc(f) == EOF &&
               hash_words(0, keys, h.count * sizeof *keys) == h.checksum;
     fclose(f);
@@ -6886,6 +7006,8 @@ static bool pipe_recipe_program(const PipeRecipe *r, Prog *p) {
         p->huge = r->huge != 0;
         p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
         p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
+        atomic_store_explicit(&p->fs_discard, spirv_discards(sf, nf), memory_order_relaxed);
+        atomic_store_explicit(&p->fs_discard_known, true, memory_order_release);
         p->vs = vk_module(sv, nv);
         p->fs = vk_module(sf, nf);
     }
@@ -6967,11 +7089,11 @@ static PipeRecipe *load_pipeline_recipes(PipeRecipeHeader *h) {
     FILE *f = fopen("cache/graphics-pipelines.bin", "rb");
     if (!f) return NULL;
     PipeRecipe *recipes = NULL;
-    static const uint8_t seed_uuid[VK_UUID_SIZE];
-    bool seed = false;
+    bool need_filter = false;
     if (fread(h, sizeof *h, 1, f) == 1 && h->version == 1 && h->size == sizeof(PipeRecipe) &&
-        h->count && h->count <= PIPE_RECIPE_LIMIT &&
-        (!memcmp(h->uuid, g_vk.props.pipelineCacheUUID, sizeof h->uuid) || (seed = !memcmp(h->uuid, seed_uuid, sizeof h->uuid)))) {
+        h->count && h->count <= PIPE_RECIPE_LIMIT) {
+        // PipeRecipes hold only driver-independent SPIR-V keys and Vulkan states: never discard them on a driver update!
+        need_filter = memcmp(h->uuid, g_vk.props.pipelineCacheUUID, sizeof h->uuid) != 0;
         recipes = malloc(h->count * sizeof *recipes);
         if (recipes && (fread(recipes, sizeof *recipes, h->count, f) != h->count || fgetc(f) != EOF ||
                         hash_words(0, recipes, h->count * sizeof *recipes) != h->checksum)) {
@@ -6980,11 +7102,11 @@ static PipeRecipe *load_pipeline_recipes(PipeRecipeHeader *h) {
         }
     }
     fclose(f);
-    if (recipes && seed) {
+    if (recipes && need_filter) {
         uint32_t kept = 0;
         for (uint32_t i = 0; i < h->count; i++)
             if (recipe_formats_ok(&recipes[i])) recipes[kept++] = recipes[i];
-        LOG("[vk] pipeline seed: %u of %u recipes fit this GPU\n", kept, h->count);
+        LOG("[vk] pipeline recipes: %u of %u fit this GPU/driver\n", kept, h->count);
         h->count = kept;
         h->checksum = hash_words(0, recipes, kept * sizeof *recipes);
         if (!kept) { free(recipes); recipes = NULL; }
@@ -7426,7 +7548,10 @@ void vk_pipeline_prewarm(bool build) {
                 uint64_t each = 0;
                 if (half_mem && warmed > half_warmed + 64 && now > half_mem) each = (now - half_mem) / (warmed - half_warmed);
                 if (!each) each = used / (warmed ? warmed : 1);
-                if (!each) each = 1;
+                // Early pipelines load shared shader modules & stage libraries; clamp marginal cost for GPL links
+                // so WARMUP_AUTO isn't choked down to ~300 of 8,300+ recorded pipelines.
+                if (use_libraries && each > 256ull * 1024) each = 256ull * 1024;
+                if (each < 16ull * 1024) each = 16ull * 1024;
                 uint64_t more = used < memory_budget ? (memory_budget - used) / each : 0;
                 atomic_store(&job->max_warmed, (uint32_t)(warmed + (more > h.count ? h.count : more)));
                 LOG("[vk] warm-up: %.0f KB a pipeline so far, up to %u in all within the %llu MB budget\n", each / 1024.0,
@@ -9191,6 +9316,10 @@ void vk_exec_reset(void) {
     if (vc_page_gpu) memset(vc_page_gpu, 0, HEAP_MAX / VC_PAGE);
     vc_epoch++;
     st_defaults();
+    if (!g_vk.headless && !atomic_exchange(&g_telem_started, true)) {
+        SDL_Thread *t = SDL_CreateThread(telemetry_thread_fn, "vk-telem", NULL);
+        if (t) SDL_DetachThread(t);
+    }
 }
 
 static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo *out, float sc[2], uint32_t wh[2]) {
@@ -10242,6 +10371,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (((st.color_state[0] >> i) & 1) && !rt_kind(st.rt.color[i]->format)) {
             k.blend_on |= (uint8_t)(1u << i);
             memcpy(k.blend[i], st.blend[i], 8);
+            k.blend[i][0] = 0; k.blend[i][7] = 0;  // unused bytes: avoid spurious duplicate PipeKeys
         }
     }
     if (pass_hud) {
@@ -10262,25 +10392,32 @@ static void draw_(CmdRec *r, bool indexed) {
     if (recordable) recipe = pipe_recipe(&k);
     uint64_t ph = recordable ? pipe_recipe_hash(&recipe) : hash_words(0xcbf29ce484222325ull, &k, sizeof k);
     if (!ph) ph = 1;
-    bool warm_bg = atomic_load_explicit(&g_warm_bg, memory_order_acquire);
-    if (warm_bg) pthread_mutex_lock(&warm_lock);
+    // Lock-free fast-path lookup in pipe_tab: warm_worker only inserts (never removes) keys, and publishes
+    // pipe_tab[slot].pipe after key, so draw_() never has to acquire warm_lock on cache hits during background warmup.
     uint32_t pslot = pipe_slot(ph);
-    if (pslot == PIPE_TAB) {
-        if (warm_bg) pthread_mutex_unlock(&warm_lock);
-        static int full;
-        if (!full++) LOG("[vk] pipeline table full (%d)\n", PIPE_TAB);
-        stat_skipped++;
-        return;
-    }
-    Pipe *pp = pipe_tab[pslot].pipe;
-    if (pp && warm_bg) pthread_mutex_unlock(&warm_lock);
+    Pipe *pp = pslot < PIPE_TAB ? atomic_load_explicit((_Atomic(Pipe *) *)&pipe_tab[pslot].pipe, memory_order_acquire) : NULL;
+    if (pp && pipe_tab[pslot].key != ph) pp = NULL;
     if (!pp) {
+        bool warm_bg = atomic_load_explicit(&g_warm_bg, memory_order_acquire);
+        if (warm_bg) pthread_mutex_lock(&warm_lock);
+        pslot = pipe_slot(ph);
+        if (pslot == PIPE_TAB) {
+            if (warm_bg) pthread_mutex_unlock(&warm_lock);
+            static int full;
+            if (!full++) LOG("[vk] pipeline table full (%d)\n", PIPE_TAB);
+            stat_skipped++;
+            return;
+        }
+        pp = pipe_tab[pslot].pipe;
+        if (pp) {
+            if (warm_bg) pthread_mutex_unlock(&warm_lock);
+            goto have_pipe;
+        }
         if (lookup_warmed && !(pr->huge ? atomic_load(&pr->state) == 1 : built(&pr->state, pr))) {
             if (warm_bg) pthread_mutex_unlock(&warm_lock);
             stat_skipped++;
             return;
         }
-        // (warm_bg may have become true just before our lookup, or stayed true: keep slot claim locked)
         if (!warm_bg && atomic_load_explicit(&g_warm_bg, memory_order_acquire)) {
             warm_bg = true;
             pthread_mutex_lock(&warm_lock);
@@ -10295,7 +10432,7 @@ static void draw_(CmdRec *r, bool indexed) {
         pp = calloc(1, sizeof *pp);
         pp->k = k;
         pipe_tab[pslot].key = ph;
-        pipe_tab[pslot].pipe = pp;
+        atomic_store_explicit((_Atomic(Pipe *) *)&pipe_tab[pslot].pipe, pp, memory_order_release);
         if (warm_bg) pthread_mutex_unlock(&warm_lock);
         static int logp = -1;
         if (logp < 0) logp = getenv("ODYSSEY_LOG_PROGS") != NULL;

@@ -42,18 +42,24 @@ typedef struct {
 static void comp_main(Str *s, uint32_t omap);  // (the HDR composite's main: below)
 
 static void sp(Str *s, const char *fmt, ...) {
+    if (!s->buf) {
+        s->cap = 4096;
+        s->buf = malloc(s->cap);
+    }
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
+    size_t avail = s->cap - s->len;
+    int n = vsnprintf(s->buf + s->len, avail, fmt, ap);
     va_end(ap);
-    if (s->len + n + 1 > s->cap) {
-        s->cap = (s->len + n + 1) * 2;
+    if (n < 0) { va_end(ap2); return; }
+    if ((size_t)n >= avail) {
+        s->cap = (s->len + (size_t)n + 1) * 2;
         s->buf = realloc(s->buf, s->cap);
+        vsnprintf(s->buf + s->len, (size_t)n + 1, fmt, ap2);
     }
-    vsnprintf(s->buf + s->len, n + 1, fmt, ap2);
     va_end(ap2);
-    s->len += n;
+    s->len += (size_t)n;
 }
 
 typedef struct {
