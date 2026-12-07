@@ -1244,6 +1244,9 @@ static void tab_display(void) {
                    "the life gauge, the button guides and the mini map go to the picture's corners, as on a 16:9 screen. "
                    "Centered: the whole HUD in a 16:9 box in the middle. Menus and messages stay in the middle either way.");
     }
+    opt_toggle("Clean Snapshot Mode", &g_settings.snapshot_clean, false,
+               "Hides Snapshot Mode's white frame and its button guide, for screenshots without any HUD. Its controls "
+               "(filters, zoom, tilt) still work. Changes at once.");
     {
         static const char *modes[] = {"Docked (TV)", "Handheld"};
         if (!g_setup.load() && (g_settings.console_mode == CONSOLE_HANDHELD) != settings_handheld()) opt_next_restart();

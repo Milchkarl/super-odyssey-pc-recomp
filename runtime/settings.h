@@ -84,6 +84,7 @@ typedef struct {
     int frame_gen;          // FG_*: frame generation (Windows; needs an Upscale method): a generated frame between each two
     int low_latency;        // 0 off, 1 on, 2 on + boost: NVIDIA Reflex (Streamline: sl_glue.cpp)
     int hud_edges;          // pictures wider than 16:9: 1 the HUD at the picture's edges (default), 0 in a centred 16:9 box
+    bool snapshot_clean;    // Snapshot Mode without its white frame and button guide (runtime/hle/odyssey_120.c layout_draw)
     int narrow_full;        // pictures narrower than 16:9 (16:10, 4:3): 0 the 16:9 view's height, sides cut (default),
                             // 1 its full width, taller (runtime/hle/odyssey_wide.c, #112)
     int temporal_backend, fsr3_mode, fsr3_sharpness, fsr3_cas_sharpness;

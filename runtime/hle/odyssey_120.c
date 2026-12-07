@@ -397,6 +397,10 @@ static void layout_draw(Cpu *c) {
             if (lay == boot_layout) return;
         }
     }
+    if (g_settings.snapshot_clean && c->x[0]) {  // Clean Snapshot Mode: its frame and button guide not drawn (#243, kertel1991)
+        const char *name = *(const char **)(uintptr_t)(c->x[0] + 0x30);
+        if (name && (uintptr_t)name > 0x7000000000ull && !strncmp(name, "ControllerGuideSnapShot", 23)) return;
+    }
     static _Thread_local int depth;
     uint64_t ncb = c->x[2] ? *(uint64_t *)(uintptr_t)(c->x[2] + 0xb8) : 0;
     static int lg = -1;
