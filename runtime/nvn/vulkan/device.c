@@ -442,17 +442,21 @@ static bool dyn_state_wanted(uint32_t vendor, uint32_t api_version) {
     return true;
 }
 
-static bool legacy_renderpass_wanted(uint32_t vendor, uint32_t api_version) {
+static bool legacy_renderpass_wanted(uint32_t vendor, uint32_t api_version, uint32_t driver) {
     const char *e = getenv("ODYSSEY_VK_RENDERPASS");
     if (e && *e) return atoi(e) != 0;
 #ifdef _WIN32
-    // Legacy Intel Windows Vulkan drivers (Gen6-Gen10 31.0.101.2xxx, Vulkan 1.3.215, #122/#148/#163/#199/#220/#234)
-    // crash in igvk64.dll (+0x5cfab2 reading 0x298) inside vkCmdBeginRendering on the first depth-only shadow-map pass.
-    // Fall back to classic VkRenderPass + VkFramebuffer for all game passes on pre-1.3.250 Intel Windows drivers.
-    if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250)) return true;
+    // Intel's older Windows drivers for 6th-10th gen graphics (31.0.101.2115-2135, Vulkan 1.3.215; #128 #163 #199 #220
+    // #234) crash in igvk64.dll (+0x5cfab2 reading 0x298) inside vkCmdBeginRendering in game 1.0.0's opening, in a pass
+    // begun after the first depth clamp and before its SNORM target (1.3.2's report). Every Intel player who gets into
+    // the game is on 31.0.101.2145 (and game 1.4.1), so which of the two matters isn't known: classic VkRenderPass +
+    // VkFramebuffer only below 2145, so the drivers that work keep the tested path. Intel's Windows driverVersion is
+    // (101 << 14) | build: 2145 = 0x194861.
+    if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250) && driver < ((101u << 14) | 2145u)) return true;
 #else
     (void)vendor;
     (void)api_version;
+    (void)driver;
 #endif
     return false;
 }
@@ -499,11 +503,11 @@ static void create_device(void) {
     g_vk.checkpoints = getenv("ODYSSEY_VK_CHECKPOINTS") && has_ext(ep, ne, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (g_vk.checkpoints) ext[n_ext++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
     else if (getenv("ODYSSEY_VK_CHECKPOINTS")) LOG("[vk] no VK_NV_device_diagnostic_checkpoints\n");
-    g_vk.legacy_renderpass = legacy_renderpass_wanted(g_vk.props.vendorID, g_vk.props.apiVersion);
+    g_vk.legacy_renderpass = legacy_renderpass_wanted(g_vk.props.vendorID, g_vk.props.apiVersion, g_vk.props.driverVersion);
     if (g_vk.legacy_renderpass) {
         const char *e = getenv("ODYSSEY_VK_RENDERPASS");
         LOG("[vk] render passes: classic VkRenderPass (%s)\n",
-            e && *e ? "ODYSSEY_VK_RENDERPASS" : "Intel Windows driver < Vulkan 1.3.250");
+            e && *e ? "ODYSSEY_VK_RENDERPASS" : "Intel Windows driver older than 31.0.101.2145");
     }
     // Pipeline libraries: the driver compiles a program's shaders once, a new combination of vertex layout, targets and
     // blending only links them (well under a millisecond instead of the 20-200 ms of a whole pipeline: the hitches when
@@ -2954,7 +2958,7 @@ static void prep_identity(char out[128]) {
         if (probe_best_gpu(&best) && best.vendorID)
             snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d%s", best.vendorID, best.deviceID, best.driverVersion,
                      PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted(best.vendorID, best.apiVersion),
-                     legacy_renderpass_wanted(best.vendorID, best.apiVersion) ? " rp 1" : "");
+                     legacy_renderpass_wanted(best.vendorID, best.apiVersion, best.driverVersion) ? " rp 1" : "");
     }
     memcpy(out, id, 128);
 }

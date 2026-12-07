@@ -2964,8 +2964,10 @@ static void debug_probe(void) {
     last = v, last_b = b;
 }
 
-// Classic VkRenderPass + VkFramebuffer fallback for legacy Intel Windows drivers (< Vulkan 1.3.250, #163/#199/#220/#234)
-// where vkCmdBeginRendering crashes in igvk64.dll+0x5cfab2 (reading 0x298) on the first depth-only shadow-map pass.
+// Classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering, for Intel's Windows drivers older than
+// 31.0.101.2145 (#163/#199/#220/#234: vkCmdBeginRendering crashes in igvk64.dll+0x5cfab2, reading 0x298, in game
+// 1.0.0's opening; device.c legacy_renderpass_wanted). ODYSSEY_VK_RENDERPASS=1 / 0: on any GPU / never.
+static bool depth_clamp_seen;  // the game has turned depth clamp on (CMD_SET_DEPTH_CLAMP; begin_pass's clamp-pass log)
 typedef struct {
     VkFormat color[8];
     VkFormat depth;
@@ -3277,14 +3279,14 @@ static void begin_pass(void) {
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = pass_ncolor ? ca : NULL,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
     vk_checkpoint(cb, "pass %d color, %ux%u, depth %p", pass_ncolor, minw, minh, (void *)st.rt.depth);
-    {   // ODYSSEY_LOG_CLAMP_PASSES=1 (#163 / #199 / #234: Intel's driver crashes in the pass begun after the game's first
-        // nvnCommandBufferSetDepthClamp): the attachments of the first 12 passes once depth clamp was set (and first 4
-        // automatically when classic VkRenderPass fallback is active so reports confirm the exact pass shape).
+    {   // ODYSSEY_LOG_CLAMP_PASSES=1 (#163 / #199 / #234: Intel's driver crashes in a pass begun after the game's first
+        // nvnCommandBufferSetDepthClamp): the attachments of the first 128 passes begun after it. On by itself with the
+        // classic render passes, so a crash report names the pass it crashed in (the last one logged). (The game turns
+        // clamp on and off inside its shadow pass, begun before it: hence the command, not st.depth_clamp here. Game
+        // 1.0.0's opening: a 2x1 B10G11R11 pass, ~40 R8 ones up to 32x32, then the 256x256 R8G8_SNORM one.)
         static int lg = -1, n;
-        static bool seen_dc;
-        if (lg < 0) lg = getenv("ODYSSEY_LOG_CLAMP_PASSES") != NULL ? 12 : g_vk.legacy_renderpass ? 4 : 0;
-        if (st.depth_clamp) seen_dc = true;
-        if (seen_dc && n < lg) {
+        if (lg < 0) lg = getenv("ODYSSEY_LOG_CLAMP_PASSES") || g_vk.legacy_renderpass ? 128 : 0;
+        if (depth_clamp_seen && n < lg) {
             n++;
             char cs[200] = "";
             size_t o = 0;
@@ -13589,6 +13591,7 @@ static void exec_list(uint64_t handle, int depth) {
             static int n;
             if (r->x[0] && n++ < 3) LOG("[vk] depth clamp on (the game's nvnCommandBufferSetDepthClamp)\n");
             st.depth_clamp = r->x[0] != 0;
+            if (r->x[0]) depth_clamp_seen = true;
             break;
         }
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;

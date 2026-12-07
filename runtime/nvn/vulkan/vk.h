@@ -52,7 +52,7 @@ typedef struct {
     bool features_depth_clamp;  // depthClamp enabled (exec.c: nvnCommandBufferSetDepthClamp)
     bool feat_fill_non_solid;   // fillModeNonSolid enabled (exec.c: wireframe / recipe_formats_ok)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking: shaders compile per program, pipelines link (exec.c)
-    bool legacy_renderpass;  // classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering (Intel < 1.3.250 / ODYSSEY_VK_RENDERPASS=1)
+    bool legacy_renderpass;  // classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering (Intel Windows drivers older than 31.0.101.2145 / ODYSSEY_VK_RENDERPASS=1)
     bool pbin;  // VK_KHR_pipeline_binary: shader libraries saved as data and created from it (exec.c lib_binary_*)
     bool headless;  // the shader preparation's process (device.c vk_headless_init)
     bool cache_control;  // pipelineCreationCacheControl: "only if the driver has it compiled" (exec.c libs_from_cache)
