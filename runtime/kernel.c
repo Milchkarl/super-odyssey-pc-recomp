@@ -3,6 +3,7 @@
 #include <windows.h>
 #endif
 #include <errno.h>  // (a platform call's reason, in the svc 0x74/0x75 errors)
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -456,6 +457,7 @@ static void gate_leave(KThread *t) {
     pthread_mutex_unlock(&g->m);
 }
 
+_Atomic uint64_t g_gt_gate_ns;  // (vulkan/exec.c [hitch] game-thread core-gate wait breakdown)
 static void gate_enter(KThread *t) {
     if (!t || t->gate_held || t->ungated > 0 || !gates_on()) return;
     if (t->gate_want != t->gate) t->gate = t->gate_want;  // (SetThreadCoreMask since: the new core from now on)
@@ -517,6 +519,8 @@ static void gate_enter(KThread *t) {
     pthread_mutex_unlock(&g->m);
     uint64_t waited = plat_now_ns() - t0;
     g_blocked_ns += waited;
+    if (t == g_main_kthread)
+        atomic_fetch_add_explicit(&g_gt_gate_ns, waited, memory_order_relaxed);
     // ODYSSEY_LOG_GATE_MS=<ms>: waits for a core longer than that (a game thread kept from running: stutters)
     static double log_ms = -2;
     if (log_ms == -2) log_ms = getenv("ODYSSEY_LOG_GATE_MS") ? atof(getenv("ODYSSEY_LOG_GATE_MS")) : -1;

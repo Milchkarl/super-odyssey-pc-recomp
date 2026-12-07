@@ -2188,15 +2188,21 @@ bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 extern uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (device.c: the last present's parts)
 extern _Atomic uint64_t g_last_prefetch_ns;  // (textures.c: last vk_tex_prefetch duration)
 extern _Atomic uint64_t g_rq_idle_ns, g_rq_frame_ns, g_rq_destroy_ns;  // (rqueue.c)
+extern _Atomic uint64_t g_gt_sync_ns, g_gt_ask_ns, g_gt_gate_ns, g_gt_vsync_ns;
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     static uint64_t last_t, l_exec, l_sub, l_wait, l_draws, l_subs;
     static uint64_t l_idle, l_fdec, l_tdes, l_dqs;
+    static uint64_t l_gsync, l_gask, l_ggate, l_gvsync;
     static int nauto;
     uint64_t now = SDL_GetTicksNS();
     uint64_t cur_idle = atomic_load_explicit(&g_rq_idle_ns, memory_order_relaxed);
     uint64_t cur_fdec = atomic_load_explicit(&g_rq_frame_ns, memory_order_relaxed);
     uint64_t cur_tdes = atomic_load_explicit(&g_rq_destroy_ns, memory_order_relaxed);
     uint64_t cur_dqs = atomic_load_explicit(&g_dq_sync_ns, memory_order_relaxed);
+    uint64_t cur_gsync = atomic_load_explicit(&g_gt_sync_ns, memory_order_relaxed);
+    uint64_t cur_gask = atomic_load_explicit(&g_gt_ask_ns, memory_order_relaxed);
+    uint64_t cur_ggate = atomic_load_explicit(&g_gt_gate_ns, memory_order_relaxed);
+    uint64_t cur_gvsync = atomic_load_explicit(&g_gt_vsync_ns, memory_order_relaxed);
     static int env_init;
     static uint64_t env_hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: explicit override)
     if (!env_init) {
@@ -2220,16 +2226,18 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
             uint64_t pf = atomic_load_explicit(&g_last_prefetch_ns, memory_order_relaxed);
             uint64_t rqi = cur_idle - l_idle, fdec = cur_fdec - l_fdec, tdes = cur_tdes - l_tdes, dqs = cur_dqs - l_dqs;
             LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (list %.1f, submit %.1f, dq_sync %.1f, GPU waits %.1f) + present %.1f + prefetch %.1f + rq_idle %.1f + frame_done %.1f + tex_free %.1f + other %.1f; %llu draws, "
-                "%llu submits, compiles %d, links %d; present: GPU wait %.1f, acquire %.1f, present call %.1f\n",
+                "%llu submits, compiles %d, links %d; present: GPU wait %.1f, acquire %.1f, present call %.1f; game: sync %.1f, paint_ask %.1f, gate %.1f, vsync %.1f\n",
                 (unsigned long long)frame, dt / 1e6, ex / 1e6, (ex > sb ? ex - sb : 0) / 1e6, sb / 1e6, dqs / 1e6, wt / 1e6,
                 present_ns / 1e6, pf / 1e6, rqi / 1e6, fdec / 1e6, tdes / 1e6,
                 ((double)dt - ex - present_ns - pf - rqi - fdec - tdes) / 1e6,
                 (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
-                atomic_load(&stat_compiles), atomic_load(&stat_links), g_pw_wait_ns / 1e6, g_pw_acquire_ns / 1e6, g_pw_present_ns / 1e6);
+                atomic_load(&stat_compiles), atomic_load(&stat_links), g_pw_wait_ns / 1e6, g_pw_acquire_ns / 1e6, g_pw_present_ns / 1e6,
+                (cur_gsync - l_gsync) / 1e6, (cur_gask - l_gask) / 1e6, (cur_ggate - l_ggate) / 1e6, (cur_gvsync - l_gvsync) / 1e6);
         }
     }
     last_t = now; l_exec = cum_exec; l_sub = cum_exec_sub; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
     l_idle = cur_idle; l_fdec = cur_fdec; l_tdes = cur_tdes; l_dqs = cur_dqs;
+    l_gsync = cur_gsync; l_gask = cur_gask; l_ggate = cur_ggate; l_gvsync = cur_gvsync;
 }
 
 // Off-render-thread memory & VRAM telemetry snapshot (eliminates 48-71 ms D3DKMT / K32GetProcessMemoryInfo
@@ -3948,6 +3956,7 @@ static bool tcache_use(Prog *p) {
 
 static bool preload_room(bool known);
 static void build_census(const Prog *p, int kind, uint64_t t0);
+static void prog_urge(Prog *p);
 static void compile_program(void *arg) {
     Prog *p = arg;
     int e = PSTEP_COMPILE;
@@ -4016,7 +4025,16 @@ static void compile_program(void *arg) {
     }
     if (g_vk.gpl) {
         atomic_store(&p->step, PSTEP_LIBSING);
-        make_shader_libs(p, false);
+        // For unseen (never-drawn) ahead shaders, ONLY load already-compiled libraries from cache
+        // (FAIL_ON_PIPELINE_COMPILE_REQUIRED): never burn 200+ seconds of CPU & NVIDIA driver locks
+        // compiling thousands of never-drawn material permutations in the background during play.
+        bool cache_only_preload = p->ahead && !p->known_ahead && !atomic_load(&p->urgent) && g_vk.cache_control;
+        make_shader_libs(p, cache_only_preload);
+        if (cache_only_preload && (!p->lib_pr[1] || !p->lib_fs)) {
+            atomic_store(&p->step, PSTEP_LIBS);
+            if (atomic_load(&p->urgent)) prog_urge(p);
+            return;
+        }
     }
     if (p->huge && huge_ahead) huge_link_test(p);
     atomic_store(&p->step, PSTEP_DONE);

@@ -156,6 +156,7 @@ void rq_ask_mid_serve(uint64_t seq) {
 bool rq_paint_window(void) { return atomic_load(&q_done) < atomic_load(&prio_window); }
 void rq_ask_stats(uint64_t *served, uint64_t *early) { *served = prio_served, *early = prio_early; }
 _Atomic uint64_t g_rq_idle_ns, g_rq_frame_ns, g_rq_destroy_ns;  // (vulkan/exec.c [hitch] breakdown)
+_Atomic uint64_t g_gt_sync_ns, g_gt_ask_ns, g_gt_vsync_ns;
 static void *render_thread(void *arg) {
     (void)arg;
     RT_THREAD_NAME("render");
@@ -322,7 +323,9 @@ uint64_t rq_ask(int type, void *p) {
     uint64_t t0 = plat_now_ns();
     pthread_cond_signal(&q_cv);
     while (prio.pending) pthread_cond_wait(&q_done_cv, &q_mx);
-    atomic_fetch_add(&ask_wait_ns, plat_now_ns() - t0);
+    uint64_t ask_dt = plat_now_ns() - t0;
+    atomic_fetch_add(&ask_wait_ns, ask_dt);
+    atomic_fetch_add_explicit(&g_gt_ask_ns, ask_dt, memory_order_relaxed);
     pthread_mutex_unlock(&q_mx);
     pthread_mutex_unlock(&ask_mx);
     return limit;

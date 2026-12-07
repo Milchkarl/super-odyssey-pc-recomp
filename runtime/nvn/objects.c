@@ -221,7 +221,8 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     static int drain = -1;
     if (drain < 0) drain = getenv("ODYSSEY_SYNC_DRAIN") ? atoi(getenv("ODYSSEY_SYNC_DRAIN")) != 0 : 0;
     NvnSync *fs = sync_of(A(0));
-    uint64_t st_t0 = st_enabled() ? plat_now_ns() : 0, st_lag_ = fs->ticket > rq_done_ticket() ? fs->ticket - rq_done_ticket() : 0;
+    uint64_t sync_t0 = plat_now_ns();
+    uint64_t st_t0 = st_enabled() ? sync_t0 : 0, st_lag_ = fs->ticket > rq_done_ticket() ? fs->ticket - rq_done_ticket() : 0;
     if (!drain && !flush && !whole && rq_enabled() && fs->ticket) rq_wait(fs->ticket);
     else rq_drain();
     // Early fences (ODYSSEY_SYNC_EARLY=1/0; on by default on Linux): once the render thread has translated the fenced
@@ -249,6 +250,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         extern uint64_t renderer_guard_fence(uint64_t mark, bool protect);
         uint64_t w = fs->write_seq, g = renderer_guard_fence(fs->gw_mark, fs->gw_ok);
         renderer_wait_seq(g > w ? g : w);  // (0: nothing written - no wait)
+        { extern _Atomic uint64_t g_gt_sync_ns; atomic_fetch_add_explicit(&g_gt_sync_ns, plat_now_ns() - sync_t0, memory_order_relaxed); }
         if (st_t0) st_sync(st_t0, plat_now_ns() - st_t0, st_lag_, c->x[30]);
         RET(0);
         return;
@@ -256,6 +258,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     if (flush) renderer_flush();
     else if (whole) renderer_sync();
     else renderer_wait_seq(sync_of(A(0))->seq);  // only the submission that holds this fence
+    { extern _Atomic uint64_t g_gt_sync_ns; atomic_fetch_add_explicit(&g_gt_sync_ns, plat_now_ns() - sync_t0, memory_order_relaxed); }
     if (st_t0) st_sync(st_t0, plat_now_ns() - st_t0, st_lag_, c->x[30]);
     RET(0);
 }
@@ -1592,7 +1595,9 @@ NVN(nvnQueuePresentTexture) {
             uint64_t t0 = plat_now_ns();
             kernel_block_begin();  // (the core's other threads run until the vsync: kernel.c core gates)
             v = vi_wait_vsync(target);
-            g_blocked_ns += plat_now_ns() - t0;
+            uint64_t vdt = plat_now_ns() - t0;
+            g_blocked_ns += vdt;
+            { extern _Atomic uint64_t g_gt_vsync_ns; atomic_fetch_add_explicit(&g_gt_vsync_ns, vdt, memory_order_relaxed); }
         }
         w->last_vsync = v;
     } else if (tex && rq) rq_push(RQ_FRAME, tex, plat_now_ns());
