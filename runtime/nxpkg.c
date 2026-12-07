@@ -349,7 +349,8 @@ static void ncz_free(NczState *z) {
 static bool ncz_init(NxPkg *p, Nca *nca, char *why, size_t why_size) {
 #if !NXPKG_HAVE_ZSTD
     (void)p; (void)nca;
-    FAIL("Compressed NSZ / XCZ files aren't supported on this OS yet.");
+    if (why && why_size) snprintf(why, why_size, "Compressed NSZ / XCZ files aren't supported on this OS yet.");
+    return false;  // (not FAIL: its label is in the other branch - the Mac build didn't compile, 1.3.2)
 #else
     NczState *z = calloc(1, sizeof *z);
     if (!z) FAIL("Out of memory.");
