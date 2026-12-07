@@ -11981,7 +11981,10 @@ static PaintCopy *paint_copy_of(uint64_t id, bool make) {
         for (int k = 0; k < 3; k++) if (paint_copy[idx].slot[k].seq >= pend) in_pending = true;
         if (!in_pending) { pick = idx; paint_copy_next = (unsigned)(idx + 1); break; }
     }
-    if (pick < 0) { renderer_flush(); done = vk_completed_seq(); pick = paint_copy_next++ % 8; }
+    // None free: every slot has a copy in the submission being closed - more than 8 maps written in it. This runs inside
+    // vk_submit_extra (paint_copy_at_submit), so flushing here submitted again, which copied again: the recursion ran
+    // the stack out after 96 minutes of play (#259). That map is copied at its read instead, as before this copy.
+    if (pick < 0) return NULL;
     PaintCopy *pc = &paint_copy[pick];
     uint64_t max_seq = 0;
     for (int i = 0; i < 3; i++) if (pc->slot[i].seq > max_seq) max_seq = pc->slot[i].seq;
@@ -11997,6 +12000,7 @@ void paint_copy_at_submit(void) {
         TexBackend *b = t->backend;
         if (!b || t->live <= 0 || t->debug_id != paint_shared[i].id || !paint_copy_ok(t, b)) continue;
         PaintCopy *pc = paint_copy_of(t->debug_id, true);
+        if (!pc) continue;                                    // (no slot free in this submission: copied at its read)
         if (pc->copied_wgen == b->gpu_wgen) continue;         // (not written since its last copy)
         if (b->cq_wgen == b->gpu_wgen) continue;              // (last written on the compute queue)
         uint64_t size = (uint64_t)b->width * b->height * 4, done = vk_completed_seq();
