@@ -39,7 +39,8 @@ typedef struct { char path[1100], name[256]; } PatchFile;
 // Off: ODYSSEY_CODE_PATCHES=0, or a known code mod with its own program (runtime/codemod.h: SMOO-Plus' subsdk4) that
 // runs at this start - it hooks the original main at fixed places (its manifest's sites), which patches could move or
 // change; its library is built from the original main, and the patches wait until it is off. (codemod_peek would be
-// cheaper, but it is Windows-only.)
+// cheaper, but it is Windows-only.) The app's own downloaded SMOO-Plus counts as one of these too: runtime/mods.c adds
+// it to the scan (Settings > Online) while Online multiplayer is on, so codemod_scan answers with it.
 static bool off_by_env(void) {
     const char *e = getenv("ODYSSEY_CODE_PATCHES");
     if (e && !atoi(e)) return true;
@@ -50,6 +51,13 @@ static bool off_by_env(void) {
         if (subsdk) LOG("[code mods] a code mod with its own program is on (Online multiplayer): IPS / pchtxt patches left out\n");
     }
     return subsdk;
+}
+
+// The menu's question: left out for a code mod, not because ODYSSEY_CODE_PATCHES=0
+bool code_patches_held_back(void) {
+    const char *e = getenv("ODYSSEY_CODE_PATCHES");
+    if (e && !atoi(e)) return false;
+    return off_by_env();
 }
 
 static bool is_dir(const char *p) {

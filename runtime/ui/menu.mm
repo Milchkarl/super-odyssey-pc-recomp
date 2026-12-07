@@ -48,6 +48,7 @@ extern "C" {
 #include "../localization.h"
 #include "../version.h"  // (APP_VERSION beside the name)
 #include "../ptbr_install.h"
+#include "../smoo_install.h"
 #include "../diagnostics.h"
 #include "../platform.h"
 #include "../settings.h"
@@ -2113,11 +2114,14 @@ static void online_server_rows(void) {
     }
 }
 
-// Online multiplayer (SMOO-Plus) (settings.c settings_online, settings_player_name; hle/nifm.c, services/acc.c, and the
-// code mods, runtime/mods.c): one switch for the network - as a Switch with a connection has it (off: the vanilla
-// Switch's, no connection) - and for a SMOO-Plus mod's code, and the account nickname the other players see. All are read
-// once a start, so a change is the next start's, and the section and rows say so while one is pending (as the mods'
-// switches above).
+// Online multiplayer (SMOO-Plus) (settings.c settings_online, settings_player_name; runtime/smoo_install.c: the app's
+// own download of the release; hle/nifm.c, services/acc.c, and the code mods, runtime/mods.c): one switch for the network
+// - as a Switch with a connection has it (off: the vanilla Switch's, no connection) - and for SMOO-Plus's code, the
+// account nickname the other players see, and the server the mod connects to. All are read once a start, so a change is
+// the next start's, and the section and rows say so while one is pending (as the mods' switches).
+// The release can't ship with the app (its romfs/ holds the game's own layout files), so switching it on downloads it:
+// the app's own copy in <data root>/online/ (runtime/mods.c mods_download_info), checked against the release's pinned
+// SHA-256 before anything is used. A copy the player put in mods/ still works, and wins over this one.
 static void online_section(void) {
     // Only compare against start-of-run latches while in-game (!g_setup): on the Start Screen
     // settings_reset_latched() runs when clicking Play so changes take effect immediately.
@@ -2126,19 +2130,96 @@ static void online_section(void) {
     bool online_pending = !g_setup.load() && !(env && *env) && g_settings.online != settings_online();
     bool name_pending = !g_setup.load() && !(name_env && *name_env) &&
                         strncmp(g_settings.player_name[0] ? g_settings.player_name : "Link", settings_player_name(), 32) != 0;
-    char desc[1200];
+    char desc[1400];
     snprintf(desc, sizeof desc, "%s%s%s",
              tr("One switch for the network and for SMOO-Plus: on, the game can reach the internet, as a Switch with a "
-                "connection, and a SMOO-Plus mod in mods/ is loaded - its own game code is built at the next start (a few "
-                "minutes, once) - so players can meet on a server. Off (the default): as a Switch with no connection, and "
-                "the code of any code mod in mods/ is ignored (its files still apply). Applies the next time the game "
-                "starts."),
+                "connection, and SMOO-Plus runs - the copy this app downloads for you, or a release you put in mods/. Its "
+                "game code is built at the next start (a few minutes, once), so players can meet on a server. Off (the "
+                "default): as a Switch with no connection, and no SMOO-Plus at all. Applies the next time the game starts."),
              env && *env ? tr("\n\nODYSSEY_ONLINE is set in this session's environment: this run goes by it, whatever this "
                               "says.") : "",
              online_pending ? tr("\n\nRestart the game to apply.") : "");
     opt_section(online_pending || name_pending ? "Online - restart the game to apply" : "Online");
     if (online_pending) opt_next_restart();
-    opt_toggle("Online multiplayer (SMOO-Plus)", &g_settings.online, false, desc);
+    if (opt_toggle("Online multiplayer (SMOO-Plus)", &g_settings.online, false, desc)) {
+        // (switched on: download it, unless the player already has a copy in mods/ that runs; nothing to do when it is
+        // installed already. Switched off: a download this switch started stops here.)
+        if (!g_settings.online) smoo_install_cancel();
+        else if (!mods_own_code_mod()) smoo_install_retry(rt_data_root());
+    }
+    // (the app starts it by itself while the switch is on: the one download a run, then a failure waits for Retry)
+    if (g_settings.online && !mods_own_code_mod()) smoo_install_auto(rt_data_root());
+    SmooInstallStatus st;
+    smoo_install_status(&st);
+    bool busy = st.state >= SMOO_INSTALL_DOWNLOAD && st.state <= SMOO_INSTALL_PUBLISH;
+    bool installed = smoo_install_installed(rt_data_root());
+    const ModInfo *own = mods_own_code_mod();  // (a known copy in mods/, on: it wins over the downloaded one)
+    // (what the code mods' rule makes of the downloaded copy: its subsdk4 is hashed, so only when it appeared or went)
+    static bool dl_read, dl_was;
+    static int dl_state;
+    if (!dl_read || dl_was != installed) {
+        ModInfo dl;
+        dl_read = true, dl_was = installed;
+        dl_state = installed && mods_download_info(&dl) ? dl.code_state : MOD_CODE_NONE;
+    }
+    char value[96], sdesc[1200];
+    if (busy) {
+        if (st.state == SMOO_INSTALL_DOWNLOAD)
+            snprintf(value, sizeof value, tr("Downloading %.0f%%"), st.progress * 100);
+        else if (st.state == SMOO_INSTALL_EXTRACT || st.state == SMOO_INSTALL_PUBLISH)
+            snprintf(value, sizeof value, "%s", tr("Unpacking..."));
+        else snprintf(value, sizeof value, "%s", tr("Checking..."));
+    } else if (installed) {
+        snprintf(value, sizeof value, "%s", tr("Installed"));
+    } else if (st.state == SMOO_INSTALL_FAILED) {
+        snprintf(value, sizeof value, "%s", tr("Didn't work"));
+    } else {
+        snprintf(value, sizeof value, "%s", tr("Not downloaded"));
+    }
+    const char *credit = tr("SMOO-Plus is by its authors, under the MIT licence. This copy comes from their GitHub "
+                            "release (github.com/mitch030504/SMOO-Plus/releases); the zip and the code in it are checked "
+                            "against the release's SHA-256 before anything is used.");
+    if (busy) {
+        snprintf(sdesc, sizeof sdesc, tr("Downloading SMOO-Plus (about 2.5 MB) from its authors' GitHub release, in the "
+                                         "background, so the game doesn't pause. Nothing is installed until the whole "
+                                         "download is checked.\n\n%s"), credit);
+    } else if (st.state == SMOO_INSTALL_FAILED) {
+        snprintf(sdesc, sizeof sdesc, "%s\n\n%s", st.error[0] ? st.error : "", credit);
+    } else if (installed) {
+        char which[600];
+        if (!g_settings.online)
+            snprintf(which, sizeof which, "%s", tr("Online multiplayer (SMOO-Plus) is off, so the game doesn't use it."));
+        else if (own)
+            snprintf(which, sizeof which, tr("Your copy in mods/ runs instead (%s)."), own->code_name);
+        else if (dl_state == MOD_CODE_NEEDS_GAME)
+            snprintf(which, sizeof which, "%s", tr("It needs game 1.0.0, and these game files are another version, so it "
+                                                   "can't run."));
+        else if (codemod_state()->downloaded)
+            snprintf(which, sizeof which, "%s", tr("The downloaded copy runs with the game's own code at this start."));
+        else if (dl_state == MOD_CODE_ACTIVE || dl_state == MOD_CODE_NEEDS_ONLINE)
+            // (NEEDS_ONLINE: this run's switch was read before the setting was turned on - the next start runs it)
+            snprintf(which, sizeof which, "%s", tr("The game uses the downloaded copy the next time it starts."));
+        else
+            snprintf(which, sizeof which, "%s", tr("The game can't run this copy; the log says why."));
+        // (its name and version: the release runtime/codemod.h pins, the only one the app installs)
+        snprintf(sdesc, sizeof sdesc, "%s %s\n\n%s", CODEMOD_SMOO_NAME ".", which, credit);
+    } else {
+        snprintf(sdesc, sizeof sdesc, tr("Not downloaded yet. With Online multiplayer (SMOO-Plus) on, the game downloads it "
+                                         "(about 2.5 MB); you can also put a release in mods/ yourself.\n\n%s"), credit);
+    }
+    opt_disable_next();
+    opt_action("SMOO-Plus", value, sdesc);
+    if (!busy && st.state == SMOO_INSTALL_FAILED) {
+        if (opt_action("Retry the download", "", tr("Downloads SMOO-Plus again from its authors' GitHub release, in the "
+                                                     "background. Nothing is installed until the whole download is "
+                                                     "checked.")))
+            smoo_install_retry(rt_data_root());
+    } else if (installed) {
+        if (opt_action("Remove the downloaded SMOO-Plus", "",
+                       tr("Removes the copy this app downloaded (not one in mods/). Turn Online multiplayer (SMOO-Plus) off "
+                          "and on again to download it again.")))
+            smoo_install_remove(rt_data_root());
+    }
     char name_desc[900];
     snprintf(name_desc, sizeof name_desc, "%s%s%s",
              tr("Your name for other players on an online mod's server, as your Switch account's nickname. Up to 32 "
@@ -2153,15 +2234,19 @@ static void online_section(void) {
 
 // Mods (runtime/mods.h): the folders in mods/ with game files, each on or off (applies the next time the game starts);
 // a known code mod (runtime/codemod.h) runs as the game's fourth module - one at a time, 1.0.0 only, with Online
-// multiplayer (SMOO-Plus) on.
+// multiplayer (SMOO-Plus) on. Online play itself is the Online section (online_section above): the app's downloaded copy isn't
+// one of these.
 static void tab_mods(float scale) {
     const char *how = "Put each mod in its own folder in here, with its romfs folder inside - as mods for the Switch "
                       "emulators come: mods/<Mod name>/romfs/...\n\nMods made for version 1.0.0 of the game work best. "
                       "If two mods change the same file, the one higher in the list wins.\n\nCode mods: IPS and pchtxt "
                       "patches in a mod's exefs folder work (mods/<Mod name>/exefs/...) - switching one on or off "
                       "rebuilds the patched parts of the game code at the next start. Of the mods that add their own "
-                      "program (subsdk), only the SMOO-Plus builds listed in docs/smoo-plus.md run (game 1.0.0, with "
-                      "Online multiplayer on); others can't be used.";
+                      "program (subsdk), the known SMOO-Plus builds for game 1.0.0 run with Online multiplayer "
+                      "(SMOO-Plus) on: on Linux every known release; on Windows and macOS only the recomp fork's "
+                      "SR-1.0.0 build. Online play is in the Online section below, which downloads that build for you - a "
+                      "SMOO-Plus release put in this folder still works, and wins over the downloaded one. Other subsdk "
+                      "mods can't be used, and while one of these runs, IPS / pchtxt patches are left out.";
     opt_begin("##mods", scale);
     int n = mods_count();
     opt_section(mods_changed() ? "Mods - restart the game to apply" : "Mods");
@@ -2183,7 +2268,7 @@ static void tab_mods(float scale) {
                 else
                     k += snprintf(d + k, sizeof d - k, "%s%s\n\n", m->on ? "Its code runs with the game's." : "Its code is off.",
                                   // (a code mod that reaches a server: the Online setting lets it, off as the vanilla Switch)
-                                  m->on && !g_settings.online ? " It needs Online multiplayer (SMOO-Plus) on (below) to reach a server." : "");
+                                  m->on && !g_settings.online ? " It needs Online multiplayer (SMOO-Plus) on (Settings > Online) to reach a server." : "");
             } else if (m->code_state == MOD_CODE_NEEDS_GAME) {
                 k += snprintf(d + k, sizeof d - k, "A code mod: %s. It needs game 1.0.0, and these game files are "
                               "another version, so it can't run.\n\n", m->code_name);
@@ -2192,7 +2277,7 @@ static void tab_mods(float scale) {
                               "mapping needs Linux); the recomp fork's build of the same release can.\n\n"), m->code_name,
                               mods_code_os() == CODEMOD_OS_WINDOWS ? "Windows" : "macOS");
             } else if (m->code_state == MOD_CODE_NEEDS_ONLINE) {
-                k += snprintf(d + k, sizeof d - k, "A code mod: %s. It needs Online multiplayer (SMOO-Plus) on - Mods > "
+                k += snprintf(d + k, sizeof d - k, "A code mod: %s. It needs Online multiplayer (SMOO-Plus) on - Settings > "
                               "Online - so its code doesn't run; the game code is the original's, and this mod's own files "
                               "still apply.\n\n", m->code_name);
             } else if (m->code_state == MOD_CODE_OTHER) {
@@ -2236,8 +2321,13 @@ static void tab_mods(float scale) {
                           pmine >= 0 ? (pmine ? ", for this version of the game" : ", none for this version of the game") : "",
                           m->on && papplied ? " - in use" : "");
         if (m->romfs || usable)
-            snprintf(d + k, sizeof d - k, "\n\nSwitching it on or off applies the next time the game starts%s.",
-                     m->code && pfiles ? " (its code patches: the patched parts of the game code are rebuilt, usually under a minute)" : "");
+            k += snprintf(d + k, sizeof d - k, "\n\nSwitching it on or off applies the next time the game starts%s.",
+                          m->code && pfiles ? " (its code patches: the patched parts of the game code are rebuilt, usually under a minute)" : "");
+        if (m->on && pfiles && pmine != 0 && code_patches_held_back() && codemod_state()->mod) {
+            k += snprintf(d + k, sizeof d - k, "\n\n");
+            snprintf(d + k, sizeof d - k, tr("Its patches are left out while %s runs (Online multiplayer)."),
+                     codemod_state()->mod->name);
+        }
         bool on = usable && m->on;
         ImGui::PushID(i);  // (two mods may have the same name)
         if (!usable) opt_disable_next();
@@ -3804,6 +3894,34 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 
     if (kbd) keyboard_draw(io, scale);
     if (note && !open) notice_draw(io, scale);  // (the menu opened over it: the notice waits behind it)
+    // A start-time download of SMOO-Plus finished: the updater's corner note, once, for 12 s - it applies at the next
+    // start (Settings > Online has its status too). Drawn after the menu, so opening it shows the note; nothing here
+    // takes the game's input or changes its present path.
+    if (!setup) {
+        static bool smoo_due;
+        static double smoo_at = -1;
+        if (!smoo_due && smoo_install_take_ready_notice()) smoo_due = true;
+        if (smoo_due) {
+            if (smoo_at < 0) smoo_at = now;
+            if (now - smoo_at < 12) {
+                float margin = 16 * scale;
+                ImGui::SetNextWindowPos(ImVec2(margin, io.DisplaySize.y - margin - (open ? hint_bar_height(scale) : 0)),
+                                        ImGuiCond_Always, ImVec2(0, 1));
+                ImGui::SetNextWindowBgAlpha(0.85f);
+                ImGui::Begin("##smoo_note", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                                  ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+                ImGui::PushFont(g_menu_font);
+                ImGui::TextUnformatted(tr("SMOO-Plus is ready"));
+                ImGui::PushStyleColor(ImGuiCol_Text, kTextDimV);
+                ImGui::TextUnformatted(tr("It applies the next time the game starts"));
+                ImGui::PopStyleColor();
+                ImGui::PopFont();
+                ImGui::End();
+            } else {
+                smoo_due = false, smoo_at = -1;
+            }
+        }
+    }
     ImGui::Render();
     g_text_busy = open && ui_text_busy();
 #ifdef __APPLE__

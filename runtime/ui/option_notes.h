@@ -117,7 +117,7 @@ static const OptionNote k_option_notes[] = {
     {"Menu language", "Language used for this settings menu and the configuration screen.", "Auto (follows the game's language if translated, else English)."},
     {"Reduce menu animations", "Disables smooth easing, gliding pills, and pulsing focus effects in the UI.", "Off (the default). On if you prefer instant transitions."},
     // ---- Mods (Mods > Online)
-    {"Online multiplayer (SMOO-Plus)", "Gives the game a network connection and runs a SMOO-Plus mod's code from mods/, for online co-op.",
+    {"Online multiplayer (SMOO-Plus)", "Gives the game a network connection and runs SMOO-Plus's code (the copy the app downloads, or one in mods/), for online co-op.",
      "Off (the default) unless you play SMOO-Plus online."},
     // ---- Controls (a line under the control)
     {"Language", "", "Your system's language (the default)."},
