@@ -1868,7 +1868,9 @@ static void fill_state(Cpu *c) {
         extern uint64_t odyssey_stage_ticks(void);
         static uint64_t spin_at;  // (the update it started at, + 1)
         uint64_t tick = odyssey_stage_ticks();
-        bool spin_press = atomic_exchange(&spin_pad_pressed, false) | atomic_exchange(&spin_key_pressed, false);
+        bool spin_pad = atomic_exchange(&spin_pad_pressed, false);
+        bool spin_key = atomic_exchange(&spin_key_pressed, false);
+        bool spin_press = spin_pad || spin_key;
         // (#154: turning the left stick moved and turned Mario - he drifted right - and the throw pressed near its end
         // could come out as a plain throw before the spin. A shake with Cappy on Mario's head is the game's own spin
         // throw, as the controller's motion gives it: the press shakes for 250 ms instead, the stick untouched.
@@ -1889,10 +1891,13 @@ static void fill_state(Cpu *c) {
             spin_angle = (float)dt * 0.78539816f;
             if (dt >= 10) b |= 1ull << BTN_Y;
         }
-        if (atomic_exchange(&shot_pad_pressed, false) | atomic_exchange(&shot_key_pressed, false)) input_screenshot();
-        if ((atomic_exchange(&up_pad_pressed, false) | atomic_exchange(&up_key_pressed, false)) && !menu)
+        bool shot_pad = atomic_exchange(&shot_pad_pressed, false), shot_key = atomic_exchange(&shot_key_pressed, false);
+        if (shot_pad || shot_key) input_screenshot();
+        bool up_pad = atomic_exchange(&up_pad_pressed, false), up_key = atomic_exchange(&up_key_pressed, false);
+        if ((up_pad || up_key) && !menu)
             atomic_store(&upflick_inject_until_ns, plat_now_ns() + 250000000ull);
-        if ((atomic_exchange(&down_pad_pressed, false) | atomic_exchange(&down_key_pressed, false)) && !menu)
+        bool down_pad = atomic_exchange(&down_pad_pressed, false), down_key = atomic_exchange(&down_key_pressed, false);
+        if ((down_pad || down_key) && !menu)
             atomic_store(&downflick_inject_until_ns, plat_now_ns() + 250000000ull);
         // Homing throw (Controls "Shake button and key", #137): a press throws Cappy (Y for 5 updates) and, 16 updates
         // later with Cappy out, shakes the controller for 250 ms - the homing attack. A shake while Cappy sits on

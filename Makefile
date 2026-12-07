@@ -780,3 +780,13 @@ $(NSZ_TEST): tests/nsz_test.c runtime/nxpkg.c runtime/nxcrypto.c runtime/nxpkg.h
 .PHONY: test-nsz
 test-nsz: $(NSZ_TEST)
 	$(NSZ_TEST)
+
+# Temporal upscaler render-size tests (DLSS / FSR / XeSS scaling ratios and aspect ratio uniformity).
+TEMPORAL_SCALE_TEST := $(B)/test_temporal_scale$(if $(filter windows,$(PLATFORM)),.exe)
+$(TEMPORAL_SCALE_TEST): tests/temporal_scale_test.c runtime/nvn/vulkan/temporal_scale.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -g -Wall -Wextra -Iruntime $(OSFLAGS) -o $@ tests/temporal_scale_test.c -lm
+
+.PHONY: test-temporal-scale
+test-temporal-scale: $(TEMPORAL_SCALE_TEST)
+	$(TEMPORAL_SCALE_TEST)

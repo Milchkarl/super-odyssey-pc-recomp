@@ -947,8 +947,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
                "layout(location=0) out vec4 o;\n"
                "vec3 sampleLinear(ivec2 p) {\n"
-               "  vec3 c = clamp(texelFetch(src, clamp(p, ivec2(0), textureSize(src,0)-1), 0).rgb, 0.0, 1.0);\n"
-               "  return c;\n"  // The final SDR signal is already display-referred, like the RCAS input.
+               "  return max(texelFetch(src, clamp(p, ivec2(0), textureSize(src,0)-1), 0).rgb, vec3(0.0));\n"
                "}\n"
                "void main() {\n"
                "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
@@ -959,9 +958,10 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 lo=min(e,min(min(n,s),min(w,r))), hi=max(e,max(max(n,s),max(w,r)));\n"
                "  lo += min(lo,min(min(nw,ne),min(sw,se)));\n"
                "  hi += max(hi,max(max(nw,ne),max(sw,se)));\n"
-               "  vec3 amp=sqrt(clamp(min(lo,2.0-hi)/max(hi,vec3(1e-6)),0.0,1.0));\n"
+               "  float peak = max(1.0, max(max(hi.r, hi.g), hi.b) * 0.5);\n"  // (SDR: peak=1.0; HDR: preserves >1.0 highlights)
+               "  vec3 amp=sqrt(clamp(min(lo,2.0*peak-hi)/max(hi,vec3(1e-6)),0.0,1.0));\n"
                "  vec3 weight=-amp/mix(8.0,5.0,pc.a.x);\n"
-               "  vec3 sharp=clamp((e+weight*(n+s+w+r))/(1.0+4.0*weight),0.0,1.0);\n"
+               "  vec3 sharp=max((e+weight*(n+s+w+r))/(1.0+4.0*weight),vec3(0.0));\n"
                "  o=vec4(sharp,1);\n"
                "}\n";
     }
@@ -1040,8 +1040,9 @@ static const char *builtin_src(const char *name, int *stage) {
                "  float rng = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);\n"
                "  nz = 1.0 - 0.5 * clamp(abs(nz) / max(rng, 1.0 / 65536.0), 0.0, 1.0);\n"
                "  vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
+               "  vec3 mxPeak = max(vec3(1.0), max(mx4, e));\n"  // (SDR: 1.0; HDR: avoids negative hitMax on >1.0 highlights)
                "  vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1.0 / 65536.0));\n"
-               "  vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 65536.0));\n"
+               "  vec3 hitMax = (mxPeak - max(mx4, e)) / min(4.0 * mn4 - 4.0 * mxPeak, vec3(-1.0 / 65536.0));\n"
                "  vec3 lobeRGB = max(-hitMin, hitMax);\n"
                "  float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * pc.a.x * nz;\n"
                "  o = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"

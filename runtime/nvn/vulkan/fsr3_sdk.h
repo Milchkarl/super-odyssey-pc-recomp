@@ -6,7 +6,7 @@ typedef struct {
     VkFormat color_format;
     uint32_t w, h, ow, oh;
     float jitter[2], dt_ms, near_z, far_z, fov_y, sharpness;
-    bool reset, ml;
+    bool reset, ml, hdr;
 } Fsr3Frame;
 typedef struct {
     VkImage depth, motion;

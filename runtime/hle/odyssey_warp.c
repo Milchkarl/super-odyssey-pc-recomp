@@ -476,7 +476,7 @@ static uint64_t g_tc_addr[8];
 static GuestFn g_tc_orig[8];
 static uint64_t g_tc_n[8];
 static void tc_call(Cpu *c, int k) {
-    uint64_t n = ++g_tc_n[k], lr = c->x[30], x0 = c->x[0], x1 = c->x[1], x2 = c->x[2], x3 = c->x[3];
+    uint64_t n = ++g_tc_n[k], lr = c->x[30], x0 = c->x[0], x1 = c->x[1], x2 = c->x[2];
     bool show = n <= 40 || !(n % 200);
     float pos[3] = {0, 0, 0}, sv[4];
     for (int i = 0; i < 4; i++) memcpy(&sv[i], &c->v[i], 4);

@@ -67,7 +67,10 @@ static void init(void) {
     int m = g_settings.menu_language;
     // (Auto: the game's text language - for the Brazilian translation, which replaces en-US, Brazilian Portuguese)
     const char *want = m > 0 && m < N_LANGUAGES ? g_language_codes[m] : g_settings.language == LANG_PT_BR ? "pt-BR" : settings_language();
-    if (want && strcmp(want, "en") && strncmp(want, "en-", 3) && load(want)) g_lang = want;
+    if (want && strcmp(want, "en") && strncmp(want, "en-", 3)) {
+        if (load(want)) g_lang = want;
+        else if (!strcmp(want, "es") && load("es-419")) g_lang = "es-419";
+    }
 }
 
 static void fmt_convs(const char *s, char *out, size_t n) {  // (the conversions of a printf format, e.g. "sdf")

@@ -42,6 +42,7 @@
 static bool chosen_gpu_is_nvidia(void);  // (below: Streamline only for NVIDIA's cards)
 
 VkG g_vk;
+static PFN_vkSetHdrMetadataEXT g_fn_set_hdr_metadata;
 static _Atomic bool g_no_present;  // (quitting: no present to a window going away - ui_run)
 bool vk_image_share_small(VkImageCreateInfo *ci) {
     static _Thread_local uint32_t fams[2];
@@ -594,6 +595,11 @@ static void create_device(void) {
             }
         }
     }
+    bool has_hdr_meta = false;
+    if (g_vk.colorspace_ext && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
+        ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+        has_hdr_meta = true;
+    }
     free(ep);
 
     // features the backend relies on (all present on current desktop drivers)
@@ -765,6 +771,8 @@ static void create_device(void) {
         g_vk.fn_set_vertex_input = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetVertexInputEXT");
         if (!g_vk.fn_set_vertex_input) g_vk.dyn_vertex_input = false;
     }
+    if (has_hdr_meta)
+        g_fn_set_hdr_metadata = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(g_vk.dev, "vkSetHdrMetadataEXT");
     LOG("[vk] dynamic state: vertex_input=%d blend=%d poly_mode=%d depth_clamp=%d\n",
         (int)g_vk.dyn_vertex_input, (int)g_vk.dyn_blend, (int)g_vk.dyn_poly_mode, (int)g_vk.dyn_depth_clamp);
 #ifdef _WIN32
@@ -1133,6 +1141,28 @@ static VkPresentModeKHR present_mode(void) {
 
 // (the menu's HDR row: whether this display offers HDR10, and whether the window is)
 static bool g_hdr10_offered;
+static int g_hdr_meta_peak, g_hdr_meta_white;
+static void apply_hdr_metadata(bool force) {
+    if (!g_vk.sc_hdr || !g_vk.swapchain || !g_fn_set_hdr_metadata) return;
+    int peak = g_settings.hdr_peak > 0 ? g_settings.hdr_peak : 1000;
+    int white = g_settings.hdr_game_white > 0 ? g_settings.hdr_game_white : 203;
+    if (!force && peak == g_hdr_meta_peak && white == g_hdr_meta_white) return;
+    g_hdr_meta_peak = peak;
+    g_hdr_meta_white = white;
+    // BT.2020 mastering primaries + D65 white point (SMPTE ST 2086) so Windows 11 DWM / displays tone-map accurately (#253).
+    VkHdrMetadataEXT meta = {
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = (float)peak,
+        .minLuminance = 0.001f,
+        .maxContentLightLevel = (float)peak,
+        .maxFrameAverageLightLevel = (float)white,
+    };
+    g_fn_set_hdr_metadata(g_vk.dev, 1, &g_vk.swapchain, &meta);
+}
 int vk_hdr_state(void) { return g_vk.sc_hdr ? 2 : g_hdr10_offered ? 1 : 0; }
 
 static void create_swapchain(void) {
@@ -1227,6 +1257,7 @@ static void create_swapchain(void) {
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
     g_vk.sc_count = 8;
+    apply_hdr_metadata(true);
 #ifdef _WIN32
     if (fg_made) {
         uint32_t n = 0;  // (the count first: its get-images fills as many as asked, not as it has)
@@ -1365,6 +1396,7 @@ bool vk_frame_begin(const float clear[4]) {
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
+    apply_hdr_metadata(false);
     return true;
 }
 
@@ -2123,17 +2155,14 @@ static bool frame_placement(float v[4], float pv[8]) {
     // its scene is the 1280x720 corner of the 1600x900 window texture, which the upscalers don't take (yet) - a lower
     // resolution there would only be blurrier.
     double dlss_scale = vk_temporal_scale();
-    if ((g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY) && dlss_scale && os.vh >= 480 &&
-        !settings_handheld()) {
-        // ...rounded to a size the game's own smaller targets divide into whole pixels: width a multiple of 16, height
-        // of 60 (a fifteenth of the game's 900 lines). FSR 2 / DLSS Quality at 16:10 (1280 x 800: 853 x 533) left
-        // its quarter-size targets at 133.3 lines: the game's lighting passes sampled them off - dark smears over
-        // the ground, half-black buildings (owner's Steam Deck report, 2026-11-16). Whole quarters (532 lines) fixed
-        // that but not the ground mist (a white dome over Cap Kingdom's snow at 532 and 536 lines, right at 540 -
-        // as at 16:9's 480 and 75%'s 600). ODYSSEY_TEMPORAL_SNAP_H=<lines> for tests.
-        static double snap_h = 0;
-        if (!snap_h) snap_h = getenv("ODYSSEY_TEMPORAL_SNAP_H") ? atof(getenv("ODYSSEY_TEMPORAL_SNAP_H")) : 60;
-        double rw = fmax(16, floor(os.vw * dlss_scale / 16 + 0.5) * 16), rh = fmax(snap_h, floor(os.vh * dlss_scale / snap_h + 0.5) * snap_h);
+    // Apply the upscaler's per-axis scale (Quality 66.7%, Balanced 58.8%, Performance 50%, DLAA 100%) whenever
+    // Internal resolution is Match display, 100%, or a fixed mode whose size equals the display picture (the menu
+    // deduplicates fixed twins like 1440p on a 1440p screen onto 100%).
+    bool at_display = g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY ||
+                      (fabs(GAME_W * os.sx - os.vw) <= 2.0 && fabs(GAME_H * os.sy - os.vh) <= 2.0);
+    if (at_display && dlss_scale && os.vh >= 480 && !settings_handheld()) {
+        double rw = 0, rh = 0;
+        vk_temporal_render_size(os.vw, os.vh, dlss_scale, &rw, &rh);
         os.sx = rw / GAME_W;
         os.sy = rh / GAME_H;
     }

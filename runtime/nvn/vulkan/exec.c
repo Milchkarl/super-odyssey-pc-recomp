@@ -4486,12 +4486,12 @@ static _Atomic int stat_ahead, stat_ahead_drawn;
 // right here), set up by the game ahead of its first draw (renderer_program_hint: low priority), or bound by a
 // submission about to run (prefetch_programs: urgent, never right here).
 enum { PF_DRAW, PF_AHEAD, PF_AHEAD_KNOWN, PF_AHEAD_WARM, PF_PREFETCH };  // (warm: drawn in a scene's first frames before: urgent)
+extern uint64_t prog_key_hash(const NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey);
 static Prog *program_for(NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey, int how) {
     bool ahead = how == PF_AHEAD || how == PF_AHEAD_KNOWN || how == PF_AHEAD_WARM;
     if (!(np->stage_mask & 1) || !(np->stage_mask & 2)) return NULL;
     // (the table's key, in memory only: 8 bytes a step - byte by byte over the code addresses and the whole vertex key
     // it was ~0.45% of the game's CPU time on a Steam Deck, at every draw)
-    extern uint64_t prog_key_hash(const NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey);
     uint64_t h = prog_key_hash(np, vkey, fkey);
     pthread_mutex_lock(&prog_lock);
     uint32_t slot = (uint32_t)(h ^ (h >> 31)) & (PROG_TAB - 1), probes = 0;
@@ -10995,7 +10995,7 @@ have_pipe:
             }
             if (chain) {
                 TexBackend *b0 = t0->backend;
-                LOG("[bloom-chain] into %llx %ux%u f%#x lv%u vp %ux%u: fs %llx, blend %d, comp %d chain %d, scaled %.2f, rts %d;%s\n",
+                LOG("[bloom-chain] into %llx %ux%u f%#x lv%u vp %.0fx%.0f: fs %llx, blend %d, comp %d chain %d, scaled %.2f, rts %d;%s\n",
                     (unsigned long long)t0->addr, t0->width, t0->height, t0->format, t0->levels, st.viewport[0][2],
                     st.viewport[0][3], (unsigned long long)st.program->stages[1].code_addr, (int)(st.color_state[0] & 1),
                     (int)pr->fkey.glow_comp, (int)pr->fkey.glow_chain, b0 ? b0->sx : 0.0f, st.rt.ncolor, tx);
@@ -11925,8 +11925,6 @@ bool renderer_fog_texel_cached(uint64_t addr, uint32_t x, uint32_t y, uint32_t c
             break;
         }
     }
-    static uint64_t hits, misses;
-    if (ok) hits++; else misses++;
     static int lg = -1;
     if (lg < 0) lg = getenv("ODYSSEY_LOG_LINREAD") != NULL;
     if (lg) {  // (per map, every 300 frames: reads answered from its copy, reads that found none - the guest's own memory was read)

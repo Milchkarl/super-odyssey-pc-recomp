@@ -776,7 +776,7 @@ static void init(void) {
     // all 11,172: the atlas stays small). Malgun Gothic on Windows; Steam's Go Noto Kurrent on a Steam Deck / Linux.
     static ImVector<ImWchar> xranges;
     static char xfont[600];
-    if (const char *all = strcmp(i18n_lang(), "pt-BR") ? i18n_all_text() : NULL) {  // (Portuguese: Latin-1, already in the fonts)
+    if (const char *all = (strcmp(i18n_lang(), "pt-BR") && strcmp(i18n_lang(), "es-419") && strcmp(i18n_lang(), "es")) ? i18n_all_text() : NULL) {  // (Portuguese & Spanish: Latin-1, already in the fonts)
         ImFontGlyphRangesBuilder b;
         b.AddRanges(io.Fonts->GetGlyphRangesDefault());
         b.AddText(all);
@@ -900,6 +900,9 @@ extern "C" void vk_prepare_request(bool on);
 #ifndef __APPLE__
 extern "C" bool vk_gpu_is_nvidia(void);     // runtime/nvn/vulkan/device.c
 extern "C" bool vk_temporal_enabled(void);  // runtime/nvn/vulkan/dlss_probe.c
+extern "C" double vk_temporal_scale(void);
+extern "C" void vk_temporal_render_size(double vw, double vh, double scale, double *rw, double *rh);
+extern "C" bool vk_temporal_active_info(uint32_t *in_w, uint32_t *in_h, uint32_t *out_w, uint32_t *out_h);
 extern "C" bool vk_fsr2_available(void);    // runtime/nvn/vulkan/fsr2.c
 #endif
 #ifdef _WIN32
@@ -1329,11 +1332,50 @@ static void tab_display(void) {
 // Match display and 100% let it) - said where the mode is chosen, not only in Resolution's description.
 static void temporal_fixed_res_note(void) {
     if (g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY || settings_handheld()) return;
+#ifndef __APPLE__
+    VulkanOverlayStats s = vk_overlay_stats();
+    if (s.out_w && s.out_h) {
+        double rw = 0, rh = 0;
+        output_scale_preview(s.out_w, s.out_h, odyssey_wide_shape(), g_settings.res_mode, &rw, &rh);
+        if (fabs(rw - s.out_w) <= 2.0 && fabs(rh - s.out_h) <= 2.0) return;  // (fixed twin matching display: scales normally)
+    }
+#endif
     opt_disable_next();
     opt_action("Mode's render size", "Not used: Resolution is fixed",
                "Quality, Balanced and Performance pick the render size only with Graphics > Resolution set to 100% or "
                "Match display. With a fixed resolution the game renders at that size whatever the mode (and at or above "
                "the display's size the upscaler only anti-aliases), so the modes perform the same.");
+}
+
+static void temporal_live_status_row(const char *backend_name) {
+#ifndef __APPLE__
+    uint32_t iw = 0, ih = 0, ow = 0, oh = 0;
+    char buf[128];
+    if (vk_temporal_active_info(&iw, &ih, &ow, &oh)) {
+        double pct = ow ? 100.0 * iw / ow : 0.0;
+        snprintf(buf, sizeof buf, "%s: %ux%u -> %ux%u (%.1f%%)", backend_name, iw, ih, ow, oh, pct);
+    } else if (*settings_temporal_mode() == DLSS_OFF) {
+        snprintf(buf, sizeof buf, "Off");
+    } else if (settings_handheld()) {
+        snprintf(buf, sizeof buf, "Inactive in Handheld mode");
+    } else {
+        VulkanOverlayStats s = vk_overlay_stats();
+        double sc = vk_temporal_scale();
+        if (sc > 0 && s.out_w && s.out_h) {
+            double rw = 0, rh = 0;
+            vk_temporal_render_size(s.out_w, s.out_h, sc, &rw, &rh);
+            snprintf(buf, sizeof buf, "%s ready: %.0fx%.0f -> %ux%u (%.1f%%)", backend_name, rw, rh, s.out_w, s.out_h,
+                     100.0 * rw / s.out_w);
+        } else {
+            snprintf(buf, sizeof buf, "%s", backend_name);
+        }
+    }
+    opt_disable_next();
+    opt_action("Upscaler status", buf,
+               "The active temporal upscaling path and per-axis render scale. Shown live while a 3D scene is running.");
+#else
+    (void)backend_name;
+#endif
 }
 
 static void tab_graphics(void) {
@@ -1488,8 +1530,10 @@ static void tab_graphics(void) {
             g_settings.upscaler = m == 1 ? UPSCALE_FSR1 : UPSCALE_BILINEAR;
             if (m >= 2) {
                 g_settings.temporal_backend = m - 2;
-                if (g_settings.temporal_backend == TEMPORAL_DLSS && g_settings.dlss_mode == DLSS_OFF)
-                    g_settings.dlss_mode = DLSS_QUALITY;
+                if (*settings_temporal_mode() == DLSS_OFF)
+                    *settings_temporal_mode() = DLSS_QUALITY;
+                if (g_settings.res_mode == RES_Q75 || g_settings.res_mode == RES_Q50 || g_settings.res_mode == RES_Q25)
+                    g_settings.res_mode = RES_DISPLAY;
             }
             if (g_settings.frame_gen == FG_FSR) vk_request_swapchain_remake();  // (frame generation needs an upscaler)
         }
@@ -1533,8 +1577,8 @@ static void tab_graphics(void) {
     } else if (backend != TEMPORAL_DLSS) {
         static const char *modes[] = {"Off", "Native AA", "Quality", "Balanced", "Performance"};
         const char *help = backend == TEMPORAL_XESS ?
-            "Experimental Intel XeSS-SR. Native AA, Quality (1.7x), Balanced (2x) and Performance (2.3x). Requires a compatible Vulkan driver and Intel's runtime. Changes during play." :
-            "AMD temporal reconstruction. Native AA uses display resolution; other modes render at lower input resolutions. Changes during play.";
+            "Experimental Intel XeSS-SR. Native AA (100%), Quality (58.8% / 1.7x), Balanced (50% / 2x) and Performance (43.5% / 2.3x). Requires a compatible Vulkan driver and Intel's runtime. Changes during play." :
+            "AMD temporal reconstruction. Native AA (100%), Quality (66.7% / 1.5x), Balanced (58.8% / 1.7x) and Performance (50% / 2x) per axis. Changes during play.";
         if (backend == TEMPORAL_FSR4 && !vk_fsr4_available()) help =
             "FSR 4 ML is unavailable on this GPU/runtime. FSR 3.1 is used when supported; otherwise the game uses regular rendering. The status below shows the active path.";
         opt_next_dropdown();
@@ -1546,15 +1590,17 @@ static void tab_graphics(void) {
             (vk_fsr2_available() ? "FSR 2" : "Regular rendering") : backend == TEMPORAL_XESS ?
             (vk_xess_available() ? "XeSS" : "Regular rendering") : backend == TEMPORAL_FSR4 && vk_fsr4_available() ? "FSR 4 ML" :
             vk_fsr3_available() ? (backend == TEMPORAL_FSR4 ? "FSR 3.1 fallback" : "FSR 3.1") : "Regular rendering";
-        opt_disable_next(); opt_action("Upscaler status", status, "The available rendering path. Unsupported experimental techniques do not run on incompatible hardware.");
+        temporal_live_status_row(status);
     } else {
         static const char *modes[] = {"Off", "DLAA", "Quality", "Balanced", "Performance"};
         static const char *presets[] = {"Default", "K", "L", "M"};
         opt_next_dropdown();
         opt_choice("DLSS mode", &g_settings.dlss_mode, modes, DLSS_MODE_COUNT, DLSS_QUALITY,
-                   "DLAA anti-aliases at display resolution. Quality, Balanced and Performance render at progressively "
-                   "lower resolutions. Changes apply during play; history resets while the new mode is prepared.");
+                   "DLAA anti-aliases at 100% display resolution. Quality (66.7% / 1.5x), Balanced (58.8% / 1.7x) and "
+                   "Performance (50% / 2x) render at lower per-axis resolutions and reconstruct to display resolution. "
+                   "Changes apply during play; history resets while the new mode is prepared.");
         temporal_fixed_res_note();
+        temporal_live_status_row(vk_dlss_available() ? "DLSS" : "Regular rendering");
         opt_next_dropdown();
         opt_choice("DLSS preset", &g_settings.dlss_preset, presets, DLSS_PRESET_COUNT, DLSS_PRESET_DEFAULT,
                    "Model hint for NVIDIA DLSS. Default uses K for DLAA/Quality/Balanced and M for Performance. Changes during play.");
@@ -1592,18 +1638,22 @@ static void tab_graphics(void) {
                              avail)) {
             g_settings.temporal_off = m != 2;
             g_settings.upscaler = m == 1 ? UPSCALE_FSR1 : UPSCALE_BILINEAR;
-            if (m == 2) g_settings.temporal_backend = TEMPORAL_FSR2;
+            if (m == 2) {
+                g_settings.temporal_backend = TEMPORAL_FSR2;
+                if (g_settings.fsr3_mode == DLSS_OFF) g_settings.fsr3_mode = DLSS_QUALITY;
+                if (g_settings.res_mode == RES_Q75 || g_settings.res_mode == RES_Q50 || g_settings.res_mode == RES_Q25)
+                    g_settings.res_mode = RES_DISPLAY;
+            }
         }
     }
     if (!g_settings.temporal_off && g_settings.temporal_backend == TEMPORAL_FSR2) {
         static const char *modes[] = {"Off", "Native AA", "Quality", "Balanced", "Performance"};
         opt_next_dropdown();
         opt_choice("FSR 2 mode", &g_settings.fsr3_mode, modes, DLSS_MODE_COUNT, DLSS_QUALITY,
-                   "Native AA: renders at the display resolution, anti-aliasing only. Quality (1.5x), Balanced (1.7x) and "
-                   "Performance (2x): render at lower resolutions - less work for the GPU. Changes during play.");
-        opt_disable_next();
-        opt_action("Upscaler status", g_settings.fsr3_mode == DLSS_OFF ? "Off" : vk_fsr2_available() ? "FSR 2" : "Regular rendering",
-                   "The rendering path in use.");
+                   "Native AA (100%), Quality (66.7% / 1.5x), Balanced (58.8% / 1.7x) and Performance (50% / 2x) per "
+                   "axis. Changes during play.");
+        temporal_fixed_res_note();
+        temporal_live_status_row(vk_fsr2_available() ? "FSR 2" : "Regular rendering");
         float strength = (float)g_settings.fsr3_sharpness;
         if (opt_slider("FSR sharpness", &strength, 0, 100, 10, 20, "%g%%", "Reconstruction sharpening (RCAS). 0% bypasses it."))
             g_settings.fsr3_sharpness = (int)strength;
@@ -2252,7 +2302,7 @@ static void tab_system(float scale) {
         opt_next_dropdown();
         if (opt_choice_resolved("Menu language", &g_settings.menu_language, MENU_LANG_AUTO, vals, names, MENU_LANG_COUNT - 1,
                                 now, "This menu's own language and the configuration screen's. Translations are available for "
-                                     "Korean, Brazilian Portuguese and Chinese (Simplified); others "
+                                     "Korean, Brazilian Portuguese, Chinese (Simplified) and Spanish; others "
                                      "show in English. Applies the next time the game starts."))
             settings_save();
     }
