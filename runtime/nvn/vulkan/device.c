@@ -435,6 +435,10 @@ static bool dyn_state_wanted(uint32_t vendor, uint32_t api_version) {
     // VK_EXT_vertex_input_dynamic_state but drop multi-attribute 3D geometry while drawing 2D HUD.
     // Keep dynamic vertex input / EDS3 off on pre-1.3.250 Intel Windows drivers unless forced.
     if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250)) return false;
+    // AMD's older Windows driver line for RX 400/500 and Vega (Vulkan 1.3.260 in 26.11.2, #260 / #257 RX 570): 1.3.0
+    // drew the world broken there and 1.3.2 lost the device right after Play; 1.2.5, which had none of these states,
+    // ran. The current line (RDNA, Vulkan 1.4) runs them (Radeon 780M, validation layer clean).
+    if (vendor == 0x1002 && api_version < VK_MAKE_API_VERSION(0, 1, 4, 0)) return false;
 #else
     (void)vendor;
     (void)api_version;
