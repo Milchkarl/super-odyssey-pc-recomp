@@ -765,7 +765,7 @@ static PlatProc spawn_child(const char *const argv[], const char *log_path, bool
 
 void plat_proc_kill(PlatProc p) {  // (what it started ends with this process: the job above)
     TerminateProcess((HANDLE)p, 255);
-    WaitForSingleObject((HANDLE)p, INFINITE);
+    WaitForSingleObject((HANDLE)p, 5000);  // (bounded: a handle that is no longer a process must not hold up the exit, #255)
     CloseHandle((HANDLE)p);
 }
 

@@ -910,7 +910,10 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         snprintf(vlog, sizeof vlog, "%s" SEP "zig-version.log", work);
         char *argv[] = {t.cc, (char *)"version", NULL};
         PlatProc vp = spawn(argv, vlog);
-        int r = vp ? plat_proc_wait(vp, true) : -1;
+        // (wait_for: it also leaves g_procs - plat_proc_wait alone closed the handle but kept it there, and end_all at
+        // exit killed and waited on whatever Windows had given that handle value since: a hang after "Ready to play"
+        // under RecompLauncher, #255)
+        int r = vp ? wait_for(vp) : -1;
         if (r != 0) {
             LOG("[gamebuild] the compiler %s doesn't run (zig version: exit %d, %#x)\n", t.cc, r, (unsigned)r);
             snprintf(why, why_size, "the compiler that comes with " RT_APP_NAME " (the zig folder) doesn't run on this PC "
