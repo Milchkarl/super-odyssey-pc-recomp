@@ -138,7 +138,7 @@ cmd /c mklink /J "$(cygpath -w "$SEEDROOT/extracted")" "$(cygpath -w "$SEEDDATA/
   done ) || true
 SEEDLINE=$(grep -a "\[prep\] recorded " "$WORK/seed-recorded.log" | tail -1)
 [ -n "$SEEDLINE" ] || { echo "the seed check's pipeline pass didn't run ($WORK/seed-recorded.log)"; exit 1; }
-read -r SG SC SU <<< "$(echo "$SEEDLINE" | sed -E 's/.*recorded ([0-9]+) graphics and ([0-9]+) compute pipelines, ([0-9]+) unavailable.*/\1 \2 \3/')"
+read -r SG SC SU <<< "$(echo "$SEEDLINE" | sed -E 's/.*recorded ([0-9]+) graphics and ([0-9]+) compute pipelines[^,]*, ([0-9]+) unavailable.*/\1 \2 \3/')"  # (1.3.0+: "... pipelines on N threads, ...")
 echo "$SEEDLINE"
 if [ $((SU * 100)) -gt $(((SG + SC + SU) * 5)) ]; then
     echo "the pipeline seed is out of date: $SU of $((SG + SC + SU)) recipes can't be built by this build's setup."

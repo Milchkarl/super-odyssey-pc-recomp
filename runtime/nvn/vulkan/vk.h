@@ -47,13 +47,27 @@ typedef struct {
     bool placed_heap;  // coherent GPU-owned heap mapped at the guest address (Linux experiment)
     VkDeviceSize placed_align;
     bool feat_aniso;  // samplerAnisotropy enabled (textures.c: the Anisotropic filtering setting)
+    bool feat_bc;     // textureCompressionBC enabled (textures.c: else CPU BC1-BC5 decode for Adreno #193)
     bool feat_astc;   // textureCompressionASTC_LDR enabled: ASTC images made as such (textures.c; else decoded on the CPU)
     bool features_depth_clamp;  // depthClamp enabled (exec.c: nvnCommandBufferSetDepthClamp)
+    bool feat_fill_non_solid;   // fillModeNonSolid enabled (exec.c: wireframe / recipe_formats_ok)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking: shaders compile per program, pipelines link (exec.c)
     bool pbin;  // VK_KHR_pipeline_binary: shader libraries saved as data and created from it (exec.c lib_binary_*)
     bool headless;  // the shader preparation's process (device.c vk_headless_init)
     bool cache_control;  // pipelineCreationCacheControl: "only if the driver has it compiled" (exec.c libs_from_cache)
     bool storage_write_without_format;
+    // Dynamic pipeline states (ODYSSEY_DYN_STATE=0 disables): collapse PipeKey to cut cold-boot/traversal pipelines 5-10x
+    bool dyn_poly_mode;     // VK_EXT_extended_dynamic_state3: polygonMode
+    bool dyn_depth_clamp;   // VK_EXT_extended_dynamic_state3: depthClampEnable (when features_depth_clamp)
+    bool dyn_blend;         // VK_EXT_extended_dynamic_state3: colorBlendEnable/Equation, colorWriteMask, alphaToCoverageEnable
+    bool dyn_vertex_input;  // VK_EXT_vertex_input_dynamic_state: vkCmdSetVertexInputEXT
+    PFN_vkCmdSetPolygonModeEXT fn_set_polygon_mode;
+    PFN_vkCmdSetDepthClampEnableEXT fn_set_depth_clamp_enable;
+    PFN_vkCmdSetColorBlendEnableEXT fn_set_color_blend_enable;
+    PFN_vkCmdSetColorBlendEquationEXT fn_set_color_blend_equation;
+    PFN_vkCmdSetColorWriteMaskEXT fn_set_color_write_mask;
+    PFN_vkCmdSetAlphaToCoverageEnableEXT fn_set_a2c_enable;
+    PFN_vkCmdSetVertexInputEXT fn_set_vertex_input;
     // window
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
@@ -130,7 +144,8 @@ typedef struct TexBackend {
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
-    bool gpu_owned, uploaded, dynamic, storage;
+    bool gpu_owned, uploaded, dynamic, storage, color_attach;
+    bool snorm_rt;          // bound as a color render target on Intel Windows: forces SNORM -> float substitution even without NVN COMPRESSIBLE flag (#163, #220)
     bool prefetched;        // uploaded ahead of its first use (vk_tex_prefetch): looked at again at that use
     bool paint_cpu_pending; // explicit CPU edits must reach the image even if its next use is a render target
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
@@ -149,6 +164,8 @@ typedef struct TexBackend {
     uint32_t pending_w, pending_h, pending_stride;
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
     bool astc_srgb;
+    uint8_t bc_fmt;     // CPU decode fallback when !feat_bc or format unsupported (#193): 1=BC1, 2=BC2, 3=BC3, 4=BC4U, 5=BC4S, 6=BC5U, 7=R4G4B4A4
+    int32_t views_head;  // 1-based head of intrusive list in textures.c view_tab (0 = none; O(1) views_forget)
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     int8_t kbp;        // the game's button icon sheet (nvn/kbprompts.c): 1 yes, -1 no, 0 not looked at
     uint32_t kbp_gen;  // what its icons showed at its last upload (kbprompts_generation)

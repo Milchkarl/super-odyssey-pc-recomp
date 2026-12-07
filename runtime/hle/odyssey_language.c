@@ -19,8 +19,8 @@ static uint64_t code_mem;
 // The game's code for the menu's language (settings.c g_language_codes): the region it ships that language in
 static const char *game_code(const char *lang) {
     static const struct { const char *lang, *code; } map[] = {
-        {"ja", "JPja"}, {"en-US", "USen"}, {"es", "EUes"}, {"fr", "EUfr"}, {"de", "EUde"}, {"it", "EUit"},
-        {"nl", "EUnl"}, {"ru", "EUru"}, {"ko", "KRko"}, {"zh-CN", "CNzh"}, {"zh-TW", "TWzh"},
+        {"ja", "JPja"}, {"en-US", "USen"}, {"es", "EUes"}, {"es-419", "USes"}, {"fr", "EUfr"}, {"de", "EUde"},
+        {"it", "EUit"}, {"nl", "EUnl"}, {"ru", "EUru"}, {"ko", "KRko"}, {"zh-CN", "CNzh"}, {"zh-TW", "TWzh"},
     };
     for (size_t i = 0; i < sizeof map / sizeof *map; i++)
         if (!strcmp(lang, map[i].lang)) return map[i].code;

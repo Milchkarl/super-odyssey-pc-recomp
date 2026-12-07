@@ -33,7 +33,8 @@ static inline int settings_display_height(int mode) {
 enum { ANISO_GAME = 0 };
 // Frame rate: FPS_90 / FPS_120 draw 90 / 120 times a second with gameplay at its 60 (runtime/hle/odyssey_120.c); FPS_60
 // as on the Switch
-enum { FPS_60 = 0, FPS_90 = 1, FPS_120 = 2, FPS_72, FPS_100, FPS_144, FPS_165, FPS_180, FPS_240, FPS_80, FPS_AUTO, FPS_COUNT };  // (FPS_80: #239, a third of 240 Hz)
+enum { FPS_60 = 0, FPS_90 = 1, FPS_120 = 2, FPS_72, FPS_100, FPS_144, FPS_165, FPS_180, FPS_240, FPS_80,
+       FPS_30, FPS_40, FPS_45, FPS_AUTO, FPS_COUNT };  // (FPS_80: #239; FPS_30/40/45: #244 low-end & Deck OLED caps)
 int settings_fps_hz(int frame_rate);  // FPS_* -> frames per second (60, 90, 120, 72 ...; FPS_AUTO: from the display)
 int settings_game_hz(void);           // the chosen frame rate's frames per second
 extern volatile int g_display_hz;     // (the renderer) the display's refresh rate, whole Hz (0: not known)
@@ -58,7 +59,7 @@ enum { PROMPTS_AUTO = 0, PROMPTS_CONTROLLER = 1, PROMPTS_KEYBOARD = 2, PROMPTS_S
 // Language preference (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
 // host locale ($LC_ALL / $LC_MESSAGES / $LANG); the rest are the codes of the languages the game has text for.
-enum { LANG_AUTO = 0, LANG_PT_BR = 12, N_LANGUAGES = 13 };
+enum { LANG_AUTO = 0, LANG_PT_BR = 12, LANG_ES_419 = 13, N_LANGUAGES = 14 };
 // The menu's own language: Auto follows the game's (when this menu has a translation for it), or a fixed one
 // (the same list as the game's: an index into g_language_codes / g_language_names, 0 = Auto; a language with no
 // translation file in lang/ shows the menu in English)
@@ -83,6 +84,7 @@ typedef struct {
     int frame_gen;          // FG_*: frame generation (Windows; needs an Upscale method): a generated frame between each two
     int low_latency;        // 0 off, 1 on, 2 on + boost: NVIDIA Reflex (Streamline: sl_glue.cpp)
     int hud_edges;          // pictures wider than 16:9: 1 the HUD at the picture's edges (default), 0 in a centred 16:9 box
+    bool snapshot_clean;    // Snapshot Mode without its white frame and button guide (runtime/hle/odyssey_120.c layout_draw)
     int narrow_full;        // pictures narrower than 16:9 (16:10, 4:3): 0 the 16:9 view's height, sides cut (default),
                             // 1 its full width, taller (runtime/hle/odyssey_wide.c, #112)
     int temporal_backend, fsr3_mode, fsr3_sharpness, fsr3_cas_sharpness;
@@ -142,6 +144,7 @@ typedef struct {
     int mouse_smoothing;     // percent, 0..90: the mouse camera's movement averaged over recent samples (0: raw)
     bool rumble;         // the controller's vibration (the game's HD rumble: runtime/hle/input.c input_vibration)
     int rumble_strength;  // 25..100 (%): how strong the vibration is
+    bool renhdrum;       // Windows: DualSense HD haptics via RenHDrum (renhdrum.dll); on by default (#216, #247)
     int switch2;          // Switch 2 controllers over Bluetooth LE (runtime/switch2*.c): 0 off, 1 on, 2 on and logs every
                           // advertising device once; read at start (ODYSSEY_SWITCH2 overrides)
     // Each controller stick (runtime/hle/input.c stick_shape): the inner deadzone (percent of its travel that counts as
@@ -231,6 +234,8 @@ typedef struct {
     int grade_blowout;   // 0..100: very bright colours fade to white (0: off)
     int grade_flare;     // 0..100: the darkest shades deepened (0: off)
     int grade_bloom;     // 0..100: the game's glow, 50 = as the game
+    bool reduce_motion;  // disable smooth menu transitions and animated focus/slider easing
+    bool menu_guide_button;  // allow controller Home / Guide / Steam button to open this menu (off by default on Steam Deck, #251)
 } Settings;
 // The pipeline warm-up at start: Auto picks Long on PCs with 16 GB of memory or more
 enum { WARMUP_AUTO = 0, WARMUP_NORMAL = 1, WARMUP_LONG = 2, WARMUP_COUNT };
@@ -304,3 +309,11 @@ bool settings_mod_off(const char *id);
 void settings_set_mod_off(const char *id, bool off);
 // The anisotropy the game started with (the menu's value applies at the next start): 0 = the game's own
 int settings_aniso_at_start(void);
+// Clear start-of-run cached latches (called when leaving the pre-game Start Screen so edits made there take effect)
+void settings_reset_latched(void);
+// Capture the active session's restart-sensitive settings once the game boots; returns count of pending changes
+void settings_capture_boot_state(void);
+int settings_pending_restarts(char *summary, size_t cap);
+// Boot-time values for individual restart-only rows
+int settings_texture_detail_at_start(void);
+int settings_record_thread_at_start(void);

@@ -8,6 +8,10 @@
 #include <string>
 #include "../hle/dsu.h"
 extern "C" void input_controller_style_changed(void);  // (hle/input.c: Controls > Controller type)
+#ifdef _WIN32
+extern "C" void input_haptics_refresh(void);           // (hle/input.c: Controls > DualSense HD haptics)
+extern "C" const char *dualsense_haptics_status(void); // (hle/dualsense_haptics.c: live RenHDrum status)
+#endif
 #include <SDL3/SDL.h>
 #include <ctype.h>
 #include <math.h>
@@ -25,6 +29,7 @@ extern "C" void input_controller_style_changed(void);  // (hle/input.c: Controls
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
 #include "theme.h"
+#include "ui_anim.h"
 #include "i18n.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
@@ -423,6 +428,14 @@ bool menu_handle_event(const SDL_Event *e) {
         if (capturing()) reset_menu_events();
         return false;
     }
+    // SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS delivers controller input even while an overlay (SteamOS,
+    // Xbox Game Bar) or another window has focus: ignore it here so navigating SteamOS never changes settings (#251).
+    if (g_app_unfocused && (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
+                            e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)) {
+        back_pad = start_pad = 0;
+        for (bool &held : stick_down) held = false;
+        return false;
+    }
     // Controls tab waiting for a new binding: it takes the press - in the menu and on the configuration page before the
     // game (g_setup: there the prompt waited for ever, it never got a key or a click - #40)
     if ((g_open.load() || g_setup.load()) && bind_capture_event(e)) return true;
@@ -490,7 +503,8 @@ bool menu_handle_event(const SDL_Event *e) {
         if (e->gbutton.button == SDL_GAMEPAD_BUTTON_BACK && (down || back_pad == pad)) back_pad = down ? pad : 0;
         if (e->gbutton.button == SDL_GAMEPAD_BUTTON_START && (down || start_pad == pad)) start_pad = down ? pad : 0;
         if (down && !typing && !g_setup.load() &&
-            ((!chord && back_pad && back_pad == start_pad) || e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE)) {
+            ((!chord && back_pad && back_pad == start_pad) ||
+             (g_settings.menu_guide_button && e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE))) {
             if (!g_quit_prompt.load()) set_open(!g_open.load());
             return true;
         }
@@ -603,8 +617,7 @@ static float smooth_rate(SDL_DisplayID d, int w, int h, float desktop_hz) {
     return best > 0 ? best : desktop_hz;
 }
 
-void menu_apply_window_requests(void *win) {
-    SDL_Window *w = (SDL_Window *)win;
+static void sync_window_inputs_and_displays(SDL_Window *w) {
     refresh_displays();
     refresh_modes(w);
     g_pixel_density = SDL_GetWindowPixelDensity(w);
@@ -620,6 +633,17 @@ void menu_apply_window_requests(void *win) {
         else SDL_StopTextInput(w);
         text_input = want_text;
     }
+}
+
+// Standalone --configure mode keeps its own 1280x800 window geometry while still refreshing displays,
+// monitor modes, DPI pixel density, and SDL text input every frame.
+extern "C" void menu_sync_configure_window(void *win) {
+    if (win) sync_window_inputs_and_displays((SDL_Window *)win);
+}
+
+void menu_apply_window_requests(void *win) {
+    SDL_Window *w = (SDL_Window *)win;
+    sync_window_inputs_and_displays(w);
     static bool first = true;
     bool apply = g_want_window_apply.exchange(false) ||
                  (first && !getenv("ODYSSEY_WINDOW") && !getenv("ODYSSEY_HIDDEN"));
@@ -752,7 +776,7 @@ static void init(void) {
     // all 11,172: the atlas stays small). Malgun Gothic on Windows; Steam's Go Noto Kurrent on a Steam Deck / Linux.
     static ImVector<ImWchar> xranges;
     static char xfont[600];
-    if (const char *all = strcmp(i18n_lang(), "pt-BR") ? i18n_all_text() : NULL) {  // (Portuguese: Latin-1, already in the fonts)
+    if (const char *all = (strcmp(i18n_lang(), "pt-BR") && strcmp(i18n_lang(), "es-419") && strcmp(i18n_lang(), "es")) ? i18n_all_text() : NULL) {  // (Portuguese & Spanish: Latin-1, already in the fonts)
         ImFontGlyphRangesBuilder b;
         b.AddRanges(io.Fonts->GetGlyphRangesDefault());
         b.AddText(all);
@@ -858,100 +882,6 @@ static void drain_events(ImGuiIO &io) {
     }
 }
 
-// Section header: in the accent, capitals, as the option rows' sections (option_rows.mm opt_section).
-static void header(const char *t) {
-    t = tr(t);
-    char up[96];
-    int i = 0;
-    for (; t[i] && i < (int)sizeof up - 1; i++) up[i] = (char)toupper((unsigned char)t[i]);
-    up[i] = 0;
-    ImGui::Dummy(ImVec2(0, 4));
-    ImGui::TextColored(kTextDimV, "%s", up);
-    ImGui::Separator();
-    ImGui::Spacing();
-}
-
-static void hint(const char *t) {
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr(t));
-    ImGui::PopTextWrapPos();
-}
-
-// A row with a label on the left and a choice of options on the right (dpad left/right cycles).
-// reserve: room kept free right of the combo (a button on the same line)
-static bool choice(const char *label, int *value, const char *const *names, int n, float reserve = 0) {
-    ImGui::PushID(label);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(tr(label));
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.45f);
-    bool changed = false;
-    ImGui::SetNextItemWidth(reserve > 0 ? -reserve : -1);
-    if (ImGui::BeginCombo("##c", tr(names[*value]))) {
-        for (int i = 0; i < n; i++) {
-            ImGui::PushID(i);
-            if (ImGui::Selectable(tr(names[i]), i == *value)) { *value = i; changed = true; }
-            ImGui::PopID();
-            if (i == *value) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemFocused() && !ImGui::IsPopupOpen("##c")) {
-        for (ImGuiKey k : {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickLeft,
-                           ImGuiKey_GamepadLStickRight, ImGuiKey_LeftArrow, ImGuiKey_RightArrow})
-            ImGui::SetKeyOwner(k, ImGui::GetItemID());  // (left / right are the row's: no sideways jump to a tab)
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow)) {
-            *value = (*value + 1) % n; changed = true;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) {
-            *value = (*value + n - 1) % n; changed = true;
-        }
-    }
-    ImGui::PopID();
-    if (const OptionNote *note = option_note(label)) {  // (the recommendation, plain English: option_notes.h)
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s %s", tr("Recommended:"), tr(note->recommended));
-        ImGui::PopTextWrapPos();
-    }
-    return changed;
-}
-
-static bool toggle(const char *label, bool *v) {
-    const char *names[] = {"Off", "On"};
-    int i = *v;
-    bool ch = choice(label, &i, names, 2);
-    *v = i;
-    return ch;
-}
-
-// A row with a label on the left and a slider on the right (owner 2026-11-19: "control over it, like Eden"): drag or
-// click with the mouse; with the keyboard or a controller, Left / Right step by `step` while the row is selected, and
-// A / Enter lets it be dragged. fmt: printf for the value (one %d), e.g. "%d%%".
-static bool slider(const char *label, int *value, int lo, int hi, int step, const char *fmt) {
-    ImGui::PushID(label);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(tr(label));
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.45f);
-    ImGui::SetNextItemWidth(-1);
-    bool changed = ImGui::SliderInt("##s", value, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
-    if (ImGui::IsItemFocused() && !ImGui::IsItemActive()) {
-        for (ImGuiKey k : {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickLeft,
-                           ImGuiKey_GamepadLStickRight, ImGuiKey_LeftArrow, ImGuiKey_RightArrow})
-            ImGui::SetKeyOwner(k, ImGui::GetItemID());  // (left / right are the row's: no sideways jump to a tab)
-        int v = *value;
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow)) v += step;
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) v -= step;
-        v = v < lo ? lo : v > hi ? hi : v;
-        if (v != *value) { *value = v; changed = true; }
-    }
-    ImGui::PopID();
-    if (const OptionNote *note = option_note(label)) {
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s %s", tr("Recommended:"), tr(note->recommended));
-        ImGui::PopTextWrapPos();
-    }
-    return changed;
-}
-
 extern "C" void renderer_get_scale(float *sx, float *sy);
 #ifndef __APPLE__
 extern "C" void vk_request_swapchain_remake(void);
@@ -970,6 +900,9 @@ extern "C" void vk_prepare_request(bool on);
 #ifndef __APPLE__
 extern "C" bool vk_gpu_is_nvidia(void);     // runtime/nvn/vulkan/device.c
 extern "C" bool vk_temporal_enabled(void);  // runtime/nvn/vulkan/dlss_probe.c
+extern "C" double vk_temporal_scale(void);
+extern "C" void vk_temporal_render_size(double vw, double vh, double scale, double *rw, double *rh);
+extern "C" bool vk_temporal_active_info(uint32_t *in_w, uint32_t *in_h, uint32_t *out_w, uint32_t *out_h);
 extern "C" bool vk_fsr2_available(void);    // runtime/nvn/vulkan/fsr2.c
 #endif
 #ifdef _WIN32
@@ -1007,15 +940,17 @@ static void memory_bars(float scale) {
     for (int i = 0; i < 2; i++) {
         if (bars[i].total <= 0) continue;
         ImVec2 p = ImGui::GetCursorScreenPos();
-        float f = fminf(bars[i].used / bars[i].total, 1);
-        ImU32 col = f < 0.9f ? IM_COL32(76, 175, 90, 255) : theme_u32(kGoldV);  // (green; red near the limit)
-        warn |= f >= 0.9f;
+        float target_f = fminf(bars[i].used / bars[i].total, 1);
+        float f = ui_anim_float(0x9000u + (ImGuiID)i, target_f, 10.0f, target_f);
+        ImU32 col = f < 0.88f ? IM_COL32(76, 175, 90, 255) : theme_u32(kAccentV);  // green; Mario Red near limit
+        warn |= target_f >= 0.9f;
         char txt[96];
         snprintf(txt, sizeof txt, "%.1f / %.1f GB", bars[i].used / 1024, bars[i].total / 1024);
         dl->AddRectFilled(p, ImVec2(p.x + split, p.y + h), theme_u32(kSurfaceV), r);
         dl->AddText(ImVec2(p.x + pad, p.y + (h - fs) * 0.5f), theme_u32(kTextV), bars[i].label);
         ImVec2 v0(p.x + split + gapx, p.y), v1(p.x + w, p.y + h);
         dl->AddRectFilled(v0, v1, theme_u32(kBoxV), r);
+        dl->AddRect(v0, v1, theme_u32(kRimV), r, 0, fmaxf(1.0f, scale));
         ImVec2 b0(v0.x + fs * 0.5f, p.y + h * 0.22f), b1(v1.x - fs * 0.5f, p.y + h * 0.78f);
         dl->AddRectFilled(b0, b1, theme_u32(kSidebarV), 4 * scale);
         dl->AddRectFilled(b0, ImVec2(b0.x + (b1.x - b0.x) * f, b1.y), col, 4 * scale);
@@ -1065,8 +1000,8 @@ static void mem_note_shadows(void) {
     int q = g_settings.shadow_quality;
     double f2 = q == 2 ? 16 : q == 1 ? 4 : 1;
     double base = t[1] ? t[1] / f2 : 20.0 * 1048576;  // (Switch: not told apart from the other textures - about 20 MB)
-    std::string n = std::string(tr("Graphics memory for the shadow maps:")) + " Switch ~" + mem_mb(base) + ", High ~" +
-                    mem_mb(base * 4) + ", Ultra ~" + mem_mb(base * 16) + ".";
+    std::string n = std::string(tr("Graphics memory for the shadow maps:")) + " Switch ~" + mem_mb(base) + ", " +
+                    tr("High") + " ~" + mem_mb(base * 4) + ", " + tr("Ultra") + " ~" + mem_mb(base * 16) + ".";
     opt_next_note(n.c_str());
 }
 static void mem_note_pixels(const char *what, double bytes_per_px, bool output) {
@@ -1121,6 +1056,27 @@ static int language_resolved(void) {
     return 1;
 }
 
+// Compact status pill text drawn over the live game preview (option_rows.mm opt_end)
+void menu_live_status_text(char *out, size_t cap, float fps) {
+#ifndef __APPLE__
+    VulkanOverlayStats s = vk_overlay_stats();
+    const char *up = "";
+    if (vk_temporal_enabled()) {
+        int b = g_settings.temporal_backend;
+        up = b == TEMPORAL_XESS ? " | XeSS" : b == TEMPORAL_FSR4 ? " | FSR 4" :
+             b == TEMPORAL_FSR3 ? " | FSR 3.1" : b == TEMPORAL_FSR2 ? " | FSR 2" : " | DLSS";
+    } else if (g_settings.upscaler == UPSCALE_FSR1 && g_settings.res_mode != RES_DISPLAY && g_settings.res_mode != RES_MATCH) {
+        up = " | FSR 1";
+    }
+    if (s.render_w && s.render_h)
+        snprintf(out, cap, "%.0f fps | %ux%u%s", fps, s.render_w, s.render_h, up);
+    else
+        snprintf(out, cap, "%.0f fps%s", fps, up);
+#else
+    snprintf(out, cap, "%.0f fps", fps);
+#endif
+}
+
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
     opt_begin("##video", scale);
@@ -1165,6 +1121,7 @@ static void tab_display(void) {
                                          "compare. In use: %s.%s"), in_use,
                      pending ? tr("\n\nApplies when the game starts again.") : "");
             opt_next_dropdown();
+            if (pending && !g_setup.load()) opt_next_restart();
             if (n && opt_choice("Graphics card", &sel, gp, n, def, d, false))
                 snprintf(g_settings.gpu, sizeof g_settings.gpu, "%s", gp[sel]);
         }
@@ -1205,34 +1162,33 @@ static void tab_display(void) {
             g_settings.display_resolution = DISPLAY_AUTO;
             g_want_window_apply.store(true);
         }
-        static char rlabels[34][32];
-        const char *rp[34];
+        static char rlabels[35][48];
+        const char *rp[35];
         int rn = 0, rsel = 0;
         (void)desk_rate;
-        // (the monitor's rates only: with none picked (0), the one it uses - the highest that is a multiple of the frame
-        // rate, else the highest)
         int fps = settings_fps_hz(g_settings.frame_rate), best = -1, top = -1;
         for (size_t i = 0; i < rates.size() && i < 34; i++) {
             if (top < 0 || rates[i] > rates[top]) top = (int)i;
             if (fps > 0 && (rates[i] % fps <= 1 || rates[i] % fps >= fps - 1) && (best < 0 || rates[i] > rates[best])) best = (int)i;
         }
-        int rdef = best >= 0 ? best : top >= 0 ? top : 0;
+        int auto_hz = best >= 0 ? rates[best] : top >= 0 ? rates[top] : 0;
+        if (auto_hz > 0) snprintf(rlabels[0], sizeof rlabels[0], "Auto (%d Hz)", auto_hz);
+        else snprintf(rlabels[0], sizeof rlabels[0], "%s", tr("Auto"));
+        rp[0] = rlabels[0], rn = 1;
         for (int r : rates) {
-            if (rn >= 34) break;
+            if (rn >= 35) break;
             snprintf(rlabels[rn], sizeof rlabels[rn], "%d Hz", r);
-            if (r == g_settings.refresh_rate) rsel = rn;
+            if (g_settings.refresh_rate && r == g_settings.refresh_rate) rsel = rn;
             rp[rn] = rlabels[rn], rn++;
         }
-        if (!g_settings.refresh_rate) rsel = rdef;
-        if (!rn) snprintf(rlabels[0], sizeof rlabels[0], "%s", tr("The monitor's")), rp[0] = rlabels[0], rn = 1;
         if (g_settings.window_mode != EXCLUSIVE_FULLSCREEN) opt_disable_next();
         opt_next_dropdown();
-        if (opt_choice("Refresh rate", &rsel, rp, rn, rdef,
+        if (opt_choice("Refresh rate", &rsel, rp, rn, 0,
                        "The monitor's refresh rate in exclusive fullscreen (windowed and borderless use the desktop's: change "
-                       "it in your system's display settings). Until you pick one: the highest rate your monitor offers that "
+                       "it in your system's display settings). Auto picks the highest rate your monitor offers that "
                        "is a multiple of the frame rate (120 Hz on a 144 Hz monitor at 60 FPS), so every frame is shown for the same time - "
                        "the smoothest picture. Other rates (144 Hz at 60 FPS) show frames for uneven times: judder.")) {
-            if (rsel < (int)rates.size()) g_settings.refresh_rate = rates[rsel];
+            g_settings.refresh_rate = rsel == 0 ? 0 : (rsel - 1 < (int)rates.size() ? rates[rsel - 1] : 0);
             g_want_window_apply.store(true);
         }
     }
@@ -1268,6 +1224,8 @@ static void tab_display(void) {
     }
     {
         static const char *nv[] = {"Cropped sides", "Full width"};
+        bool can_narrow = g_settings.aspect == ASPECT_16_10 || g_settings.aspect == ASPECT_4_3 || g_settings.aspect == ASPECT_FILL;
+        if (!can_narrow) opt_disable_next();
         opt_choice("Narrow picture view", &g_settings.narrow_full, nv, 2, 0,
                    "In a picture narrower than 16:9 (16:10, 4:3, Fill on a Steam Deck). Cropped sides: the 16:9 view's "
                    "height, a little cut off at the left and right. Full width: everything the 16:9 view shows, and more "
@@ -1279,18 +1237,25 @@ static void tab_display(void) {
                    "Every camera - play, cutscenes, Snapshot Mode. Changes at once.");
     {
         static const char *pos[] = {"Centered (16:9)", "Edges"};
+        bool can_wide = g_settings.aspect == ASPECT_21_9 || g_settings.aspect == ASPECT_32_9 || g_settings.aspect == ASPECT_FILL;
+        if (!can_wide) opt_disable_next();
         opt_choice("HUD position (wide)", &g_settings.hud_edges, pos, 2, 1,
                    "In a picture wider than 16:9 (21:9, 32:9, Fill on an ultrawide). Edges: the coin and moon counters, "
                    "the life gauge, the button guides and the mini map go to the picture's corners, as on a 16:9 screen. "
                    "Centered: the whole HUD in a 16:9 box in the middle. Menus and messages stay in the middle either way.");
     }
+    opt_toggle("Clean Snapshot Mode", &g_settings.snapshot_clean, false,
+               "Hides Snapshot Mode's white frame and its button guide, for screenshots without any HUD. Its controls "
+               "(filters, zoom, tilt) still work. Changes at once.");
     {
         static const char *modes[] = {"Docked (TV)", "Handheld"};
+        if (!g_setup.load() && (g_settings.console_mode == CONSOLE_HANDHELD) != settings_handheld()) opt_next_restart();
         opt_choice("Console mode", &g_settings.console_mode, modes, 2, CONSOLE_DOCKED,  /* (the Deck too since 2026-11-16) */
                    "What the game is told it runs as. Docked: its TV rendering (1600 x 900 before scaling, docked effects). "
                    "Handheld: its own handheld rendering (1280 x 720, lighter effects), as on a Switch Lite - much less "
                    "work for the GPU, for handhelds and low-power PCs. Applies at the next start.");
     }
+    if (!g_setup.load() && g_settings.game_dynres != settings_game_dynres()) opt_next_restart();
     opt_toggle("Dynamic resolution", &g_settings.game_dynres, false,
                "On: as on the Switch - the game lowers its resolution when frames take long. Off: always its full "
                "resolution (sharper; needs a fast enough GPU or a higher power limit). Applies at the next start.");
@@ -1302,30 +1267,34 @@ static void tab_display(void) {
     opt_section("HDR");
     {
         int st = vk_hdr_state();  // (0: no HDR10 from this display, 1: offered, 2: the window is HDR10)
-        char d[700];
-        snprintf(d, sizeof d, "Shows the game in HDR on an HDR display: the sun, lava, glowing coins and lit clouds go "
+        std::string desc = tr("Shows the game in HDR on an HDR display: the sun, lava, glowing coins and lit clouds go "
                               "brighter than the game's white, as the game's own lighting has them, instead of being "
-                              "flattened into it. Below the highlights the picture stays the game's. Changes at once.%s",
-                 st == 0 ? "\n\nThis display offers no HDR right now: turn HDR on in the system's display settings "
-                           "(Windows: Settings > Display > Use HDR), then here." : "");
+                              "flattened into it. Below the highlights the picture stays the game's. Changes at once.");
+        if (st == 0) desc += std::string("\n\n") + tr("This display offers no HDR right now: turn HDR on in the system's "
+                            "display settings (Windows: Settings > Display > Use HDR), then here.");
         mem_note_pixels("Graphics memory for HDR:", 16, false);
-        if (opt_toggle("HDR", &g_settings.hdr, false, d)) vk_request_swapchain_remake();
+        if (opt_toggle("HDR", &g_settings.hdr, false, desc.c_str())) vk_request_swapchain_remake();
     }
     {
         static const char *tm[] = {"Vanilla", "HDR"};
+        if (!g_settings.hdr) opt_disable_next();
         opt_choice("Tone mapper", &g_settings.hdr_tonemap, tm, 2, 1,
                    "HDR: the game's tone curve up to its highlights, then on up to Peak brightness - the highlights "
                    "the Switch flattens into white keep their detail and colour. Vanilla: the game's own curve, nothing "
                    "above its white (the SDR picture shown on an HDR display).", false);
     }
+    if (!g_settings.hdr) opt_disable_next();
     opt_int_slider("Peak brightness", &g_settings.hdr_peak, 400, 10000, 50, 1000, "%d nits",
             "Your display's brightest, in nits (its HDR peak; Windows' HDR Calibration app measures it). The "
             "brightest highlights roll off to it instead of clipping.");
+    if (!g_settings.hdr) opt_disable_next();
     opt_int_slider("Game brightness", &g_settings.hdr_game_white, 80, 500, 1, 203, "%d nits",
             "How bright the game's white is in the 3D picture (\"paper white\"). 203: the HDR reference; higher for a "
             "bright room.");
+    if (!g_settings.hdr) opt_disable_next();
     opt_int_slider("UI brightness", &g_settings.hdr_ui_white, 80, 500, 1, 203, "%d nits",
             "How bright the HUD, the game's menus and this menu are. Lower it if they glare next to the scene.");
+    if (!g_settings.hdr) opt_disable_next();
     opt_toggle("SDR gamma emulation", &g_settings.hdr_eotf22, true,
                "On: the game's colours as an SDR display shows them (gamma 2.2) - its intended contrast, deeper "
                "shadows. Off: the sRGB curve - lifted, greyer shadows.");
@@ -1366,11 +1335,50 @@ static void tab_display(void) {
 // Match display and 100% let it) - said where the mode is chosen, not only in Resolution's description.
 static void temporal_fixed_res_note(void) {
     if (g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY || settings_handheld()) return;
+#ifndef __APPLE__
+    VulkanOverlayStats s = vk_overlay_stats();
+    if (s.out_w && s.out_h) {
+        double rw = 0, rh = 0;
+        output_scale_preview(s.out_w, s.out_h, odyssey_wide_shape(), g_settings.res_mode, &rw, &rh);
+        if (fabs(rw - s.out_w) <= 2.0 && fabs(rh - s.out_h) <= 2.0) return;  // (fixed twin matching display: scales normally)
+    }
+#endif
     opt_disable_next();
     opt_action("Mode's render size", "Not used: Resolution is fixed",
                "Quality, Balanced and Performance pick the render size only with Graphics > Resolution set to 100% or "
                "Match display. With a fixed resolution the game renders at that size whatever the mode (and at or above "
                "the display's size the upscaler only anti-aliases), so the modes perform the same.");
+}
+
+static void temporal_live_status_row(const char *backend_name) {
+#ifndef __APPLE__
+    uint32_t iw = 0, ih = 0, ow = 0, oh = 0;
+    char buf[128];
+    if (vk_temporal_active_info(&iw, &ih, &ow, &oh)) {
+        double pct = ow ? 100.0 * iw / ow : 0.0;
+        snprintf(buf, sizeof buf, "%s: %ux%u -> %ux%u (%.1f%%)", backend_name, iw, ih, ow, oh, pct);
+    } else if (*settings_temporal_mode() == DLSS_OFF) {
+        snprintf(buf, sizeof buf, "Off");
+    } else if (settings_handheld()) {
+        snprintf(buf, sizeof buf, "Inactive in Handheld mode");
+    } else {
+        VulkanOverlayStats s = vk_overlay_stats();
+        double sc = vk_temporal_scale();
+        if (sc > 0 && s.out_w && s.out_h) {
+            double rw = 0, rh = 0;
+            vk_temporal_render_size(s.out_w, s.out_h, sc, &rw, &rh);
+            snprintf(buf, sizeof buf, "%s ready: %.0fx%.0f -> %ux%u (%.1f%%)", backend_name, rw, rh, s.out_w, s.out_h,
+                     100.0 * rw / s.out_w);
+        } else {
+            snprintf(buf, sizeof buf, "%s", backend_name);
+        }
+    }
+    opt_disable_next();
+    opt_action("Upscaler status", buf,
+               "The active temporal upscaling path and per-axis render scale. Shown live while a 3D scene is running.");
+#else
+    (void)backend_name;
+#endif
 }
 
 static void tab_graphics(void) {
@@ -1436,7 +1444,7 @@ static void tab_graphics(void) {
         char d[1024];  // (400 cut the text off mid-sentence - and the Dynamic line below then wrote past the end)
         // (translated in parts - the text, then the size it renders at: tr() finds whole texts only)
         char at[160];
-        snprintf(at, sizeof at, tr("Rendering at %.0f x %.0f."), output_game_w() * sx, output_game_h() * sy);  // (handheld: 1280 x 720 base)
+        snprintf(at, sizeof at, tr_fmt("Rendering at %.0f x %.0f."), output_game_w() * sx, output_game_h() * sy);  // (handheld: 1280 x 720 base)
         int n = snprintf(d, sizeof d, "%s\n\n%s", tr("How sharp the 3D image is - each choice shows the size it renders at in this window "
                                       "and picture shape. Shown as your screen's resolution: that resolution (at least the "
                                       "Switch's 1600 x 900). 100% (the default): exactly your screen's pixels (Steam Deck: 1280 x 800). "
@@ -1444,7 +1452,7 @@ static void tab_graphics(void) {
                                       "the display, for slower machines; the fixed sizes render at exactly that, above the "
                                       "screen's for a sharper picture (supersampling)."), at);
         if (g_settings.res_mode == RES_DYNAMIC && n >= 0 && (size_t)n < sizeof d)
-            snprintf(d + n, sizeof d - n, tr(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
+            snprintf(d + n, sizeof d - n, tr_fmt(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
 #ifndef __APPLE__  // (temporal upscaling: Windows, and FSR 2 on Linux)
         if (vk_temporal_enabled()) {
             snprintf(d, sizeof d, "%s\n\n%s", tr("Your screen's resolution lets the temporal upscaler choose its usual input size. A fixed resolution overrides that "
@@ -1460,7 +1468,7 @@ static void tab_graphics(void) {
             if (res_mode[i] == RES_DYNAMIC && i != ri) continue;
             int twin = -1;
             for (int k = 0; k < ns && res_mode[i] != RES_DYNAMIC; k++)
-                if (res_w[i] > 0 && res_mode[k] != RES_DYNAMIC) {
+                if (res_w[i] > 0 && shown_mode[k] != RES_DYNAMIC) {
                     int j = 0;
                     while (res_mode[j] != shown_mode[k]) j++;
                     if (res_w[j] == res_w[i] && res_h[j] == res_h[i]) twin = k;
@@ -1491,6 +1499,12 @@ static void tab_graphics(void) {
 #endif
     opt_section("Anti-aliasing");
     static const char *aa[AA_COUNT] = {"Off", "SMAA", "FXAA"};
+#ifndef __APPLE__
+    if (vk_temporal_enabled()) {
+        opt_disable_next();
+        opt_next_note(tr("Handled by the active temporal upscaler (DLSS / FSR / XeSS)."));
+    }
+#endif
     opt_choice("Anti-aliasing", &g_settings.antialias, aa, AA_COUNT, AA_OFF,
                "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
                "blends only along them, so textures stay sharp (the better look). FXAA: one quick pass that softens every "
@@ -1517,23 +1531,40 @@ static void tab_graphics(void) {
                              avail)) {
             g_settings.temporal_off = m <= 1;
             g_settings.upscaler = m == 1 ? UPSCALE_FSR1 : UPSCALE_BILINEAR;
-            if (m >= 2) g_settings.temporal_backend = m - 2;
+            if (m >= 2) {
+                g_settings.temporal_backend = m - 2;
+                if (*settings_temporal_mode() == DLSS_OFF)
+                    *settings_temporal_mode() = DLSS_QUALITY;
+                if (g_settings.res_mode == RES_Q75 || g_settings.res_mode == RES_Q50 || g_settings.res_mode == RES_Q25)
+                    g_settings.res_mode = RES_DISPLAY;
+            }
             if (g_settings.frame_gen == FG_FSR) vk_request_swapchain_remake();  // (frame generation needs an upscaler)
+        }
+        if (!g_settings.temporal_off && settings_handheld()) {
+            opt_disable_next();
+            opt_action("Temporal upscaling status", "Inactive in Handheld mode",
+                       "Temporal upscalers (DLSS / FSR / XeSS) require Docked console mode (Display > Console mode).");
         }
     }
     if (!g_settings.temporal_off) {  // frame generation (fsr3_sdk.c: AMD FSR; sl_glue.cpp: NVIDIA DLSS), with any upscaler
         static const char *fgn[FG_COUNT] = {"Off", "AMD FSR", "NVIDIA DLSS (Beta)"};
+        bool fg_avail[FG_COUNT] = {true, vk_fsr3_available(), vk_gpu_is_nvidia() && vk_dlss_available()};
         int was = g_settings.frame_gen;
         opt_next_dropdown();
         mem_note_pixels("Graphics memory for frame generation:", 32, true);
-        if (opt_choice("Frame generation", &g_settings.frame_gen, fgn, FG_COUNT, FG_OFF,
+        if (opt_choice_avail("Frame generation", &g_settings.frame_gen, fgn, FG_COUNT, FG_OFF,
                        "A generated frame between each two the game renders: 120 FPS shown from the game's 60 - smoother "
                        "motion on a 120 Hz or faster display, a little more input delay (Performance > Low latency takes most of it "
                        "back). AMD FSR: any GPU; changes during play. NVIDIA DLSS: GeForce RTX 40 series or newer, with "
                        "Reflex; applies the next time the game starts. Intel XeSS frame generation exists only for "
                        "DirectX 12, not for this Vulkan renderer. Needs Frame rate 60 FPS. "
-                       "The HUD can shimmer slightly on generated frames.")) {
+                       "The HUD can shimmer slightly on generated frames.", fg_avail)) {
             if (was == FG_FSR || g_settings.frame_gen == FG_FSR) vk_request_swapchain_remake();
+        }
+        if (g_settings.frame_gen == FG_FSR && g_settings.low_latency > 0) {
+            opt_disable_next();
+            opt_action("Frame generation note", "Reflex + AMD FSR FG",
+                       "NVIDIA Reflex is active alongside AMD FSR Frame Generation. If pacing feels uneven, turn Low latency off or use DLSS Frame Generation.");
         }
         if (g_settings.frame_gen && settings_game_hz() != 60) {
             opt_disable_next();
@@ -1549,8 +1580,8 @@ static void tab_graphics(void) {
     } else if (backend != TEMPORAL_DLSS) {
         static const char *modes[] = {"Off", "Native AA", "Quality", "Balanced", "Performance"};
         const char *help = backend == TEMPORAL_XESS ?
-            "Experimental Intel XeSS-SR. Native AA, Quality (1.7x), Balanced (2x) and Performance (2.3x). Requires a compatible Vulkan driver and Intel's runtime. Changes during play." :
-            "AMD temporal reconstruction. Native AA uses display resolution; other modes render at lower input resolutions. Changes during play.";
+            "Experimental Intel XeSS-SR. Native AA (100%), Quality (58.8% / 1.7x), Balanced (50% / 2x) and Performance (43.5% / 2.3x). Requires a compatible Vulkan driver and Intel's runtime. Changes during play." :
+            "AMD temporal reconstruction. Native AA (100%), Quality (66.7% / 1.5x), Balanced (58.8% / 1.7x) and Performance (50% / 2x) per axis. Changes during play.";
         if (backend == TEMPORAL_FSR4 && !vk_fsr4_available()) help =
             "FSR 4 ML is unavailable on this GPU/runtime. FSR 3.1 is used when supported; otherwise the game uses regular rendering. The status below shows the active path.";
         opt_next_dropdown();
@@ -1562,15 +1593,17 @@ static void tab_graphics(void) {
             (vk_fsr2_available() ? "FSR 2" : "Regular rendering") : backend == TEMPORAL_XESS ?
             (vk_xess_available() ? "XeSS" : "Regular rendering") : backend == TEMPORAL_FSR4 && vk_fsr4_available() ? "FSR 4 ML" :
             vk_fsr3_available() ? (backend == TEMPORAL_FSR4 ? "FSR 3.1 fallback" : "FSR 3.1") : "Regular rendering";
-        opt_disable_next(); opt_action("Upscaler status", status, "The available rendering path. Unsupported experimental techniques do not run on incompatible hardware.");
+        temporal_live_status_row(status);
     } else {
         static const char *modes[] = {"Off", "DLAA", "Quality", "Balanced", "Performance"};
         static const char *presets[] = {"Default", "K", "L", "M"};
         opt_next_dropdown();
-        opt_choice("DLSS mode", &g_settings.dlss_mode, modes, DLSS_MODE_COUNT, DLSS_OFF,
-                   "DLAA anti-aliases at display resolution. Quality, Balanced and Performance render at progressively "
-                   "lower resolutions. Changes apply during play; history resets while the new mode is prepared.");
+        opt_choice("DLSS mode", &g_settings.dlss_mode, modes, DLSS_MODE_COUNT, DLSS_QUALITY,
+                   "DLAA anti-aliases at 100% display resolution. Quality (66.7% / 1.5x), Balanced (58.8% / 1.7x) and "
+                   "Performance (50% / 2x) render at lower per-axis resolutions and reconstruct to display resolution. "
+                   "Changes apply during play; history resets while the new mode is prepared.");
         temporal_fixed_res_note();
+        temporal_live_status_row(vk_dlss_available() ? "DLSS" : "Regular rendering");
         opt_next_dropdown();
         opt_choice("DLSS preset", &g_settings.dlss_preset, presets, DLSS_PRESET_COUNT, DLSS_PRESET_DEFAULT,
                    "Model hint for NVIDIA DLSS. Default uses K for DLAA/Quality/Balanced and M for Performance. Changes during play.");
@@ -1608,18 +1641,22 @@ static void tab_graphics(void) {
                              avail)) {
             g_settings.temporal_off = m != 2;
             g_settings.upscaler = m == 1 ? UPSCALE_FSR1 : UPSCALE_BILINEAR;
-            if (m == 2) g_settings.temporal_backend = TEMPORAL_FSR2;
+            if (m == 2) {
+                g_settings.temporal_backend = TEMPORAL_FSR2;
+                if (g_settings.fsr3_mode == DLSS_OFF) g_settings.fsr3_mode = DLSS_QUALITY;
+                if (g_settings.res_mode == RES_Q75 || g_settings.res_mode == RES_Q50 || g_settings.res_mode == RES_Q25)
+                    g_settings.res_mode = RES_DISPLAY;
+            }
         }
     }
     if (!g_settings.temporal_off && g_settings.temporal_backend == TEMPORAL_FSR2) {
         static const char *modes[] = {"Off", "Native AA", "Quality", "Balanced", "Performance"};
         opt_next_dropdown();
         opt_choice("FSR 2 mode", &g_settings.fsr3_mode, modes, DLSS_MODE_COUNT, DLSS_QUALITY,
-                   "Native AA: renders at the display resolution, anti-aliasing only. Quality (1.5x), Balanced (1.7x) and "
-                   "Performance (2x): render at lower resolutions - less work for the GPU. Changes during play.");
-        opt_disable_next();
-        opt_action("Upscaler status", g_settings.fsr3_mode == DLSS_OFF ? "Off" : vk_fsr2_available() ? "FSR 2" : "Regular rendering",
-                   "The rendering path in use.");
+                   "Native AA (100%), Quality (66.7% / 1.5x), Balanced (58.8% / 1.7x) and Performance (50% / 2x) per "
+                   "axis. Changes during play.");
+        temporal_fixed_res_note();
+        temporal_live_status_row(vk_fsr2_available() ? "FSR 2" : "Regular rendering");
         float strength = (float)g_settings.fsr3_sharpness;
         if (opt_slider("FSR sharpness", &strength, 0, 100, 10, 20, "%g%%", "Reconstruction sharpening (RCAS). 0% bypasses it."))
             g_settings.fsr3_sharpness = (int)strength;
@@ -1637,20 +1674,23 @@ static void tab_graphics(void) {
         int ai = 0;
         for (int i = 0; i < 5; i++) if (an_v[i] == g_settings.aniso) ai = i;
         char ad[400];
+        bool aniso_pend = !g_setup.load() && settings_aniso_at_start() != g_settings.aniso;
+        if (aniso_pend) opt_next_restart();
         snprintf(ad, sizeof ad, "Keeps ground, roads and walls seen at a shallow angle sharp into the distance. Only surface "
                                 "textures are raised; shadows and screen effects keep the game's setting. Game: the level "
                                 "the game asks for, as on the Switch.%s",
-                 settings_aniso_at_start() != g_settings.aniso ? "\n\nApplies when the game starts again." : "");
+                 aniso_pend ? "\n\nApplies when the game starts again." : "");
         if (opt_choice("Anisotropic filtering", &ai, an, 5, 0, ad, false)) g_settings.aniso = an_v[ai];
     }
     {
-        static const int td_start = g_settings.texture_detail;  // (samplers are made once: read at start)
+        bool td_pend = !g_setup.load() && settings_texture_detail_at_start() != g_settings.texture_detail;
         static const char *td[] = {"Switch", "High", "Ultra"};
         char d[400];
+        if (td_pend) opt_next_restart();
         snprintf(d, sizeof d, "Surface textures use a sharper level of detail: crisper ground, walls and clothing at a "
                               "distance and at high resolutions. High: half a level sharper, Ultra: a full level. Fine "
                               "patterns can shimmer a little more without anti-aliasing. Switch: as on the Switch.%s",
-                 td_start != g_settings.texture_detail ? "\n\nApplies when the game starts again." : "");
+                 td_pend ? "\n\nApplies when the game starts again." : "");
         opt_choice("Texture detail", &g_settings.texture_detail, td, 3, 0, d, false);
     }
     {
@@ -1732,52 +1772,89 @@ static void tab_graphics(void) {
     opt_end();
 }
 
-// Overlay (a page of its own since 0.4.4, owner 2026-11-18): the FPS counter and the performance overlay
-static void tab_overlay(void) {
-    float scale = ImGui::GetFontSize() / 34;
-    opt_begin("##overlay", scale);
-    opt_section("Frame rate counter");
-    opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
-    opt_section("Performance overlay");
-    opt_toggle("Performance overlay", &g_settings.performance_overlay, false,
-               "Shows the frame rate and frame times with a graph, GPU / CPU / memory use, temperatures and power where "
-               "your PC reports them, the upscaler and resolution, and Mario's position. Hidden while this menu is open. "
-               "Choose its parts below.");
-    {
-        static const char *const corners[OVERLAY_CORNER_COUNT] = {"Top right", "Top left", "Bottom right", "Bottom left"};
-        static const char *const sizes[3] = {"Small", "Medium", "Large"};
-        if (!g_settings.performance_overlay) opt_disable_next();
-        opt_choice("Overlay position", &g_settings.overlay_corner, corners, OVERLAY_CORNER_COUNT, OVERLAY_BOTTOM_LEFT,
-                   "The corner of the picture the performance overlay sits in.");
-        if (!g_settings.performance_overlay) opt_disable_next();
-        opt_choice("Overlay size", &g_settings.overlay_size, sizes, 3, 1, "The size of the performance overlay's text.");
-        float opacity = (float)g_settings.overlay_opacity;
-        if (!g_settings.performance_overlay) opt_disable_next();
-        if (opt_slider("Overlay background", &opacity, 0, 100, 10, 80, "%g%%",
-                       "How solid the overlay's background is. 0% shows only the text."))
-            g_settings.overlay_opacity = (int)(opacity + 0.5f);
-        struct { const char *label; bool *on; const char *help; } parts[] = {
-            {"Show GPU", &g_settings.overlay_gpu, "GPU use, temperature, power draw, video memory and clock speed. "
-             "Temperature, power and clock need an NVIDIA card, or Linux with an AMD or Intel one."},
-            {"Show CPU", &g_settings.overlay_cpu, "CPU use, the game's own share of it, and on Linux the CPU's temperature."},
-            {"Show memory", &g_settings.overlay_ram, "The PC's memory in use, and the game's own."},
-            {"Show frame time graph", &g_settings.overlay_graph, "A line of the last frames' times: flat when the game runs evenly, a spike at each hitch."},
-            {"Show hardware names", &g_settings.overlay_hardware, "The names of the graphics card and the processor."},
-            {"Show upscaler and resolution", &g_settings.overlay_render, "The upscaler and anti-aliasing in use, and the game's internal resolution next to its size on screen."},
-            {"Show Mario's position", &g_settings.overlay_position, "Mario's position in the kingdom, in metres. Useful for bug reports."},
-        };
-        for (auto &part : parts) {
-            if (!g_settings.performance_overlay) opt_disable_next();
-            opt_toggle(part.label, part.on, true, part.help);
+// Helper for the Performance tab's Quick Presets strip
+static void draw_preset_strip(float scale) {
+    if (opt_filter_active()) return;
+    opt_section("Quick presets");
+    struct Preset { const char *name; const char *toast; };
+    static const Preset presets[] = {
+        {"Switch", "Switch Accurate preset applied"},
+        {"Balanced", "Balanced PC preset applied"},
+        {"Steam Deck", "Steam Deck preset applied"},
+        {"Low-End", "Low-End PC preset applied"},
+        {"High-FPS", "High-FPS preset applied"},
+    };
+    float avail = ImGui::GetContentRegionAvail().x;
+    float gap = 6 * scale;
+    float bw = (avail - gap * 4) / 5.0f;
+    float bh = ImGui::GetFontSize() * 1.65f;
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6 * scale);
+    ImGui::PushStyleColor(ImGuiCol_Button, kSurfaceV);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kSurfaceHoverV);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentDeepV);
+    for (int i = 0; i < 5; i++) {
+        if (i > 0) ImGui::SameLine(0, gap);
+        ImGui::PushID(i + 500);
+        if (ImGui::Button(tr(presets[i].name), ImVec2(bw, bh))) {
+            if (i == 0) {  // Switch Accurate
+                g_settings.res_mode = RES_DISPLAY; g_settings.console_mode = CONSOLE_DOCKED;
+                g_settings.game_dynres = false; g_settings.frame_rate = FPS_60;
+                g_settings.antialias = AA_OFF; g_settings.temporal_off = true;
+                g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
+                g_settings.shadow_quality = 0; g_settings.shadow_distance = 0; g_settings.shadow_soft = 0;
+                g_settings.texture_detail = 0; g_settings.draw_distance = 0; g_settings.aniso = ANISO_GAME;
+                g_settings.bloom_quality = 0; g_settings.ambient_occlusion = 0; g_settings.hud_quality = 0;
+                g_settings.motion_blur = true; g_settings.deband = false;
+            } else if (i == 1) {  // Balanced
+                g_settings.res_mode = RES_DISPLAY; g_settings.console_mode = CONSOLE_DOCKED;
+                g_settings.game_dynres = false; g_settings.frame_rate = FPS_60;
+                g_settings.antialias = AA_SMAA; g_settings.temporal_off = true;
+                g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
+                g_settings.shadow_quality = 1; g_settings.shadow_soft = 1; g_settings.aniso = 16;
+                g_settings.bloom_quality = 1; g_settings.ambient_occlusion = 1; g_settings.draw_distance = 1;
+                g_settings.hud_quality = 1; g_settings.deband = true; g_settings.early_fences = 1;
+                g_settings.fast_arrival = true;
+            } else if (i == 2) {  // Steam Deck
+                g_settings.res_mode = RES_DISPLAY; g_settings.aspect = ASPECT_FILL; g_settings.hud_edges = 1;
+                g_settings.console_mode = CONSOLE_DOCKED; g_settings.game_dynres = false;
+                g_settings.frame_rate = FPS_60; g_settings.antialias = AA_OFF;
+                g_settings.temporal_off = true; g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
+                g_settings.shadow_quality = 0; g_settings.ambient_occlusion = 0; g_settings.draw_distance = 0;
+                g_settings.record_thread = 0; g_settings.early_fences = 1; g_settings.fast_arrival = true;
+                g_settings.deband = true;
+            } else if (i == 3) {  // Low-End PC
+                g_settings.res_mode = RES_Q75; g_settings.game_dynres = true; g_settings.console_mode = CONSOLE_HANDHELD;
+                g_settings.memory = MEMORY_LOW; g_settings.frame_rate = FPS_60; g_settings.antialias = AA_OFF;
+                g_settings.temporal_off = true; g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
+                g_settings.shadow_quality = 0; g_settings.texture_detail = 0; g_settings.draw_distance = 0;
+                g_settings.aniso = ANISO_GAME; g_settings.bloom_quality = 0; g_settings.ambient_occlusion = 0;
+                g_settings.early_fences = 1; g_settings.fast_arrival = true;
+            } else {  // High-FPS
+                g_settings.res_mode = RES_DISPLAY; g_settings.console_mode = CONSOLE_DOCKED;
+                g_settings.game_dynres = false; g_settings.frame_rate = FPS_AUTO;
+                g_settings.antialias = AA_OFF; g_settings.shadow_quality = 1; g_settings.aniso = 16;
+                g_settings.draw_distance = 1; g_settings.ambient_occlusion = 0;
+                g_settings.early_fences = 1; g_settings.fast_arrival = true; g_settings.deband = true;
+            }
+            settings_save();
+#ifndef __APPLE__
+            vk_request_swapchain_remake();
+#endif
+            ui_toast_push(tr(presets[i].toast));
+            LOG("[menu] preset applied: %s\n", presets[i].name);
         }
+        ImGui::PopID();
     }
-    opt_end();
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+    ImGui::Dummy(ImVec2(0, 6 * scale));
 }
 
-// Performance: frame rate and the shaders (stutter)
+// Performance: presets, frame rate, overlay, and shader caching
 static void tab_performance(void) {
     float scale = ImGui::GetFontSize() / 34;
     opt_begin("##performance", scale);
+    draw_preset_strip(scale);
     // The speed-ups, on by default and first in the tab (owner 2026-11-16), each saying to turn it off on trouble
     opt_section("Optimizations");
     {
@@ -1805,29 +1882,57 @@ static void tab_performance(void) {
     opt_section("Frame rate");
     {
         // (listed in order; the setting keeps its numbers: FPS_* in settings.h)
-        static const int order[FPS_COUNT] = {FPS_60, FPS_72, FPS_80, FPS_90, FPS_100, FPS_120, FPS_144, FPS_165, FPS_180, FPS_240, FPS_AUTO};
+        static const int order[FPS_COUNT] = {FPS_30, FPS_40, FPS_45, FPS_60, FPS_72, FPS_80, FPS_90, FPS_100, FPS_120, FPS_144, FPS_165, FPS_180, FPS_240, FPS_AUTO};
         static char autolab[48];
         snprintf(autolab, sizeof autolab, "Match display (%d FPS)", settings_fps_hz(FPS_AUTO));
-        static const char *fps[FPS_COUNT] = {"60 FPS", "72 FPS", "80 FPS", "90 FPS", "100 FPS", "120 FPS", "144 FPS", "165 FPS",
+        static const char *fps[FPS_COUNT] = {"30 FPS", "40 FPS", "45 FPS", "60 FPS", "72 FPS", "80 FPS", "90 FPS", "100 FPS", "120 FPS", "144 FPS", "165 FPS",
                                              "180 FPS", "240 FPS", autolab};
-        int pos = 0;
+        int pos = 3;  // default 60 FPS
         for (int i = 0; i < FPS_COUNT; i++) if (order[i] == g_settings.frame_rate) pos = i;
-        // (owner 2026-11-21: say plainly that above 60 is not finished - on 1.4.1 the extra frames repeat the 60 updates)
         static std::string fps_desc;
         fps_desc = std::string(tr("Experimental above 60: on game version 1.4.1 the extra frames repeat the game's 60 updates "
                                   "for now, so motion still looks like 60; on 1.0.0 Mario and the camera move in between."))
                    + "\n\n" + tr(
                    "Above 60, the game draws that many frames per second, each a real frame showing Mario, the camera and "
                    "the world where they are at that moment (no generated in-between images); gameplay itself - physics, "
-                   "enemies, timers - keeps the game's own 60 steps a second, as it was made. Choose your display's "
-                   "refresh rate or a divisor of it (a 144 Hz screen: 72 or 144), and a PC that can draw that fast - "
-                   "60 FPS on a 144 Hz screen can't be smooth: frames alternate 2 and 3 refreshes (a judder no VSync "
-                   "setting removes; G-Sync / FreeSync does). Match display picks that rate for you. "
-                   "60 FPS matches the Switch and uses the least power. Changes at once.");
-        opt_choice("Frame rate", &pos, fps, FPS_COUNT, 0, fps_desc.c_str(), false);
-        g_settings.frame_rate = order[pos];
+                   "enemies, timers - keeps the game's own 60 steps a second, as it was made. 30 / 40 / 45 FPS caps save "
+                   "battery on handhelds and keep gameplay at normal speed. Choose your display's refresh rate or a divisor "
+                   "of it (a 144 Hz screen: 72 or 144), or Match display. 60 FPS matches the Switch. Changes at once.");
+        int prev_fps = g_settings.frame_rate;
+        if (opt_choice("Frame rate", &pos, fps, FPS_COUNT, 3, fps_desc.c_str(), false)) {
+            g_settings.frame_rate = order[pos];
+            if (g_settings.frame_gen == FG_FSR && prev_fps != g_settings.frame_rate) vk_request_swapchain_remake();
+        }
     }
 #endif
+    opt_section("Performance overlay");
+    opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
+    opt_toggle("Performance overlay", &g_settings.performance_overlay, false,
+               "Shows the frame rate and frame times with a graph, GPU / CPU / memory use, temperatures and power where "
+               "your PC reports them, the upscaler and resolution, and Mario's position. Hidden while this menu is open. "
+               "Choose its parts below.");
+    if (g_settings.performance_overlay) {
+        static const char *const corners[OVERLAY_CORNER_COUNT] = {"Top right", "Top left", "Bottom right", "Bottom left"};
+        static const char *const sizes[3] = {"Small", "Medium", "Large"};
+        opt_choice("Overlay position", &g_settings.overlay_corner, corners, OVERLAY_CORNER_COUNT, OVERLAY_BOTTOM_LEFT,
+                   "The corner of the picture the performance overlay sits in.");
+        opt_choice("Overlay size", &g_settings.overlay_size, sizes, 3, 1, "The size of the performance overlay's text.");
+        float opacity = (float)g_settings.overlay_opacity;
+        if (opt_slider("Overlay background", &opacity, 0, 100, 10, 80, "%g%%",
+                       "How solid the overlay's background is. 0% shows only the text."))
+            g_settings.overlay_opacity = (int)(opacity + 0.5f);
+        struct { const char *label; bool *on; const char *help; } parts[] = {
+            {"Show GPU", &g_settings.overlay_gpu, "GPU use, temperature, power draw, video memory and clock speed. "
+             "Temperature, power and clock need an NVIDIA card, or Linux with an AMD or Intel one."},
+            {"Show CPU", &g_settings.overlay_cpu, "CPU use, the game's own share of it, and on Linux the CPU's temperature."},
+            {"Show memory", &g_settings.overlay_ram, "The PC's memory in use, and the game's own."},
+            {"Show frame time graph", &g_settings.overlay_graph, "A line of the last frames' times: flat when the game runs evenly, a spike at each hitch."},
+            {"Show hardware names", &g_settings.overlay_hardware, "The names of the graphics card and the processor."},
+            {"Show upscaler and resolution", &g_settings.overlay_render, "The upscaler and anti-aliasing in use, and the game's internal resolution next to its size on screen."},
+            {"Show Mario's position", &g_settings.overlay_position, "Mario's position in the kingdom, in metres. Useful for bug reports."},
+        };
+        for (auto &part : parts) opt_toggle(part.label, part.on, true, part.help);
+    }
     opt_section("Discord");
     opt_toggle("Discord activity", &g_settings.discord_presence, false,
                "Shows Super Odyssey PC Recomp, the kingdom you're in and the time played on your Discord profile, while "
@@ -1855,7 +1960,6 @@ static void tab_performance(void) {
         static const int mv[] = {MEMORY_NORMAL, MEMORY_LOW};
         static const char *const mem[] = {"Normal", "Low"};
         mem_note_ram();
-        // (until one is picked: the one in effect - Low on a PC with less than 12 GB of RAM)
         opt_choice_resolved("Memory use", &g_settings.memory, MEMORY_AUTO, mv, mem, 2,
                             settings_low_memory() && g_settings.memory == MEMORY_AUTO ? MEMORY_LOW : MEMORY_NORMAL,
                    "Normal builds the shaders of everything an area loads ahead of time, for fewer stutters (about 9 GB of "
@@ -1867,21 +1971,6 @@ static void tab_performance(void) {
                "For PCs with integrated graphics and 8 GB of RAM where the game crashes with \"Out of graphics memory\" a "
                "few seconds in. On: only the parts of the game's memory the graphics need are made visible to the GPU, "
                "instead of all of it (about 3 GB). Off (the default): all of it, as before. Applies at the next start.");
-    // (not the page's first row: A on entering the page would apply it)
-    opt_section("Presets");
-    if (opt_button("Apply low-end PC preset",
-                   "For slow PCs and integrated graphics: sets Internal resolution 75%, Dynamic resolution on, Console mode "
-                   "Handheld (the game's lighter rendering), Memory use Low, Frame rate 60, and anti-aliasing, upscaling, "
-                   "frame generation and the higher-quality picture options off. Every one of them can be changed back "
-                   "in its own place. Console mode and Memory use apply at the next start.")) {
-        g_settings.res_mode = RES_Q75, g_settings.game_dynres = true, g_settings.console_mode = CONSOLE_HANDHELD;
-        g_settings.memory = MEMORY_LOW, g_settings.frame_rate = FPS_60, g_settings.antialias = AA_OFF;
-        g_settings.temporal_off = true, g_settings.upscaler = UPSCALE_BILINEAR, g_settings.frame_gen = FG_OFF;
-        g_settings.shadow_quality = 0, g_settings.texture_detail = 0, g_settings.draw_distance = 0;
-        g_settings.aniso = ANISO_GAME, g_settings.bloom_quality = 0, g_settings.ambient_occlusion = 0;
-        settings_save();
-        LOG("[menu] low-end PC preset applied\n");
-    }
     opt_section("Shaders - advanced");
     {
         static const char *wn[WARMUP_COUNT] = {"Short", "Normal", "Long"};
@@ -1893,23 +1982,20 @@ static void tab_performance(void) {
                    "at the next start.", false);
     }
     opt_section("Experimental");
-    // (owner 2026-11-21: what is off by default because it can misbehave sits here, not among the everyday options)
-#ifndef __APPLE__  // (Vulkan: nvn/vulkan/exec.c "Recording thread")
     {
-        static const int rt_start = g_settings.record_thread;  // (read at start)
-        // (-1 Auto, 0 Off, 1 On: until one is picked, the one in effect - on with an NVIDIA card)
+        bool rt_pend = !g_setup.load() && settings_record_thread_at_start() != g_settings.record_thread;
         static const int rv[] = {1, 0};
         static const char *const rt[] = {"On", "Off"};
         char d[1100];
+        if (rt_pend) opt_next_restart();
         snprintf(d, sizeof d, "%s%s", tr("A second CPU thread hands the drawing commands to the graphics driver while the first "
                                          "prepares the next ones: more FPS in busy places (148 -> 179 at 240 FPS on a fast PC). "
                                          "Uses one more CPU core. Off by default: it has caused rare crashes and, on the Steam Deck, a GPU reset. "
                                          "If you see flickering, missing objects, a frozen picture or crashes, set it to Off."),
-                 rt_start != g_settings.record_thread ? tr("\n\nApplies when the game starts again.") : "");
-        opt_choice_resolved("Multithreaded rendering", &g_settings.record_thread, -1, rv, rt, 2, 0, d);  // (Auto: Off - exec.c dq_enabled)
+                 rt_pend ? tr("\n\nApplies when the game starts again.") : "");
+        opt_choice_resolved("Multithreaded rendering", &g_settings.record_thread, -1, rv, rt, 2, 0, d);
     }
-#endif
-    opt_toggle("Faster kingdom arrival", &g_settings.fast_arrival, false,
+    opt_toggle("Faster kingdom arrival", &g_settings.fast_arrival, true,
                "On: the lighting the game sets up on the first frame of a kingdom is built with less GPU work, for a "
                "shorter hitch as it appears. Turn it off if the lighting looks wrong right after arriving somewhere. "
                "settings.ini has a line for each of its four parts (arrival_mip_views, arrival_barriers, "
@@ -2033,22 +2119,14 @@ static void online_server_rows(void) {
 // once a start, so a change is the next start's, and the section and rows say so while one is pending (as the mods'
 // switches above).
 static void online_section(void) {
-    // (ODYSSEY_ONLINE=0 / 1: this run's, whatever the setting says - read once, so the setting still says the next one's)
+    // Only compare against start-of-run latches while in-game (!g_setup): on the Start Screen
+    // settings_reset_latched() runs when clicking Play so changes take effect immediately.
     const char *env = getenv("ODYSSEY_ONLINE");
-    static int online_at_start = -1;     // (this run's: the network settings_online answered with)
-    static char name_start[33];          // ... and the name the account was shown with
-    if (online_at_start < 0) {
-        online_at_start = settings_online();
-        snprintf(name_start, sizeof name_start, "%s", settings_player_name());
-    }
-    bool online_pending = !(env && *env) && g_settings.online != online_at_start;
-    // (the name this start's account has, against the one the setting gives the next: "" is Link. ODYSSEY_PLAYER_NAME
-    // set: this run's whatever the setting says, as ODYSSEY_ONLINE)
     const char *name_env = getenv("ODYSSEY_PLAYER_NAME");
-    bool name_pending = !(name_env && *name_env) &&
-                        strncmp(g_settings.player_name[0] ? g_settings.player_name : "Link", name_start, 32) != 0;
+    bool online_pending = !g_setup.load() && !(env && *env) && g_settings.online != settings_online();
+    bool name_pending = !g_setup.load() && !(name_env && *name_env) &&
+                        strncmp(g_settings.player_name[0] ? g_settings.player_name : "Link", settings_player_name(), 32) != 0;
     char desc[1200];
-    // (each part its own translation, as the menu's other rows with a pending note: i18n.mm keys a string whole)
     snprintf(desc, sizeof desc, "%s%s%s",
              tr("One switch for the network and for SMOO-Plus: on, the game can reach the internet, as a Switch with a "
                 "connection, and a SMOO-Plus mod in mods/ is loaded - its own game code is built at the next start (a few "
@@ -2059,6 +2137,7 @@ static void online_section(void) {
                               "says.") : "",
              online_pending ? tr("\n\nRestart the game to apply.") : "");
     opt_section(online_pending || name_pending ? "Online - restart the game to apply" : "Online");
+    if (online_pending) opt_next_restart();
     opt_toggle("Online multiplayer (SMOO-Plus)", &g_settings.online, false, desc);
     char name_desc[900];
     snprintf(name_desc, sizeof name_desc, "%s%s%s",
@@ -2067,6 +2146,7 @@ static void online_section(void) {
              g_settings.online ? "" : tr("\n\nNeeds Online multiplayer (SMOO-Plus) on."),
              name_pending ? tr("\n\nRestart the game to apply.") : "");
     if (!g_settings.online) opt_disable_next();
+    if (name_pending) opt_next_restart();
     opt_text("Player name", g_settings.player_name, sizeof g_settings.player_name, "Link", name_desc);
     online_server_rows();
 }
@@ -2108,7 +2188,7 @@ static void tab_mods(float scale) {
                 k += snprintf(d + k, sizeof d - k, "A code mod: %s. It needs game 1.0.0, and these game files are "
                               "another version, so it can't run.\n\n", m->code_name);
             } else if (m->code_state == MOD_CODE_NEEDS_OS) {
-                k += snprintf(d + k, sizeof d - k, tr("A code mod: %s. This build of it can't run on %s (its memory "
+                k += snprintf(d + k, sizeof d - k, tr_fmt("A code mod: %s. This build of it can't run on %s (its memory "
                               "mapping needs Linux); the recomp fork's build of the same release can.\n\n"), m->code_name,
                               mods_code_os() == CODEMOD_OS_WINDOWS ? "Windows" : "macOS");
             } else if (m->code_state == MOD_CODE_NEEDS_ONLINE) {
@@ -2171,74 +2251,125 @@ static void tab_mods(float scale) {
     opt_end();
 }
 
-static void tab_updates(float scale) {
-    UpdStatus s;
-    updater_status(&s);
-    opt_begin("##updates", scale);
-    char value[96];
-    opt_section("Updates");
-    snprintf(value, sizeof value, "%s", s.current);
-    opt_disable_next();
-    opt_action("This version", value, "The version of " RT_APP_NAME " you're running.");
-    const char *what = "";
-    char desc[640];
-    snprintf(desc, sizeof desc, "Looks for a newer release on the project's GitHub page.");
-    switch (s.state) {
-    case UPD_UNCONFIGURED: what = "Not set up"; snprintf(desc, sizeof desc, "This build has no update source."); break;
-    case UPD_IDLE: what = "Check now"; break;
-    case UPD_CHECKING: what = "Checking..."; break;
-    case UPD_LATEST: what = "Up to date"; break;
-    case UPD_AVAILABLE: snprintf(value, sizeof value, tr("%s available"), s.latest); what = value; break;
-    case UPD_DOWNLOADING: snprintf(value, sizeof value, tr("Downloading %.0f%%"), s.progress * 100); what = value; break;
-    case UPD_READY: snprintf(value, sizeof value, tr("%s installed"), s.latest); what = value; break;
-    case UPD_FAILED: what = "Didn't work"; snprintf(desc, sizeof desc, "%s", s.error); break;
-    }
-    if (s.state == UPD_UNCONFIGURED || s.state == UPD_CHECKING || s.state == UPD_DOWNLOADING) opt_disable_next();
-    if (opt_action("Check for updates", what, desc) && (s.state == UPD_IDLE || s.state == UPD_LATEST || s.state == UPD_FAILED))
-        updater_check();
-    if (s.can_install && (s.state == UPD_AVAILABLE || s.state == UPD_FAILED)) {
-        snprintf(desc, sizeof desc, tr("Downloads %s from GitHub and puts it over this install's program files. Your game "
-                                       "files, saves, settings and mods stay. After the restart the game code is rebuilt "
-                                       "for the new version if it needs to be (a few minutes, once)."), s.latest);
-        if (opt_action("Download and install", "", desc)) updater_install();
-    }
-    if (s.state == UPD_READY && opt_action("Restart now", "", "Starts the new version. Progress since your last save is lost."))
-        updater_restart();
-    if (s.page[0] && opt_action("What's new", "", "Opens the release's page on GitHub in your browser.")) SDL_OpenURL(s.page);
-    if (s.state != UPD_UNCONFIGURED) {
-        char repo[600];
-        snprintf(repo, sizeof repo, "https://github.com/%s", updater_repo());
-        if (opt_action("Project page", "", "Opens the project's GitHub page in your browser.")) SDL_OpenURL(repo);
-        if (opt_toggle("Check at start", &g_settings.check_updates, true,
-                       "Looks for a new release each time the game starts (in the background; only GitHub is contacted, "
-                       "and nothing about you or your game is sent)."))
-            settings_save();
-    }
-    steam_shortcut_draw(scale);
-    opt_end();
-}
+static void ptbr_request(void);
+static bool g_ptbr_saved;
 
-static void tab_quit(float scale) {
+// System tab: consolidates Language, Interface, Updates, Diagnostics, Restore defaults, and Quit (7-tab layout).
+static void tab_system(float scale) {
     static char report[1200];
     static char previous[1200];
     static bool checked_previous;
     static const char *result = "Create file";
     static char previous_reason[256];
-    // (the report's text, not its path: a path pasted into an issue is only a name - issue #75)
     auto copy_result = []() { int s = diagnostics_copy_status(); return s > 0 ? "Text copied" : s == 0 ? "Copy pending" : "Saved"; };
     if (!strcmp(result, "Copy pending")) result = copy_result();
-    opt_begin("##quit", scale);
-    opt_section("Quit");
-    if (opt_action("Quit to Desktop", "", "Closes " RT_APP_NAME " after confirmation.")) g_quit_prompt = true;
-    opt_section("Settings");  // (the start page's Restore defaults, #173, in game too: restore_dialog)
-    static bool test_once;  // (ODYSSEY_TEST_RESTORE_AUTO=1, tests: asked and confirmed once the tab shows)
+
+    opt_begin("##system", scale);
+    if (!g_setup.load()) {
+        opt_section("Session");
+        if (opt_action("Quit to Desktop", "", "Closes " RT_APP_NAME " after confirmation.")) g_quit_prompt = true;
+    }
+
+    opt_section("Language");
+    {   // Game text language
+        static int vals[N_LANGUAGES];
+        const char *names[N_LANGUAGES];
+        for (int i = 1; i < N_LANGUAGES; i++) vals[i - 1] = i, names[i - 1] = g_language_names[i];
+        int previous_lang = g_settings.language;
+        opt_next_dropdown();
+        if (opt_choice_resolved("Language", &g_settings.language, LANG_AUTO, vals, names, N_LANGUAGES - 1,
+                                language_resolved(),
+                                "The game's text language. Until you pick one it follows your system's language. "
+                                "Applies the next time the game starts.")) {
+            if (g_settings.language == LANG_PT_BR && localization_ptbr_status() != PTBR_READY && !g_ptbr_saved) {
+                g_settings.language = previous_lang;
+                ptbr_request();
+            } else settings_save();
+        }
+    }
+    if (g_settings.language == LANG_PT_BR && localization_ptbr_status() != PTBR_READY && !g_ptbr_saved) {
+        if (opt_button("Instalar tradu\xc3\xa7\xc3\xa3o brasileira...", localization_ptbr_message())) ptbr_request();
+    } else if (g_settings.language == LANG_PT_BR && g_ptbr_saved) {
+        opt_disable_next();
+        opt_action("Brazilian translation", "Installed", "Translation installed. Restart to load Portuguese text.");
+    }
+    {   // Menu's own UI language
+        static int vals[MENU_LANG_COUNT];
+        const char *names[MENU_LANG_COUNT];
+        for (int i = 1; i < MENU_LANG_COUNT; i++) vals[i - 1] = i, names[i - 1] = g_language_names[i];
+        int now = 1;
+        {
+            const char *c = i18n_lang();
+            for (int i = MENU_LANG_COUNT - 1; i >= 1; i--) if (!strncmp(c, g_language_codes[i], strlen(c))) now = i;
+        }
+        opt_next_dropdown();
+        if (opt_choice_resolved("Menu language", &g_settings.menu_language, MENU_LANG_AUTO, vals, names, MENU_LANG_COUNT - 1,
+                                now, "This menu's own language and the configuration screen's. Translations are available for "
+                                     "Korean, Brazilian Portuguese, Chinese (Simplified) and Spanish; others "
+                                     "show in English. Applies the next time the game starts."))
+            settings_save();
+    }
+
+    opt_section("Interface");
+    if (opt_toggle("Reduce menu animations", &g_settings.reduce_motion, false,
+                   "Disables smooth easing, gliding tab pills, animated sliders, and pulsing focus effects in the UI. "
+                   "Changes at once."))
+        settings_save();
+
+    opt_section("Updates");
+    {
+        UpdStatus s;
+        updater_status(&s);
+        char value[96];
+        snprintf(value, sizeof value, "%s", s.current);
+        opt_disable_next();
+        opt_action("This version", value, "The version of " RT_APP_NAME " you're running.");
+        const char *what = "";
+        char desc[640];
+        snprintf(desc, sizeof desc, "Looks for a newer release on the project's GitHub page.");
+        switch (s.state) {
+        case UPD_UNCONFIGURED: what = "Not set up"; snprintf(desc, sizeof desc, "This build has no update source."); break;
+        case UPD_IDLE: what = "Check now"; break;
+        case UPD_CHECKING: what = "Checking..."; break;
+        case UPD_LATEST: what = "Up to date"; break;
+        case UPD_AVAILABLE: snprintf(value, sizeof value, tr_fmt("%s available"), s.latest); what = value; break;
+        case UPD_DOWNLOADING: snprintf(value, sizeof value, tr_fmt("Downloading %.0f%%"), s.progress * 100); what = value; break;
+        case UPD_READY: snprintf(value, sizeof value, tr_fmt("%s installed"), s.latest); what = value; break;
+        case UPD_FAILED: what = "Didn't work"; snprintf(desc, sizeof desc, "%s", s.error); break;
+        }
+        if (s.state == UPD_UNCONFIGURED || s.state == UPD_CHECKING || s.state == UPD_DOWNLOADING) opt_disable_next();
+        if (opt_action("Check for updates", what, desc) && (s.state == UPD_IDLE || s.state == UPD_LATEST || s.state == UPD_FAILED))
+            updater_check();
+        if (s.can_install && (s.state == UPD_AVAILABLE || s.state == UPD_FAILED)) {
+            snprintf(desc, sizeof desc, tr_fmt("Downloads %s from GitHub and puts it over this install's program files. Your game "
+                                           "files, saves, settings and mods stay. After the restart the game code is rebuilt "
+                                           "for the new version if it needs to be (a few minutes, once)."), s.latest);
+            if (opt_action("Download and install", "", desc)) updater_install();
+        }
+        if (s.state == UPD_READY && opt_action("Restart now", "", "Starts the new version. Progress since your last save is lost."))
+            updater_restart();
+        if (s.page[0] && opt_action("What's new", "", "Opens the release's page on GitHub in your browser.")) SDL_OpenURL(s.page);
+        if (s.state != UPD_UNCONFIGURED) {
+            char repo[600];
+            snprintf(repo, sizeof repo, "https://github.com/%s", updater_repo());
+            if (opt_action("Project page", "", "Opens the project's GitHub page in your browser.")) SDL_OpenURL(repo);
+            if (opt_toggle("Check at start", &g_settings.check_updates, true,
+                           "Looks for a new release each time the game starts (in the background; only GitHub is contacted, "
+                           "and nothing about you or your game is sent)."))
+                settings_save();
+        }
+        steam_shortcut_draw(scale);
+    }
+
+    opt_section("Settings");
+    static bool test_once;
     if (!test_once && getenv("ODYSSEY_TEST_RESTORE_AUTO")) test_once = true, g_restore_prompt = true;
     if (opt_action("Restore defaults", g_restore_note[0] ? "Done" : "",
                    g_restore_note[0] ? g_restore_note :
                    "Every setting goes back to the default: the game looks and runs as on the Switch, fullscreen at your "
                    "display's resolution. Kept: your controls, languages, graphics card and volume. Asks first."))
         g_restore_prompt = true;
-#ifndef __APPLE__  // (updater_restart: Windows, the Linux AppImage)
+#ifndef __APPLE__
     if (g_restore_note[0] && g_restore_ok &&
         opt_action("Restart now", "", "Starts the game again so every restored setting applies (some only take effect at a "
                                       "start). Progress since your last save is lost."))
@@ -2248,9 +2379,10 @@ static void tab_quit(float scale) {
     if (opt_action("Copy crash report", result,
                    "Creates one text file with the saved settings, log, hardware/driver and fault details, and copies its text: paste it into the bug report. Includes local paths; nothing is uploaded.")) {
         settings_save();
-        if (diagnostics_write_report(report, sizeof report))
+        if (diagnostics_write_report(report, sizeof report)) {
             result = diagnostics_copy_report(report) ? copy_result() : "Saved";
-        else result = "Could not save";
+            ui_toast_push(tr("Crash report saved"));
+        } else result = "Could not save";
     }
     if (report[0] && opt_action("Show report file", "", report)) diagnostics_show_report(report);
     if (opt_action("Record menu input", g_rec.load() ? "Recording" : "Off",
@@ -2310,6 +2442,13 @@ static void restore_dialog_ingame(float scale) {
         if (!g_restore_ok) snprintf(g_restore_note, sizeof g_restore_note, "%s", tr("The backup couldn't be written: nothing was changed."));
         else if (*base) snprintf(g_restore_note, sizeof g_restore_note, tr_fmt("Defaults restored. Your old settings: %s"), base);
         else snprintf(g_restore_note, sizeof g_restore_note, "%s", tr("Defaults restored."));
+        if (g_restore_ok) {
+            menu_request_window_apply();
+#ifndef __APPLE__
+            vk_request_swapchain_remake();
+#endif
+            ui_toast_push(tr("Defaults restored"));
+        }
         LOG("[menu] restore defaults: %s\n", g_restore_note);
         g_restore_prompt = false;
         ImGui::CloseCurrentPopup();
@@ -2348,18 +2487,10 @@ static void quit_dialog(float scale) {
     }
 }
 
-static void camera_speed(const char *label, int *value) {
-    static const int pct[] = {25, 50, 75, 100, 150, 200, 300, 400};
-    static const char *const names[] = {"25%", "50%", "75%", "100%", "150%", "200%", "300%", "400%"};
-    int selected = 0;
-    for (int k = 0; k < 8; k++) if (pct[k] <= *value) selected = k;
-    if (choice(label, &selected, names, 8)) *value = pct[selected];
-}
-
 enum { PTBR_DIALOG_NONE, PTBR_DIALOG_CONFIRM, PTBR_DIALOG_RUN, PTBR_DIALOG_READY, PTBR_DIALOG_ERROR };
 static int g_ptbr_dialog;
 static int g_ptbr_focus;
-static bool g_ptbr_asked, g_ptbr_saved, g_ptbr_cancel;
+static bool g_ptbr_asked, g_ptbr_cancel;
 static char g_ptbr_error[256];
 
 static bool ptbr_save_preference(bool installed) {
@@ -2499,58 +2630,51 @@ static void ptbr_dialog(float scale) {
     ImGui::EndPopup();
 }
 
-// The menu's own language (this menu and the configuration screen), apart from the game's text language (Controls)
-static void tab_language(void) {
-    opt_begin("##language", ImGui::GetFontSize() / 34);
-    opt_section("Menu language");
-    // the same list as the game's language (names in English, so they show in any menu language); only Korean and
-    // Brazilian Portuguese have a translation (runtime/ui/lang/): the others show the menu in English. Until one is
-    // picked: the language the menu shows now (the game's when there's a translation for it, else English).
-    static int vals[MENU_LANG_COUNT];
-    const char *names[MENU_LANG_COUNT];
-    for (int i = 1; i < MENU_LANG_COUNT; i++) vals[i - 1] = i, names[i - 1] = g_language_names[i];
-    int now = 1;
-    {
-        const char *c = i18n_lang();
-        for (int i = MENU_LANG_COUNT - 1; i >= 1; i--) if (!strncmp(c, g_language_codes[i], strlen(c))) now = i;
+// 2D live circular deadzone visualizer drawn beside Left/Right stick deadzone sliders
+static void draw_stick_visualizer(float scale) {
+    if (opt_filter_active()) return;
+    float v[2][2];
+    input_stick_now(0, &v[0][0], &v[0][1]);
+    input_stick_now(1, &v[1][0], &v[1][1]);
+    int dz[2] = {g_settings.stick_deadzone_l, g_settings.stick_deadzone_r};
+    const char *lbl[2] = {tr("Left stick"), tr("Right stick")};
+    float w = ImGui::GetContentRegionAvail().x;
+    float rad = 44 * scale;
+    float box_h = rad * 2 + 34 * scale;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + box_h), theme_u32(kSidebarV), 6 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + box_h), theme_u32(kRimV), 6 * scale, 0, fmaxf(1.0f, scale));
+    float fs = ImGui::GetFontSize() * 0.78f;
+    for (int i = 0; i < 2; i++) {
+        float cx = p.x + w * (i == 0 ? 0.28f : 0.72f);
+        float cy = p.y + rad + 10 * scale;
+        dl->AddCircleFilled(ImVec2(cx, cy), rad, theme_u32(kPanelV), 32);
+        dl->AddCircle(ImVec2(cx, cy), rad, theme_u32(kLineV, 0.25f), 32, fmaxf(1.0f, scale));
+        dl->AddLine(ImVec2(cx - rad, cy), ImVec2(cx + rad, cy), theme_u32(kLineV, 0.14f), 1.0f);
+        dl->AddLine(ImVec2(cx, cy - rad), ImVec2(cx, cy + rad), theme_u32(kLineV, 0.14f), 1.0f);
+        float dz_r = rad * (dz[i] / 100.0f);
+        if (dz_r > 1.0f) {
+            dl->AddCircleFilled(ImVec2(cx, cy), dz_r, theme_u32(kAccentV, 0.20f), 24);
+            dl->AddCircle(ImVec2(cx, cy), dz_r, theme_u32(kAccentV, 0.75f), 24, fmaxf(1.0f, 1.3f * scale));
+        }
+        float mag = sqrtf(v[i][0] * v[i][0] + v[i][1] * v[i][1]);
+        float sx = fminf(fmaxf(v[i][0], -1.0f), 1.0f), sy = fminf(fmaxf(v[i][1], -1.0f), 1.0f);
+        bool active = mag * 100.0f > (float)dz[i];
+        ImVec2 dot(cx + sx * rad, cy - sy * rad);
+        dl->AddLine(ImVec2(cx, cy), dot, theme_u32(active ? kAccentV : kTextDimV, 0.65f), fmaxf(1.2f, 1.5f * scale));
+        dl->AddCircleFilled(dot, 4.5f * scale, active ? kAccent : kTextDim);
+        char cap[48];
+        snprintf(cap, sizeof cap, "%s  %.0f%%", lbl[i], mag * 100.0f);
+        ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, cap);
+        dl->AddText(ImGui::GetFont(), fs, ImVec2(cx - ts.x * 0.5f, cy + rad + 5 * scale), kTextDim, cap);
     }
-    opt_next_dropdown();
-    if (opt_choice_resolved("Menu language", &g_settings.menu_language, MENU_LANG_AUTO, vals, names, MENU_LANG_COUNT - 1,
-                            now, "This menu's own language, and the configuration screen's. Korean and Brazilian "
-                                 "Portuguese have a translation; the others show the menu in English. Until you pick "
-                                 "one: the game's language when the menu has a translation for it, else English. "
-                                 "Applies the next time the game starts. The game's own text language is in Controls > "
-                                 "System language."))
-        settings_save();
-    opt_end();
+    ImGui::Dummy(ImVec2(w, box_h + 6 * scale));
 }
 
 static void tab_about(void) {
-    opt_begin("##controls", ImGui::GetFontSize() / 34);
-    opt_section("System language");
-    {   // what the game is told the console's language is: its text follows this (runtime/settings.c)
-        static int vals[N_LANGUAGES];
-        const char *names[N_LANGUAGES];
-        for (int i = 1; i < N_LANGUAGES; i++) vals[i - 1] = i, names[i - 1] = g_language_names[i];
-        int previous = g_settings.language;
-        opt_next_dropdown();
-        if (opt_choice_resolved("Language", &g_settings.language, LANG_AUTO, vals, names, N_LANGUAGES - 1,
-                                language_resolved(),
-                                "The game's text language. Until you pick one it follows your system's language. "
-                                "Applies the next time the game starts.")) {
-            if (g_settings.language == LANG_PT_BR && localization_ptbr_status() != PTBR_READY && !g_ptbr_saved) {
-                g_settings.language = previous;
-                ptbr_request();
-            } else settings_save();
-        }
-    }
-    if (g_settings.language == LANG_PT_BR && localization_ptbr_status() != PTBR_READY && !g_ptbr_saved) {
-        if (opt_button("Instalar tradu\xc3\xa7\xc3\xa3o brasileira...", localization_ptbr_message())) ptbr_request();
-    } else if (g_settings.language == LANG_PT_BR && g_ptbr_saved) {
-        opt_disable_next();
-        opt_action("Brazilian translation", "Installed", "Translation installed. Restart to load Portuguese text.");
-    }
-
+    float scale = ImGui::GetFontSize() / 34;
+    opt_begin("##controls", scale);
     opt_section("Controller");
     opt_toggle("Motion controls", &g_settings.motion, true,
                "The controller's gyro and accelerometer for the game's motion moves: shake it to throw Cappy at a target, "
@@ -2645,6 +2769,15 @@ static void tab_about(void) {
             g_settings.rumble_strength = pct[i];
     }
 #ifdef _WIN32
+    {
+        if (!g_settings.rumble) opt_disable_next();
+        opt_next_note(dualsense_haptics_status());
+        if (opt_toggle("DualSense HD haptics (RenHDrum)", &g_settings.renhdrum, true,
+                       "Play the Switch's HD rumble natively on a Sony DualSense or DualSense Edge controller through "
+                       "RenHDrum (USB HD haptics or Bluetooth). Place renhdrum.dll next to SuperOdysseyRecomp.exe and "
+                       "disable Steam Input for the controller. Off: standard two-motor rumble. Applies at once."))
+            input_haptics_refresh();
+    }
     {   // runtime/switch2*.c (settings.ini `switch2`; 2 also logs every Bluetooth device, kept as it is here)
         bool on = g_settings.switch2 != 0;
         if (opt_toggle("Switch 2 controllers (Bluetooth)", &on, false,
@@ -2662,12 +2795,13 @@ static void tab_about(void) {
     opt_int_slider("Right stick deadzone", &g_settings.stick_deadzone_r, 0, 50, 1, 5, "%d%%",
                    "How far the right stick moves before it counts. Raise it if the camera or the map pointer moves on "
                    "its own (the map's pointer drifting away from what you select is a sign of it). The default is 5%.");
+    draw_stick_visualizer(scale);
     {
         float v[2][2];
         input_stick_now(0, &v[0][0], &v[0][1]);
         input_stick_now(1, &v[1][0], &v[1][1]);
         static char note[160];
-        snprintf(note, sizeof note, tr("Now: left %3.0f%%, right %3.0f%% of a full tilt"),
+        snprintf(note, sizeof note, tr_fmt("Now: left %3.0f%%, right %3.0f%% of a full tilt"),
                  100 * sqrtf(v[0][0] * v[0][0] + v[0][1] * v[0][1]), 100 * sqrtf(v[1][0] * v[1][0] + v[1][1] * v[1][1]));
         opt_next_note(note);
     }
@@ -2755,6 +2889,9 @@ static void tab_about(void) {
     opt_section("Controls");
     controls_bindings_draw(ImGui::GetFontSize() / 34);
     opt_section("Menu");
+    opt_toggle("Home / Guide button opens menu", &g_settings.menu_guide_button, !plat_is_steam_deck(),
+               "Open or close this menu with the controller's Home / Guide / Steam / PlayStation / Xbox button. "
+               "Turn off on Steam Deck so pressing the Steam button only opens SteamOS (Back + Start still opens this menu).");
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start"));
     ImGui::TextDisabled("%s", tr("Select:  A / Cross  (Enter)        Back:  B / Circle  (Esc)        Switch tabs:  L / R  (Q / E)"));
@@ -2883,14 +3020,11 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
     Tab tabs[16];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
-    // (ids: the pages below; 5-7 were Link's Awakening's and stay unused, so ODYSSEY_MENU_TAB numbers keep meaning;
-    // the old Video page is Display (0), Graphics (3) and Performance (4) now)
-    static const char *names[] = {"Display", "Audio", "Mods", "Graphics", "Performance", NULL, NULL, NULL, "Controls", "Quit",
-                                  "Updates", "Language", "Overlay"};
-    // Display, Graphics, Performance, Overlay, Audio, Controls, Language, Mods, Updates, Quit
-    static const int order[] = {0, 3, 4, 12, 1, 8, 11, 2, 10, 9};
-    for (int i : order)
-        if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, true};
+    // 7 clean tabs: Display (0), Graphics (3), Performance (4), Audio (1), Controls (8), Mods & Online (2), System (9).
+    // Legacy ODYSSEY_MENU_TAB IDs (10 Updates, 11 Language -> 9 System; 12 Overlay -> 4 Performance) map transparently below.
+    static const char *names[] = {"Display", "Audio", "Mods & Online", "Graphics", "Performance", NULL, NULL, NULL, "Controls", "System"};
+    static const int order[] = {0, 3, 4, 1, 8, 2, 9};
+    for (int i : order) tabs[ntabs++] = {names[i], i, true};
     int cur = 0;  // g_tab / g_tab_request hold ids
     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) cur = i;
     if (!tabs[cur].on) cur = 0;
@@ -2900,7 +3034,11 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
     }
     // L/R (or Q/E) switch tabs, skipping greyed-out ones (not while typing: Q / E are letters then, and the on-screen
     // keyboard has the controller)
-    if (g_tab_request_ext >= 0) { g_tab_request = g_tab_request_ext; g_tab_request_ext = -1; }
+    if (g_tab_request_ext >= 0) {
+        int mapped = g_tab_request_ext == 10 || g_tab_request_ext == 11 ? 9 : g_tab_request_ext == 12 ? 4 : g_tab_request_ext;
+        g_tab_request = mapped;
+        g_tab_request_ext = -1;
+    }
     bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId), typing = ui_text_busy();
     static int focused_tab = -99;  // the tab the controller's cursor is on (from the frame before; -99: none)
     bool lr_in_page = false;  // L / R with the cursor on a row of the page: it goes to the new page's first row
@@ -2968,21 +3106,38 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
     if (textsum + 2 * ntabs * tpad + gaps > room) tpad = fmaxf(5 * scale, (room - gaps - textsum) / (2 * ntabs));
     if (textsum + 2 * ntabs * tpad + gaps > room) fsc = fmaxf(0.7f, (room - gaps - 2 * ntabs * tpad) / textsum);
     float total = textsum * fsc + 2 * ntabs * tpad + gaps, tx = lo + fmaxf(0, (room - total) * 0.5f);
+    // Compute tab positions upfront so the active gliding pill can animate smoothly behind all labels
+    float tab_x[16], tab_w[16];
+    for (int k = 0; k < ntabs; k++) {
+        tab_w[k] = ImGui::CalcTextSize(tr(tabs[k].name)).x * fsc + 2 * tpad;
+        tab_x[k] = tx;
+        tx += tab_w[k] + tgap;
+    }
+    int sel_idx = 0;
+    for (int k = 0; k < ntabs; k++) if (tabs[k].id == show) sel_idx = k;
+    float pill_x = ui_anim_float(0x7AB1u, tab_x[sel_idx], 22.0f, tab_x[sel_idx]);
+    float pill_w = ui_anim_float(0x7AB2u, tab_w[sel_idx], 22.0f, tab_w[sel_idx]);
+    float pr = 7 * scale;
+    bdl->AddRectFilled(ImVec2(pill_x, bp.y), ImVec2(pill_x + pill_w, bp.y + item_h), theme_u32(kBoxV), pr);
+    bdl->AddRect(ImVec2(pill_x, bp.y), ImVec2(pill_x + pill_w, bp.y + item_h), theme_u32(kRimV, 0.16f), pr, 0, fmaxf(1.0f, scale));
+    {
+        float uw = pill_w * 0.55f, ly = bp.y + item_h - fmaxf(3.0f, 4.5f * scale);
+        float ux0 = pill_x + (pill_w - uw) * 0.5f;
+        bdl->AddRectFilled(ImVec2(ux0, ly), ImVec2(ux0 + uw, ly + fmaxf(2.5f, 3.0f * scale)), theme_u32(kAccentV), 2 * scale);
+    }
     for (int k = 0; k < ntabs; k++) {
         const Tab &t = tabs[k];
         ImGui::PushID(t.id + 1000);
-        float w = ImGui::CalcTextSize(tr(t.name)).x * fsc + 2 * tpad;
-        ImVec2 p(tx, bp.y);
-        tx += w + tgap;
+        float w = tab_w[k];
+        ImVec2 p(tab_x[k], bp.y);
         ImGui::SetCursorScreenPos(p);
         ImGui::BeginDisabled(!t.on);
-        ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));  // (drawn below: the fill and the gold outline)
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
         bool clicked = ImGui::InvisibleButton("##cat", ImVec2(w, item_h), ImGuiButtonFlags_EnableNav);
         ImGui::PopStyleColor();
-        // (no Prelaunch in game: the cursor starts on the category that is shown)
         if (g_focus_tab == -1 && !prelaunch) g_focus_tab = -100;
         bool focus_here = g_focus_tab == t.id || (g_focus_tab == -100 && t.id == show);
-        if (focus_here && !any_popup) {  // the controller's cursor starts on this category
+        if (focus_here && !any_popup) {
             ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
             ImGui::SetNavCursorVisible(true);
             if (++g_focus_frames >= 4) g_focus_tab = -99, g_focus_frames = 0;
@@ -2995,18 +3150,14 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
             focused_tab = t.id;
         }
         else if (focused_tab == t.id) focused_tab = -99;
-        // the cursor arriving on a category shows its page (not the mouse passing over: that only lights it)
-        // (Up from a page's first row lands on whichever tab ImGui finds nearest - often another one, whose page then
-        // showed; owner 2026-11-24: "going up and down" jumped tabs. Arriving from the page: the page's own tab.)
         if (foc && !g_sidebar_was && t.id != show && g_focus_tab == -99) g_focus_tab = show, g_focus_frames = 0;
         else if (foc && t.on && t.id != show && g_focus_tab == -99) g_tab_request = show = t.id;
-        // (Up on the tab bar: nothing above it - ImGui took the nearest item anywhere, the page's last rows)
         if (foc && !any_popup && (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickUp) ||
                                   ImGui::IsKeyPressed(ImGuiKey_UpArrow)))
             ImGui::NavMoveRequestCancel();
         if (clicked && t.on) {
             g_tab_request = show = t.id;
-            if (ImGui::GetCurrentContext()->NavCursorVisible) enter_page = true;  // (A / Enter: into the page)
+            if (ImGui::GetCurrentContext()->NavCursorVisible) enter_page = true;
         }
         if (foc && t.on && !any_popup && (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadDown, false) ||
                                           ImGui::IsKeyPressed(ImGuiKey_GamepadLStickDown, false) ||
@@ -3015,14 +3166,8 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
         bool sel = t.id == show;
         float r = 7 * scale, fs = ImGui::GetFontSize() * fsc;
         ImVec2 q(p.x + w, p.y + item_h);
-        // (the shown tab: a lighter surface with a red line under its name; red as an accent, not a fill)
-        if (sel || hov || foc) bdl->AddRectFilled(p, q, theme_u32(sel ? kBoxV : kSurfaceHoverV), r);
-        if (sel) {
-            float lw2 = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize() * fsc, FLT_MAX, 0, tr(t.name)).x;
-            float ly = q.y - fmaxf(3, 5 * scale);
-            bdl->AddRectFilled(ImVec2(p.x + (w - lw2) * 0.5f, ly), ImVec2(p.x + (w + lw2) * 0.5f, ly + fmaxf(2, 3 * scale)), kText, 2 * scale);
-        }
-        if (foc) bdl->AddRect(ImVec2(p.x + 1, p.y + 1), ImVec2(q.x - 1, q.y - 1), kGold, r, 0, fmaxf(2, 2.5f * scale));
+        if (!sel && (hov || foc)) bdl->AddRectFilled(p, q, theme_u32(kSurfaceHoverV, 0.75f), r);
+        if (foc) bdl->AddRect(ImVec2(p.x + 1, p.y + 1), ImVec2(q.x - 1, q.y - 1), theme_u32(kAccentV, ui_focus_pulse()), r, 0, fmaxf(2, 2.5f * scale));
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, tr(t.name));
         bdl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (item_h - fs) * 0.5f),
                      !t.on ? kTextOff : sel || foc || hov ? kText : kTextDim, tr(t.name));
@@ -3035,13 +3180,61 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
     g_sidebar_focused = focused_tab != -99;
     ImGui::Dummy(ImVec2(0, 6 * scale));
 
+    // Global Amber Restart Banner (in-game only): surfaces all pending restart-only changes with a one-click Restart button
+    if (!g_setup.load()) {
+        char pend_summary[256] = "";
+        int pend = settings_pending_restarts(pend_summary, sizeof pend_summary);
+        if (mods_changed()) {
+            pend++;
+            size_t pl = strlen(pend_summary);
+            if (pl + 10 < sizeof pend_summary) snprintf(pend_summary + pl, sizeof pend_summary - pl, "%sMods", pl ? ", " : "");
+        }
+        if (pend > 0) {
+            // The message wraps onto as many lines as it needs and the banner grows to hold them (it was one line
+            // clipped at the button: with a few settings changed the list ended mid-word, owner 2026-12-06).
+            float fs = ImGui::GetFontSize(), line_h = fs * 1.8f, rw = ImGui::GetContentRegionAvail().x;
+            float btn_h = fs * 1.3f, m = (line_h - btn_h) * 0.5f;  // (the button's margin: the same on every side)
+            char msg[360];
+            snprintf(msg, sizeof msg, pend == 1 ? tr_fmt("%d setting needs a restart to apply (%s)")
+                                                : tr_fmt("%d settings need a restart to apply (%s)"), pend, pend_summary);
+#ifndef __APPLE__
+            float btn_w = fmaxf(155 * scale, ImGui::CalcTextSize(tr("Restart now")).x + 32 * scale);
+#else
+            float btn_w = 0;  // (no Restart now button on macOS)
+            (void)btn_h;
+#endif
+            float tx = 16 * scale, text_w = fmaxf(80 * scale, rw - tx - (btn_w > 0 ? btn_w + m + tx : tx));
+            float text_h = ImGui::CalcTextSize(msg, NULL, false, text_w).y;
+            float bh = fmaxf(line_h, text_h + (line_h - fs));  // (the one-line banner's padding above and below)
+            ImVec2 rp = ImGui::GetCursorScreenPos();
+            ImDrawList *rdl = ImGui::GetWindowDrawList();
+            rdl->AddRectFilled(rp, ImVec2(rp.x + rw, rp.y + bh), theme_u32(kRestartBgV), 7 * scale);
+            rdl->AddRect(rp, ImVec2(rp.x + rw, rp.y + bh), theme_u32(kWarnV, 0.65f), 7 * scale, 0, fmaxf(1.0f, scale));
+            rdl->AddText(ImGui::GetFont(), fs, ImVec2(rp.x + tx, rp.y + (bh - text_h) * 0.5f), theme_u32(kWarnV), msg,
+                         NULL, text_w);
+#ifndef __APPLE__
+            ImGui::SetCursorScreenPos(ImVec2(rp.x + rw - btn_w - m, rp.y + (bh - btn_h) * 0.5f));
+            ImGui::PushStyleColor(ImGuiCol_Button, kAccentV);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccentHotV);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentDeepV);
+            if (ImGui::Button(tr("Restart now"), ImVec2(btn_w, btn_h))) {
+                settings_save();
+                updater_restart();
+            }
+            ImGui::PopStyleColor(3);
+#endif
+            ImGui::SetCursorScreenPos(ImVec2(rp.x, rp.y + bh + 6 * scale));
+            ImGui::Dummy(ImVec2(0, 0));
+        }
+    }
+
     // ---- the page
     for (int k = 0; k < ntabs; k++) if (tabs[k].id == show) cur = k;
     g_tab = tabs[cur].id;
     opt_focus_first(enter_page);
     ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
-    // pages that aren't option rows (Controls, Prelaunch): their first control
-    if (enter_page && (g_tab == -1 || g_tab == 8)) {
+    // Only Prelaunch (-1) isn't option rows; Controls (8) uses option rows and needs opt_focus_first!
+    if (enter_page && g_tab == -1) {
         opt_focus_first(false);
         ImGui::SetKeyboardFocusHere();
         ImGui::SetNavCursorVisible(true);
@@ -3051,13 +3244,10 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
     case 0: tab_display(); break;
     case 3: tab_graphics(); break;
     case 4: tab_performance(); break;
-    case 12: tab_overlay(); break;
     case 1: tab_audio(); break;
     case 2: tab_mods(scale); break;
     case 8: tab_about(); break;
-    case 9: tab_quit(scale); break;
-    case 10: tab_updates(scale); break;
-    case 11: tab_language(); break;
+    case 9: tab_system(scale); break;
     }
     static const char *scroll_test = getenv("ODYSSEY_MENU_SCROLL");  // test hook: page scroll, 0..1
     if (scroll_test) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(scroll_test));
@@ -3355,7 +3545,8 @@ static void draw_performance(void) {
         if (s.cpu_name && *s.cpu_name) ImGui::TextColored(dim, "%s", s.cpu_name);
     }
     if (g_settings.overlay_render) {
-        const char *up = g_settings.res_mode == RES_MATCH ? "Off" : g_settings.upscaler == UPSCALE_FSR1 ? "FSR 1" : "Bilinear";
+        const char *up = g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY ? "Native"
+                       : g_settings.upscaler == UPSCALE_FSR1 ? "FSR 1" : "Bilinear";
         const char *aa = g_settings.antialias == AA_SMAA ? "SMAA" : g_settings.antialias == AA_FXAA ? "FXAA" : "Off";
 #ifndef __APPLE__  // (temporal upscaling: Windows, and FSR 2 on Linux)
         char name[48];
@@ -3445,6 +3636,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 
     if (setup) {
         setup_draw(scale, g_menu_font, g_menu_font_big);
+        osk_draw(g_menu_font_big, scale);  // controller on-screen keyboard works on Start Screen and --configure too
         open = false;
     } else if (menu_stats_visible() && (!open || !g_settings.performance_overlay)) {
         bool advanced = g_settings.performance_overlay;
@@ -3497,7 +3689,17 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         }
     }
 
+    static float menu_anim = 0.0f;
+    static char search_buf[64] = "";
+    static bool search_focus_req = false;
+    if (!open) {
+        menu_anim = 0.0f;
+        if (search_buf[0]) { search_buf[0] = 0; opt_set_filter(""); }
+    }
     if (open) {
+        settings_capture_boot_state();
+        menu_anim = ui_damp(menu_anim, 1.0f, 18.0f);
+        float slide_y = g_settings.reduce_motion ? 0.0f : (1.0f - menu_anim) * 14.0f * scale;
         // dim the game behind the menu - all but the live picture's window onto it (last frame's place)
         bool hole = g_hole_prev_set = g_hole_set;
         memcpy(g_hole_prev, g_hole, sizeof g_hole);
@@ -3510,46 +3712,55 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             dl->AddRectFilled(ImVec2(a.x, H[1]), ImVec2(H[0], H[3]), col);
             dl->AddRectFilled(ImVec2(H[2], H[1]), ImVec2(z.x, H[3]), col);
         };
-        around(ImGui::GetBackgroundDrawList(), ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 130), 0);
-        // a window in the middle with the game around it: about 68% x 80% of the picture; on small screens (the Steam
-        // Deck's 1280 x 800) nearly all of it, so the sidebar leaves the rows room (0.4.1)
-        // (branch menu-odyssey-look, owner 2026-11-20: the whole screen, the game seen only in the live picture)
+        around(ImGui::GetBackgroundDrawList(), ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, (int)(130 * menu_anim)), 0);
         float w = io.DisplaySize.x, h = io.DisplaySize.y;
-        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(ImVec2(0, slide_y), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));  // (painted below, around the live picture)
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fmaxf(0.05f, menu_anim));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
-        // (the content out to the screen's edges: a thin margin only - owner 2026-11-21)
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * scale, 10 * scale));
         ImGui::Begin("##menu", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
         ImGui::PopStyleVar(3);
         ImGui::PopStyleColor();
         {
             ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-            // (square: the window fills the screen - rounded, the game showed in its corners; owner 2026-11-23)
-            around(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), theme_u32(kPanelV), 0);
+            around(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), theme_u32(kPanelV, 0.96f * menu_anim), 0);
         }
-        ImFont *keep_big = g_font_big;  // (the window in the menu's font; header() uses g_font_big)
+        ImFont *keep_big = g_font_big;
         g_font_big = g_menu_font_big;
         ImGui::PushFont(g_menu_font);
-        // header: the crescent and the name, a close X in the corner (B / Esc too), a hairline under them
         ImGui::PushFont(g_font_big);
         {
             float lh = ImGui::GetFontSize(), sz = lh * 1.35f;
             ImVec2 lp = ImGui::GetCursorScreenPos();
-            // (the icon's pipe, centred on the line)
-            theme_logo(ImGui::GetWindowDrawList(), ImVec2(lp.x, lp.y + lh * 0.5f - sz * 0.5f), sz, IM_COL32(59, 196, 90, 255), 0);  // (the icon's pipe green)
+            theme_logo(ImGui::GetWindowDrawList(), ImVec2(lp.x, lp.y + lh * 0.5f - sz * 0.5f), sz, IM_COL32(59, 196, 90, 255), 0);
             ImGui::Dummy(ImVec2(sz, lh));
             ImGui::SameLine(0, lh * 0.4f);
             ImGui::TextUnformatted(RT_APP_NAME);
         }
         ImGui::PopFont();
         {
-
             ImGui::SameLine(0, 14 * scale);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFontSize() * 0.45f));
             ImGui::TextDisabled("%s", APP_VERSION);
+        }
+        // Quick Settings Search pill (Ctrl+F) right next to the close button
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false)) search_focus_req = true;
+        {
+            float bx = 44 * scale;
+            float sw = fminf(280 * scale, ImGui::GetWindowWidth() * 0.24f);
+            ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bx - sw - 14 * scale);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2 * scale);
+            ImGui::SetNextItemWidth(sw);
+            if (search_focus_req) { ImGui::SetKeyboardFocusHere(); search_focus_req = false; }
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, kSidebarV);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8 * scale);
+            ImGui::InputTextWithHint("##search", tr("Search (Ctrl+F)..."), search_buf, sizeof search_buf);
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            opt_set_filter(search_buf);
         }
         {
             float bx = 44 * scale;
@@ -3562,7 +3773,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             ImU32 col = theme_u32(kTextV, hot ? 1.0f : 0.85f);
             float m = bx * 0.3f, t = (hot ? 3.0f : 2.4f) * scale * 1.5f;
             ImDrawList *dl = ImGui::GetWindowDrawList();
-            if (hot) dl->AddRect(p, ImVec2(p.x + bx, p.y + bx), kText, 4 * scale, 0, 2 * scale);  // (white outline)
+            if (hot) dl->AddRect(p, ImVec2(p.x + bx, p.y + bx), kAccent, 6 * scale, 0, 2 * scale);
             dl->AddLine(ImVec2(p.x + m, p.y + m), ImVec2(p.x + bx - m, p.y + bx - m), col, t);
             dl->AddLine(ImVec2(p.x + bx - m, p.y + m), ImVec2(p.x + m, p.y + bx - m), col, t);
             if (close) set_open(false);
@@ -3577,18 +3788,19 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         hint_bar(scale, true);
         ptbr_dialog(scale);
         quit_dialog(scale);
-        // B / Esc (not the one that ends typing: typing is from the frame before, so it's still true the frame a field
-        // lets go): in a page, back to the sidebar; on the sidebar (or with the mouse), the menu closes
         if (!any_popup && !opt_dropdown_recent() && !typing && !ui_text_busy() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
             (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
-            if (!g_sidebar_was && ImGui::GetCurrentContext()->NavCursorVisible) g_focus_tab = -100, g_focus_frames = 0;
+            if (search_buf[0]) { search_buf[0] = 0; opt_set_filter(""); }
+            else if (!g_sidebar_was && ImGui::GetCurrentContext()->NavCursorVisible) g_focus_tab = -100, g_focus_frames = 0;
             else set_open(false);
         }
         ImGui::PopFont();
         g_font_big = keep_big;
         ImGui::End();
+        ImGui::PopStyleVar();
         osk_draw(g_font_big, scale);  // (a text field activated with the controller)
     }
+    ui_toast_draw(scale);
 
     if (kbd) keyboard_draw(io, scale);
     if (note && !open) notice_draw(io, scale);  // (the menu opened over it: the notice waits behind it)

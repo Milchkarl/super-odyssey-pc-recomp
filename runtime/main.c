@@ -19,6 +19,17 @@
 
 const char *g_romfs_dir;
 
+#ifndef __APPLE__
+static void ui_exit_if_open(void) {
+    extern SDL_Window *ui_window(void);
+    extern void vk_exit_now(void);
+    SDL_Window *w = ui_window();
+    if (w) { SDL_HideWindow(w); vk_exit_now(); }
+}
+#else
+static void ui_exit_if_open(void) {}
+#endif
+
 // rtld normally passes these to nn::init::Start: run every module's init/fini arrays.
 static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
     for (uint64_t i = 0; i < size / 8; i++) {
@@ -400,6 +411,7 @@ int main(int argc, char **argv) {
     if (plat_configure_mode()) {  // (settings only: no setup, no update clean-up, no game - runtime/ui/setup.mm)
         extern void configure_run(void);
         configure_run();
+        ui_exit_if_open();
         return 0;
     }
     updater_startup();  // (after an update: the old process gone, its old files removed)
@@ -415,8 +427,8 @@ int main(int argc, char **argv) {
     // The game files: Super Mario Odyssey 1.0.0 (README). Not set up yet (first start), or no game code built for this
     // version of the app (an update): the setup page (runtime/ui/setup.mm) - the player's own files copied in, the game
     // code recompiled here. A source checkout has extracted/ and build/odyssey_game.* already.
-    if (!setup_ready(root) && !setup_run(root)) return 0;
-    if (!config_run()) return 0;  // (the configuration page: settings, then Play or Exit - runtime/ui/setup.mm)
+    if (!setup_ready(root) && !setup_run(root)) { ui_exit_if_open(); return 0; }
+    if (!config_run()) { ui_exit_if_open(); return 0; }  // (the configuration page: settings, then Play or Exit - runtime/ui/setup.mm)
     // (a source checkout: the RomFS image made from extracted/romfs first if it isn't there yet, as --build-romfs)
     {
         char dir[1100], out[1100], why[256];

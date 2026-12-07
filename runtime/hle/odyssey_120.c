@@ -46,7 +46,7 @@ void input_native_tick_begin(void);
 void input_native_tick_end(void);
 
 bool odyssey_native_120_enabled(void) {
-    if (!hooks_ok || settings_game_hz() == 60) return false;
+    if (!hooks_ok || settings_game_hz() <= 60) return false;
     extern bool odyssey_scene_cadence_warming(void);
     // 1.4.1's asynchronous scene setup expects one framework draw per gameplay
     // tick. Extra loading draws can leave the first stage draw without a valid
@@ -67,6 +67,8 @@ static bool unprepared_scene(void) {
     return known_only && hooks_ok && !__atomic_load_n(&last_draw_known, __ATOMIC_RELAXED);
 }
 int odyssey_native_hz(void) {
+    int want = settings_game_hz();
+    if (want < 60) return want;  // 30 / 40 / 45 FPS caps (#244): VI paces at cap, GameplayClock catches up 60 Hz logic
     if (!odyssey_native_120_enabled()) return 60;
     if (unprepared_scene()) return 60;
 #ifndef __APPLE__
@@ -395,6 +397,10 @@ static void layout_draw(Cpu *c) {
             if (lay == boot_layout) return;
         }
     }
+    if (g_settings.snapshot_clean && c->x[0]) {  // Clean Snapshot Mode: its frame and button guide not drawn (#243, kertel1991)
+        const char *name = *(const char **)(uintptr_t)(c->x[0] + 0x30);
+        if (name && (uintptr_t)name > 0x7000000000ull && !strncmp(name, "ControllerGuideSnapShot", 23)) return;
+    }
     static _Thread_local int depth;
     uint64_t ncb = c->x[2] ? *(uint64_t *)(uintptr_t)(c->x[2] + 0xb8) : 0;
     static int lg = -1;
@@ -563,11 +569,18 @@ static void framework_calc(Cpu *c) {
     // Repeat complete fixed updates, never a larger physics timestep. Keep
     // loading, non-stage scenes and the host settings menu on stock timing.
     extern bool odyssey_scene_cadence_warming(void);
-    bool active = recover_60 && settings_game_hz() == 60 && stage_draw_ns && now-stage_draw_ns<100000000ull &&
+    int cap_hz = settings_game_hz();
+    bool low_cap = cap_hz < 60;
+    bool active = (low_cap || (recover_60 && cap_hz == 60)) && stage_draw_ns && now - stage_draw_ns < 200000000ull &&
                   !menu_is_open() && !odyssey_scene_cadence_warming();
-    unsigned steps=gameplay_clock_steps(&recovery_clock,now,active);
-    uint64_t framework=c->x[0];
-    for (unsigned i=0;i<steps;i++) { c->x[0]=framework; original_framework_calc(c); }
+    unsigned steps = gameplay_clock_steps(&recovery_clock, now, active);
+    uint64_t framework = c->x[0];
+    for (unsigned i = 0; i < steps; i++) {
+        c->x[0] = framework;
+        if (steps > 1 && i == 0) input_native_tick_begin();
+        original_framework_calc(c);
+        if (steps > 1 && i == 0) input_native_tick_end();
+    }
 }
 
 static void controller_calc(Cpu *c) {
@@ -786,6 +799,24 @@ typedef struct {
 } SzsCtx;
 _Static_assert(sizeof(SzsCtx) == 0x20 && offsetof(SzsCtx, step) == 0x14 && offsetof(SzsCtx, lzOffset) == 0x18 &&
                offsetof(SzsCtx, headerSize) == 0x1a, "sead::SZSDecompressor::DecompContext");
+static inline void szs_copy_bytes(uint8_t *d, uint32_t off, uint32_t n) {
+    if (off >= n) {
+        memcpy(d, d - off, n);
+    } else if (off == 1) {
+        memset(d, d[-1], n);
+    } else if (off >= 8) {
+        while (n >= 8) {
+            uint64_t tmp;
+            memcpy(&tmp, d - off, 8);
+            memcpy(d, &tmp, 8);
+            d += 8;
+            n -= 8;
+        }
+        while (n--) { *d = *(d - off); d++; }
+    } else {
+        do { *d = *(d - off); d++; } while (--n != 0);
+    }
+}
 static bool szs_copy(SzsCtx *cx, uint32_t n) {  // (DecompContext::doCopy)
     if ((uint32_t)cx->destCount < n) {
         if (cx->forceDestCount == 0) return false;
@@ -793,7 +824,7 @@ static bool szs_copy(SzsCtx *cx, uint32_t n) {  // (DecompContext::doCopy)
     }
     cx->destCount -= (int32_t)n;
     uint8_t *d = (uint8_t *)(uintptr_t)cx->destp;
-    do { *d = *(d - cx->lzOffset); d++; } while (--n != 0);
+    if (n) { szs_copy_bytes(d, cx->lzOffset, n); d += n; }
     cx->destp = (uint64_t)(uintptr_t)d;
     cx->step = 0;
     return true;
@@ -824,37 +855,94 @@ static int32_t szs_stream(SzsCtx *cx, const uint8_t *src, uint32_t n) {  // (str
         src += len;
         if (n == 0) return cx->headerSize == 0 ? cx->destCount : -1;
     }
-    while (cx->destCount > 0) {
-        if (cx->step == 2) {
-            if (!szs_copy(cx, (uint32_t)*src + 0x12)) return -2;
-        } else if (cx->step == 1) {
-            cx->lzOffset = (uint16_t)((((cx->packHigh << 8) & 0xf00) | *src) + 1);
-            uint32_t k = cx->packHigh >> 4;
+    uint8_t *d = (uint8_t *)(uintptr_t)cx->destp;
+    int32_t dc = cx->destCount;
+    int32_t fdc = cx->forceDestCount;
+    uint8_t mask = cx->flagMask, flags = cx->flags, ph = cx->packHigh;
+    int32_t step = cx->step;
+    uint16_t lzoff = cx->lzOffset;
+    const uint8_t *src_end = src + n;
+
+    // Fast path: process full 8-flag Yaz0 groups in registers while plenty of input & output remain
+    // (8 groups * max 273 bytes = 2184 bytes output, max 1 + 8*3 = 25 bytes input).
+    // Keep flags/ph/lzoff updated so SzsCtx matches sead::SZSDecompressor bit-for-bit on chunk boundaries.
+    while (step == 0 && mask == 0 && dc >= 2184 && (size_t)(src_end - src) >= 26) {
+        uint8_t f = *src++;
+        flags = f;
+        if (f == 0xFF) {
+            memcpy(d, src, 8);
+            d += 8; src += 8; dc -= 8;
+            continue;
+        }
+        for (int b = 0; b < 8; b++, f <<= 1) {
+            if (f & 0x80) {
+                *d++ = *src++;
+                dc--;
+            } else {
+                uint8_t b0 = *src++, b1 = *src++;
+                ph = b0;
+                uint32_t off = (uint32_t)(((b0 & 0x0F) << 8) | b1) + 1;
+                lzoff = (uint16_t)off;
+                uint32_t k = b0 >> 4;
+                uint32_t len = k ? (k + 2) : ((uint32_t)(*src++) + 0x12);
+                szs_copy_bytes(d, off, len);
+                d += len;
+                dc -= (int32_t)len;
+            }
+        }
+    }
+
+    n = (uint32_t)(src_end - src);
+    while (dc > 0 && n > 0) {
+        if (step == 2) {
+            uint32_t len = (uint32_t)*src + 0x12;
+            if ((uint32_t)dc < len) {
+                if (fdc == 0) { cx->destp = (uint64_t)(uintptr_t)d; cx->destCount = dc; cx->flagMask = mask; cx->flags = flags; cx->packHigh = ph; cx->step = step; cx->lzOffset = lzoff; return -2; }
+                len = (uint32_t)dc & 0xFFFF;
+            }
+            dc -= (int32_t)len;
+            if (len) { szs_copy_bytes(d, lzoff, len); d += len; }
+            step = 0;
+        } else if (step == 1) {
+            lzoff = (uint16_t)((((ph << 8) & 0xf00) | *src) + 1);
+            uint32_t k = ph >> 4;
             if (k != 0) {
-                if (!szs_copy(cx, k + 2)) return -2;
-            } else cx->step = 2;
+                uint32_t len = k + 2;
+                if ((uint32_t)dc < len) {
+                    if (fdc == 0) { cx->destp = (uint64_t)(uintptr_t)d; cx->destCount = dc; cx->flagMask = mask; cx->flags = flags; cx->packHigh = ph; cx->step = step; cx->lzOffset = lzoff; return -2; }
+                    len = (uint32_t)dc & 0xFFFF;
+                }
+                dc -= (int32_t)len;
+                if (len) { szs_copy_bytes(d, lzoff, len); d += len; }
+                step = 0;
+            } else step = 2;
         } else {
-            if (cx->flagMask == 0) {
-                cx->flags = *src++;
-                cx->flagMask = 0x80;
+            if (mask == 0) {
+                flags = *src++;
+                mask = 0x80;
                 if (--n == 0) break;
             }
-            if ((cx->flags & cx->flagMask) == 0) {
-                cx->packHigh = *src;
-                cx->step = 1;
+            if ((flags & mask) == 0) {
+                ph = *src;
+                step = 1;
             } else {
-                uint8_t *d = (uint8_t *)(uintptr_t)cx->destp;
-                *d = *src;
-                cx->destp++;
-                cx->destCount -= 1;
+                *d++ = *src;
+                dc -= 1;
             }
-            cx->flagMask >>= 1;
+            mask >>= 1;
         }
         if (--n == 0) break;
         src++;
     }
-    if (cx->destCount == 0 && cx->forceDestCount == 0 && 0x20 < n) return -1;
-    return cx->destCount;
+    cx->destp = (uint64_t)(uintptr_t)d;
+    cx->destCount = dc;
+    cx->flagMask = mask;
+    cx->flags = flags;
+    cx->packHigh = ph;
+    cx->step = step;
+    cx->lzOffset = lzoff;
+    if (dc == 0 && fdc == 0 && 0x20 < n) return -1;
+    return dc;
 }
 // sead::ParallelSZSDecompressor::DecompThread::calc_(long) natively - the decoder threads' work (virtual: hooked; the
 // streamDecomp it calls directly is not), 1.0.0 0xb628b4 / 1.4.1 0x97e420, the same 30 instructions in both

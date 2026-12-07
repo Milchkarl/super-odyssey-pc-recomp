@@ -1,34 +1,39 @@
-// Super Odyssey PC Recomp's look (runtime/ui): one palette for the start page, the menu, its option rows, the Controls
-// page, the on-screen keyboard. Since 0.4.1 (owner 2026-11-17: "same black and red, just more modern and easy to use"):
-// solid charcoal panels and surfaces, white text with a calm grey for the secondary, and red as the colour of action -
-// the primary button filled red, the selected row and sidebar entry tinted red with a red bar on their left.
+// Super Odyssey PC Recomp's look (runtime/ui): unified obsidian + Mario Red + Coin Gold palette
+// across the start page, in-game settings menu, option rows, controls page, and on-screen keyboard.
 // (The icon keeps its pipe green: tools/make_icon.py.)
 #pragma once
 #include "imgui.h"
 
 #define THEME_RGB(r, g, b, a) ImVec4((r) / 255.0f, (g) / 255.0f, (b) / 255.0f, (a))
-// the palette
-// (experiment, branch menu-odyssey-look: the game's own HUD colours - a deep navy for panels, Mario's red for the
-// values and the primary button, the coins' gold for the cursor - in the layout of the settings menus the owner likes:
-// tabs along the top, rows with a filled value box, the picture and the description on the right)
-static const ImVec4 kPanelV = THEME_RGB(0, 0, 0, 1);              // pitch black (owner 2026-11-20)          // the menu window, the start page's card
-static const ImVec4 kSidebarV = THEME_RGB(20, 20, 23, 1);           // the tab bar, the description card, info boxes
-static const ImVec4 kSurfaceV = THEME_RGB(31, 31, 35, 1);           // fields, buttons, rows
-static const ImVec4 kSurfaceHoverV = THEME_RGB(46, 46, 52, 1);     // ... under the mouse / the cursor
-static const ImVec4 kAccentV = THEME_RGB(104, 104, 112, 0.95f);   // (owner 2026-11-23: black / grey / white - was Mario red)           // Mario red: value boxes, the primary button
-static const ImVec4 kAccentRestV = THEME_RGB(80, 80, 88, 0.8f);       // value boxes of the rows the cursor isn't on
-static const ImVec4 kBoxV = THEME_RGB(44, 44, 50, 1);              // value boxes: a lighter charcoal than the rows
-static const ImVec4 kBoxHotV = THEME_RGB(58, 58, 66, 1);           // ... on the row the cursor is on
-static const ImVec4 kAccentHotV = THEME_RGB(128, 128, 136, 0.95f);       // ... the selected row's / under the mouse
-static const ImVec4 kAccentTintV = THEME_RGB(255, 255, 255, 0.10f);    // the selected tab
-static const ImVec4 kAccentDeepV = THEME_RGB(60, 60, 66, 1);        // pressed; a value box's inactive half
-static const ImVec4 kAccentSoftV = THEME_RGB(255, 255, 255, 1);     // a value that isn't the default (white)
-static const ImVec4 kGoldV = THEME_RGB(228, 0, 25, 1);            // the cursor's outline: Mario red (owner 2026-11-23; was coin gold)            // coin gold: the cursor's outline, the selected tab
-static const ImVec4 kTextV = THEME_RGB(255, 255, 255, 1);
-static const ImVec4 kTextDimV = THEME_RGB(172, 172, 180, 1);        // secondary text, tabs not shown
-static const ImVec4 kTextOffV = THEME_RGB(96, 96, 104, 1);         // greyed out
-static const ImVec4 kLineV = THEME_RGB(255, 255, 255, 0.10f);       // separators
-static const ImVec4 kWarnV = THEME_RGB(224, 154, 43, 1);            // a conflict (one key bound twice)
+
+// Obsidian charcoal surfaces with subtle elevation hierarchy
+static const ImVec4 kPanelV        = THEME_RGB(11, 12, 16, 1.0f);     // main menu canvas & start card
+static const ImVec4 kSidebarV      = THEME_RGB(20, 22, 29, 1.0f);     // tab bar, description card, info boxes
+static const ImVec4 kSurfaceV      = THEME_RGB(28, 30, 39, 1.0f);     // option rows, secondary buttons
+static const ImVec4 kSurfaceHoverV = THEME_RGB(40, 44, 56, 1.0f);     // hovered / focused row band
+static const ImVec4 kBoxV          = THEME_RGB(37, 40, 52, 1.0f);     // value control pill
+static const ImVec4 kBoxHotV       = THEME_RGB(52, 56, 72, 1.0f);     // hovered / focused value pill
+
+// Authentic Mario Red primary accent (CTAs, active highlights, sliders, progress)
+static const ImVec4 kAccentV       = THEME_RGB(228, 0, 25, 1.0f);     // Mario Red primary CTA
+static const ImVec4 kAccentHotV    = THEME_RGB(255, 31, 56, 1.0f);    // Mario Red hover
+static const ImVec4 kAccentDeepV   = THEME_RGB(168, 0, 18, 1.0f);     // Mario Red pressed
+static const ImVec4 kAccentRestV   = THEME_RGB(185, 24, 42, 0.85f);   // muted crimson
+static const ImVec4 kAccentTintV   = THEME_RGB(228, 0, 25, 0.16f);    // subtle crimson tint
+static const ImVec4 kAccentSoftV   = THEME_RGB(255, 226, 138, 1.0f);  // soft gold text for non-default bindings
+
+// Focus outline (Mario Red) & Coin Gold (badges, non-default markers, accents)
+static const ImVec4 kGoldV         = THEME_RGB(228, 0, 25, 1.0f);     // focus ring, active underline, slider fill
+static const ImVec4 kCoinV         = THEME_RGB(245, 197, 66, 1.0f);   // Odyssey Coin Gold: badges & modified marks
+static const ImVec4 kRestartBgV    = THEME_RGB(224, 154, 43, 0.16f);  // amber restart banner fill
+
+// Typography & hairlines
+static const ImVec4 kTextV         = THEME_RGB(246, 247, 250, 1.0f);
+static const ImVec4 kTextDimV      = THEME_RGB(168, 173, 186, 1.0f);  // secondary text, inactive tabs
+static const ImVec4 kTextOffV      = THEME_RGB(98, 102, 114, 1.0f);   // greyed-out controls
+static const ImVec4 kLineV         = THEME_RGB(255, 255, 255, 0.10f); // separators
+static const ImVec4 kRimV          = THEME_RGB(255, 255, 255, 0.09f); // 1px elevated card rim highlight
+static const ImVec4 kWarnV         = THEME_RGB(235, 168, 52, 1.0f);   // warnings, conflicts, restart notice
 
 static inline ImU32 theme_u32(ImVec4 c, float alpha = -1) {
     if (alpha >= 0) c.w = alpha;
@@ -40,6 +45,8 @@ static inline ImU32 theme_u32(ImVec4 c, float alpha = -1) {
 #define kTextDim theme_u32(kTextDimV)
 #define kTextOff theme_u32(kTextOffV)
 #define kGold theme_u32(kGoldV)
+#define kCoin theme_u32(kCoinV)
+#define kRim theme_u32(kRimV)
 
 // The icon's pipe (tools/make_icon.py) in a square of `size` at p: a green pipe with its wider lip, a light stripe and
 // a dark shade, and a small gold star above it. bg: the colour behind it (unused, kept for the callers).

@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -70,6 +73,7 @@ Settings g_settings = {
     .antialias = AA_OFF,  // (owner 2026-11-20: the defaults for everyone - Off)
     .rumble = true,
     .rumble_strength = 100,
+    .renhdrum = true,
     .motion = true,
     .motion_shake_pad = -1,
     .motion_shake_key = 514,  // (BIND_MOUSE_MIDDLE: the middle mouse button - nothing else uses it by default)
@@ -107,7 +111,7 @@ Settings g_settings = {
     .frame_rate = FPS_60,
     .shader_preload = false,  // (it costs a lot of memory: nvn/vulkan/exec.c preload_room)
     // (Faster kingdom arrival off by default since 2026-11-20 - owner; its four parts stay on, used once it is turned on)
-    .fast_arrival = false, .arrival_mip_views = true, .arrival_barriers = true, .arrival_precreate = true, .arrival_submit = true,
+    .fast_arrival = true, .arrival_mip_views = true, .arrival_barriers = true, .arrival_precreate = true, .arrival_submit = true,
     .early_fences = 1,   // (on: nvn/objects.c nvnSyncWait; owner 2026-11-16: the speed-ups on by default, every platform)
     .record_thread = 0,  // (Off for everyone - owner 2026-11-20; -1 Auto: on with an NVIDIA GPU, nvn/vulkan/exec.c dq_enabled)
     // (the Switch's controllers apply their own; 0 let a worn stick drift the map pointer, #22, #37, #106. 5% as Switch
@@ -121,6 +125,7 @@ Settings g_settings = {
     .warmup = WARMUP_AUTO,  // (Long - every recorded pipeline ready before play - where the PC has the memory for it)
     .check_updates = true,
     .config_at_start = true,
+    .menu_guide_button = true,
 };
 
 volatile bool g_app_unfocused;
@@ -136,6 +141,8 @@ static void settings_steam_deck(void) {
     g_settings.res_mode = RES_DISPLAY;
     g_settings.aspect = ASPECT_FILL;
     g_settings.hud_edges = 1;
+    // Steam button opens the SteamOS overlay on top of the game; keep it from toggling our settings menu behind it (#251).
+    g_settings.menu_guide_button = false;
 }
 
 // A low-end PC's first start (owner 2026-12-04): the open crash and slowness reports come from integrated graphics
@@ -191,33 +198,33 @@ static void settings_low_end(bool note) {
     LOG("[settings] low-end PC (%s): %s\n", pc, what);
 #endif
 }
+static int g_game_dynres_latched = -1;
 bool settings_game_dynres(void) {
-    static int v = -1;
-    if (v < 0) {
+    if (g_game_dynres_latched < 0) {
         const char *e = getenv("ODYSSEY_GAME_DYNRES");
-        v = e && *e ? atoi(e) != 0 : g_settings.game_dynres;
+        g_game_dynres_latched = e && *e ? atoi(e) != 0 : g_settings.game_dynres;
     }
-    return v;
+    return g_game_dynres_latched != 0;
 }
 // Online multiplayer (SMOO-Plus): the console's network - the setting, or ODYSSEY_ONLINE=0 / 1 for one run (read once).
 // Vanilla is off: nn::nifm says the network is unavailable, so the game's online features carry on offline
 // (hle/nifm.c). bsd:u, bsd:s and sfdnsres are the socket and resolver services themselves and serve whatever the game asks
 // them for, as on the console. It is also what lets a known code mod run (runtime/mods.c: MOD_CODE_NEEDS_ONLINE).
+static int g_online_latched = -1;
 bool settings_online(void) {
-    static int v = -1;
-    if (v < 0) {
+    if (g_online_latched < 0) {
         const char *e = getenv("ODYSSEY_ONLINE");
-        v = e && *e ? atoi(e) != 0 : g_settings.online;
+        g_online_latched = e && *e ? atoi(e) != 0 : g_settings.online;
     }
-    return v;
+    return g_online_latched != 0;
 }
+static int g_handheld_latched = -1;
 bool settings_handheld(void) {
-    static int h = -1;
-    if (h < 0) {
+    if (g_handheld_latched < 0) {
         const char *e = getenv("ODYSSEY_HANDHELD");
-        h = e && *e ? atoi(e) != 0 : g_settings.console_mode == CONSOLE_HANDHELD;
+        g_handheld_latched = e && *e ? atoi(e) != 0 : g_settings.console_mode == CONSOLE_HANDHELD;
     }
-    return h;
+    return g_handheld_latched != 0;
 }
 // Cut: the first k bytes of s, a character whole at the end and nothing after it (its UTF-8 sequence: a lead byte and
 // its continuation bytes), k <= cap. Copies them to out (cap + 1 bytes) and returns k.
@@ -312,33 +319,114 @@ int settings_aniso_at_start(void) {
     return g_aniso_start;
 }
 
+static bool g_boot_captured;
+static Settings g_boot_settings;
+
+void settings_reset_latched(void) {
+    g_aniso_start = -1;
+    g_game_dynres_latched = -1;
+    g_online_latched = -1;
+    g_handheld_latched = -1;
+    g_player_name_read = false;
+    g_boot_captured = false;
+}
+
+void settings_capture_boot_state(void) {
+    if (g_boot_captured) return;
+    g_boot_settings = g_settings;
+    g_boot_captured = true;
+}
+
+int settings_texture_detail_at_start(void) {
+    if (!g_boot_captured) return g_settings.texture_detail;
+    return g_boot_settings.texture_detail;
+}
+
+int settings_record_thread_at_start(void) {
+    if (!g_boot_captured) return g_settings.record_thread;
+    return g_boot_settings.record_thread;
+}
+
+int settings_pending_restarts(char *summary, size_t cap) {
+    if (summary && cap) summary[0] = 0;
+    if (!g_boot_captured) return 0;
+    int count = 0;
+    size_t pos = 0;
+    const Settings *b = &g_boot_settings;
+    const Settings *c = &g_settings;
+#define CHECK_PEND(cond, label) do { \
+        if (cond) { \
+            count++; \
+            if (summary && cap && pos + 2 < cap) \
+                pos += (size_t)snprintf(summary + pos, cap - pos, "%s%s", pos ? ", " : "", label); \
+        } \
+    } while (0)
+    CHECK_PEND(strcmp(b->gpu, c->gpu) != 0, "Graphics card");
+    CHECK_PEND(b->aniso != c->aniso, "Anisotropic filtering");
+    CHECK_PEND(b->texture_detail != c->texture_detail, "Texture detail");
+    CHECK_PEND(b->console_mode != c->console_mode, "Console mode");
+    CHECK_PEND(b->game_dynres != c->game_dynres, "Dynamic resolution");
+    CHECK_PEND(b->memory != c->memory, "Memory use");
+    CHECK_PEND(b->low_gpu_memory != c->low_gpu_memory, "Low GPU memory mode");
+    CHECK_PEND(b->record_thread != c->record_thread, "Multithreaded rendering");
+    CHECK_PEND(b->low_latency != c->low_latency, "Low latency");
+    CHECK_PEND((b->frame_gen == FG_DLSS) != (c->frame_gen == FG_DLSS), "DLSS frame generation");
+    CHECK_PEND(b->audio_output != c->audio_output, "Audio output");
+    CHECK_PEND(b->language != c->language, "Language");
+    CHECK_PEND(b->menu_language != c->menu_language, "Menu language");
+    CHECK_PEND(b->online != c->online, "Online multiplayer");
+    CHECK_PEND(strcmp(b->player_name, c->player_name) != 0, "Player name");
+    CHECK_PEND(b->amiibo != c->amiibo, "amiibo");
+    CHECK_PEND(b->skip_intro != c->skip_intro, "Skip start-up screen");
+    CHECK_PEND(b->switch2 != c->switch2, "Switch 2 controllers");
+    CHECK_PEND(b->warmup != c->warmup, "Warm-up at start");
+#undef CHECK_PEND
+    return count;
+}
+
 // The game's own text languages: its RomFS carries these per region (regionUS/USen|USes|USfr, regionEU/EUen|EUes|...,
 // regionJP/JPja, regionKR/KRkr, regionTW/TWch, regionCN/CNch), and the game picks one from the system language it
 // reads back (runtime/services/am.c), exactly as it does on the console. Codes as the Switch reports them.
 const char *const g_language_codes[N_LANGUAGES] = {"auto", "ja", "en-US", "es", "fr", "de", "it", "nl", "ru", "ko",
-                                                   "zh-CN", "zh-TW", "pt-BR"};
+                                                   "zh-CN", "zh-TW", "pt-BR", "es-419"};
 const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English", "Spanish", "French", "German",
                                                    "Italian", "Dutch", "Russian", "Korean", "Chinese (Simplified)",
-                                                   "Chinese (Traditional)", "Portugu\xc3\xaas (Brasil)"};
+                                                   "Chinese (Traditional)", "Portugu\xc3\xaas (Brasil)",
+                                                   "Spanish (Latin America)"};
 
-// LANG_AUTO: the host's own language (LANG=es_ES.UTF-8 -> es), en-US when it is none of the game's. Linux only:
-// macOS / Windows apps get no locale variables from the system, so Auto is English there (pick one in settings).
+// LANG_AUTO: the host's own language (LANG=es_ES.UTF-8 -> es, es-MX -> es-419), en-US when it is none of the game's.
 static const char *host_language(void) {
-#ifndef __linux__
-    return "en-US";
-#endif
-    const char *e = getenv("LC_ALL");
+    char loc_buf[32] = "";
+    const char *e = NULL;
+#ifdef _WIN32
+    WCHAR wloc[LOCALE_NAME_MAX_LENGTH];
+    if (GetUserDefaultLocaleName(wloc, LOCALE_NAME_MAX_LENGTH) > 0) {
+        size_t i = 0;
+        for (; wloc[i] && i < sizeof loc_buf - 1; i++) loc_buf[i] = wloc[i] < 128 ? (char)wloc[i] : 0;
+        loc_buf[i] = 0;
+        e = loc_buf;
+    }
+#elif defined(__linux__)
+    e = getenv("LC_ALL");
     if (!e || !*e) e = getenv("LC_MESSAGES");
     if (!e || !*e) e = getenv("LANG");
+#endif
     if (!e || !*e || !strcmp(e, "C") || !strcmp(e, "POSIX")) return "en-US";
-    char l[8] = {0};
+    char l[8] = {0}, r[8] = {0};
     size_t n = 0;
-    for (const char *p = e; *p && *p != '.' && *p != '@' && *p != '_' && n < sizeof l - 1; p++) l[n++] = *p;
+    for (const char *p = e; *p && *p != '.' && *p != '@' && *p != '_' && *p != '-' && n < sizeof l - 1; p++)
+        l[n++] = (char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
+    if (e[n] == '_' || e[n] == '-') {
+        size_t m = 0;
+        for (const char *p = e + n + 1; *p && *p != '.' && *p != '@' && *p != '_' && *p != '-' && m < sizeof r - 1; p++)
+            r[m++] = (char)(*p >= 'a' && *p <= 'z' ? *p - 32 : *p);
+    }
+    if (!strcmp(l, "es")) return (!r[0] || !strcmp(r, "ES")) ? "es" : "es-419";
+    if (!strcmp(l, "zh")) return (!strcmp(r, "TW") || !strcmp(r, "HK") || !strcmp(r, "MO") || !strcmp(r, "HANT")) ? "zh-TW" : "zh-CN";
     static const struct { const char *loc, *code; } map[] = {{"ja", "ja"}, {"ko", "ko"}, {"ru", "ru"}, {"nl", "nl"},
-                                                             {"de", "de"}, {"it", "it"}, {"fr", "fr"}, {"es", "es"}};
+                                                             {"de", "de"}, {"it", "it"}, {"fr", "fr"}};
     for (size_t i = 0; i < sizeof map / sizeof *map; i++)
         if (!strcmp(l, map[i].loc)) return map[i].code;
-    if (!strcmp(l, "zh")) return e[n] == '_' && e[n + 1] == 'T' ? "zh-TW" : "zh-CN";  // (TW / HK: traditional)
     return "en-US";
 }
 
@@ -445,6 +533,7 @@ void settings_load(void) {
         else if (!strcmp(key, "overlay_position")) g_settings.overlay_position = atoi(val) != 0;
         else if (!strcmp(key, "vibration")) g_settings.rumble = atoi(val) != 0;
         else if (!strcmp(key, "vibration_strength")) { int v = atoi(val); g_settings.rumble_strength = v >= 25 && v <= 100 ? v : 100; }
+        else if (!strcmp(key, "renhdrum")) g_settings.renhdrum = atoi(val) != 0;
         else if (!strcmp(key, "switch2")) { int v = atoi(val); g_settings.switch2 = v >= 0 && v <= 2 ? v : 0; }
         else if (!strcmp(key, "motion")) g_settings.motion = atoi(val) != 0;
         else if (!strcmp(key, "motion_invert_x")) g_settings.motion_invert_x = atoi(val) != 0;
@@ -503,6 +592,7 @@ void settings_load(void) {
         else if (!strcmp(key, "frame_generation")) g_settings.frame_gen = atoi(val) ? FG_FSR : FG_OFF;  // (0.2.12 dev)
         else if (!strcmp(key, "frame_gen")) g_settings.frame_gen = !strcmp(val, "fsr") ? FG_FSR : !strcmp(val, "dlss") ? FG_DLSS : FG_OFF;
         else if (!strcmp(key, "hud_position")) g_settings.hud_edges = strcmp(val, "centered") != 0;
+        else if (!strcmp(key, "snapshot_ui")) g_settings.snapshot_clean = !strcmp(val, "hidden");
         else if (!strcmp(key, "narrow_view")) g_settings.narrow_full = !strcmp(val, "full");
         else if (!strcmp(key, "low_latency")) { int v = atoi(val); g_settings.low_latency = v >= 0 && v <= 2 ? v : 0; }
         else if (!strcmp(key, "fsr3_mode")) g_settings.fsr3_mode = named_option(val, fsr3_modes, DLSS_MODE_COUNT);
@@ -614,6 +704,8 @@ void settings_load(void) {
         else if (!strcmp(key, "online")) g_settings.online = atoi(val) != 0;
         else if (!strcmp(key, "check_updates")) g_settings.check_updates = atoi(val) != 0;
         else if (!strcmp(key, "config_at_start")) g_settings.config_at_start = atoi(val) != 0;
+        else if (!strcmp(key, "reduce_motion")) g_settings.reduce_motion = atoi(val) != 0;
+        else if (!strcmp(key, "menu_guide_button")) g_settings.menu_guide_button = atoi(val) != 0;
         else if (!strcmp(key, "mouse_camera")) g_settings.mouse_camera = atoi(val) != 0;
         else if (!strcmp(key, "mouse_menus")) g_settings.mouse_menus = atoi(val) != 0;
         else if (!strcmp(key, "mouse_sensitivity")) {
@@ -692,6 +784,7 @@ void settings_save(void) {
             g_settings.overlay_render, g_settings.overlay_position);
     fprintf(f, "vibration = %d\n", g_settings.rumble);
     fprintf(f, "vibration_strength = %d\n", g_settings.rumble_strength);
+    fprintf(f, "renhdrum = %d\n", g_settings.renhdrum);
     fprintf(f, "switch2 = %d\n", g_settings.switch2);
     fprintf(f, "motion = %d\n", g_settings.motion);
     fprintf(f, "motion_invert_x = %d\n", g_settings.motion_invert_x);
@@ -733,6 +826,7 @@ void settings_save(void) {
     fprintf(f, "frame_gen = %s\n", g_settings.frame_gen == FG_FSR ? "fsr" : g_settings.frame_gen == FG_DLSS ? "dlss" : "off");
     fprintf(f, "low_latency = %d\n", g_settings.low_latency);
     fprintf(f, "hud_position = %s\n", g_settings.hud_edges ? "edges" : "centered");
+    fprintf(f, "snapshot_ui = %s\n", g_settings.snapshot_clean ? "hidden" : "shown");
     fprintf(f, "narrow_view = %s\n", g_settings.narrow_full ? "full" : "cropped");
     fprintf(f, "temporal_backend = %s\n", temporal_backends[g_settings.temporal_backend]);
     fprintf(f, "fsr3_mode = %s\n", fsr3_modes[g_settings.fsr3_mode]);
@@ -798,6 +892,8 @@ void settings_save(void) {
     fprintf(f, "online = %d\n", g_settings.online);
     fprintf(f, "check_updates = %d\n", g_settings.check_updates);
     fprintf(f, "config_at_start = %d\n", g_settings.config_at_start);
+    fprintf(f, "reduce_motion = %d\n", g_settings.reduce_motion);
+    fprintf(f, "menu_guide_button = %d\n", g_settings.menu_guide_button);
     fprintf(f, "mouse_camera = %d\n", g_settings.mouse_camera);
     fprintf(f, "mouse_menus = %d\n", g_settings.mouse_menus);
     fprintf(f, "mouse_sensitivity = %d\n", g_settings.mouse_sensitivity);
@@ -852,12 +948,12 @@ volatile int g_display_hz;
 // alternates 2 and 3 refreshes (p99 19 ms); 72: 2 refreshes each (p99 16 ms, 0-2 held per 10 s); 144: busy stretches
 // at ~113 FPS (235 held per 10 s).
 int settings_fps_hz(int frame_rate) {
-    static const int hz[FPS_AUTO] = {60, 90, 120, 72, 100, 144, 165, 180, 240, 80};
+    static const int hz[FPS_AUTO] = {60, 90, 120, 72, 100, 144, 165, 180, 240, 80, 30, 40, 45};
     if (frame_rate == FPS_AUTO) {
         int d = g_display_hz, best = 0;
         for (int i = 0; i < FPS_AUTO; i++)
-            if (d > 0 && hz[i] <= 120 && d % hz[i] == 0 && hz[i] > best) best = hz[i];
-        for (int i = 0; !best && i < FPS_AUTO; i++) if (hz[i] == d) best = d;
+            if (d > 0 && hz[i] >= 60 && hz[i] <= 120 && d % hz[i] == 0 && hz[i] > best) best = hz[i];
+        for (int i = 0; !best && i < FPS_AUTO; i++) if (hz[i] >= 60 && hz[i] == d) best = d;
         return best ? best : 60;
     }
     return frame_rate >= 0 && frame_rate < FPS_AUTO ? hz[frame_rate] : 60;
@@ -904,8 +1000,10 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     }
     Settings keep = g_settings;
     g_settings = g_first_start;
+    memcpy(g_settings.gpu, keep.gpu, sizeof keep.gpu);  // (before settings_low_end so hybrid laptops probe the chosen GPU)
     if (plat_is_steam_deck()) settings_steam_deck();
     settings_low_end(false);  // (a low-end PC's first-start choices again)
+    g_settings.low_gpu_memory = false;  // (Restore defaults: don't silently enable Low GPU memory mode)
     g_settings.deband = false;
     g_settings.skip_intro = false;
     g_settings.early_fences = 0;
@@ -916,14 +1014,14 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     KEEP(spin_pad); KEEP(spin_key); KEEP(shot_pad); KEEP(shot_key); KEEP(amiibo); KEEP(first_person_mario);
     KEEP(up_pad); KEEP(up_key); KEEP(down_pad); KEEP(down_key); KEEP(controller_style);
     KEEP(walk_pad); KEEP(walk_key); KEEP(walk_mode); KEEP(walk_speed);
-    KEEP(mouse_no_recenter); KEEP(mouse_smoothing); KEEP(rumble); KEEP(rumble_strength); KEEP(switch2);
+    KEEP(mouse_no_recenter); KEEP(mouse_smoothing); KEEP(rumble); KEEP(rumble_strength); KEEP(renhdrum); KEEP(switch2);
     KEEP(stick_deadzone_l); KEEP(stick_deadzone_r); KEEP(stick_range_l); KEEP(stick_range_r); KEEP(motion_gyro_sens);
     KEEP(shake_homing); KEEP(dsu); KEEP(dsu_port); KEEP(dsu_slot);
     memcpy(g_settings.dsu_host, keep.dsu_host, sizeof keep.dsu_host);
     KEEP(motion_shake_threshold); KEEP(mouse_camera); KEEP(mouse_menus); KEEP(mouse_sensitivity);
     KEEP(mouse_sensitivity_y); KEEP(mouse_invert_x); KEEP(mouse_invert_y); KEEP(stick_camera_x); KEEP(stick_camera_y);
     KEEP(stick_camera_invert_x); KEEP(stick_camera_invert_y); KEEP(prompts); KEEP(language); KEEP(menu_language);
-    KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(check_updates); KEEP(discord_presence);
+    KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(menu_guide_button); KEEP(check_updates); KEEP(discord_presence);
     KEEP(online);
 #undef KEEP
     memcpy(g_settings.gpu, keep.gpu, sizeof keep.gpu);

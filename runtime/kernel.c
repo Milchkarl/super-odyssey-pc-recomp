@@ -1,5 +1,9 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <errno.h>  // (a platform call's reason, in the svc 0x74/0x75 errors)
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -73,9 +77,14 @@ static KThread *g_syncwaiters;
 static void wake(KThread *t) { pthread_cond_signal(&t->cond); }
 
 void kernel_signal(KObject *o) {
-    // caller holds g_klock
+    // caller holds g_klock: wake only threads actually waiting on `o` (avoids 440 Hz global thundering herd)
     o->signaled = true;
-    for (KThread *t = g_syncwaiters; t; t = t->snext) wake(t);
+    for (KThread *t = g_syncwaiters; t; t = t->snext) {
+        if (t->sync_n > 16) { wake(t); continue; }
+        for (int i = 0; i < t->sync_n; i++) {
+            if (t->sync_objs[i] == o) { wake(t); break; }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ time
@@ -117,36 +126,44 @@ static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
 typedef struct { uint64_t addr, size; uint32_t type, perm; } Region;
 static Region regions[1024];
 static int nregions;
+static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t heap_size;
 static uint64_t tls_next = TLS_BASE;
 uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE set by SetHeapSize
 // Writable guest data regions (heap, mapped/physical memory, module .data): for debug/runtime memory scans.
 int kernel_data_regions(uint64_t *addr, uint64_t *size, int max) {
     int n = 0;
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions && n < max; i++)
         if ((regions[i].perm & 2) && regions[i].type != 0xB && regions[i].type != 0xC) {
             addr[n] = regions[i].addr; size[n] = regions[i].size; n++;
         }
+    pthread_mutex_unlock(&g_reg_lock);
     return n;
 }
 
 static void region_insert(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm, bool commit) {
-    if (nregions == 1024) FATAL("too many regions\n");
     if (commit) plat_commit(addr, size);  // back it before the OS writes there (Windows: file reads into the heap)
+    pthread_mutex_lock(&g_reg_lock);
+    if (nregions == 1024) { pthread_mutex_unlock(&g_reg_lock); FATAL("too many regions\n"); }
     int i = nregions++;
     while (i > 0 && regions[i - 1].addr > addr) { regions[i] = regions[i - 1]; i--; }
     regions[i] = (Region){addr, size, type, perm};
+    pthread_mutex_unlock(&g_reg_lock);
 }
 static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) { region_insert(addr, size, type, perm, true); }
 
 static void region_remove(uint64_t addr) {
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions; i++) {
         if (regions[i].addr == addr) {
             memmove(&regions[i], &regions[i + 1], (nregions - i - 1) * sizeof(Region));
             nregions--;
+            pthread_mutex_unlock(&g_reg_lock);
             return;
         }
     }
+    pthread_mutex_unlock(&g_reg_lock);
 }
 
 // A code mod's rtld slot (rt.h RTLD_BASE/RTLD_SIZE: below the window; on macOS at a free 16 MB of its own, 0: none this
@@ -185,6 +202,7 @@ static void query_memory(uint64_t addr, uint64_t out) {
         memcpy((void *)out, info, 0x28);
         return;
     }
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions; i++) {
         Region *r = &regions[i];
         if (addr >= r->addr && addr < r->addr + r->size) {
@@ -192,17 +210,20 @@ static void query_memory(uint64_t addr, uint64_t out) {
             info[1] = r->size;
             info[2] = r->type;
             info[3] = r->perm;
+            pthread_mutex_unlock(&g_reg_lock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         if (addr < r->addr) {
             info[0] = prev_end;
             info[1] = r->addr - prev_end;
+            pthread_mutex_unlock(&g_reg_lock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         prev_end = r->addr + r->size;
     }
+    pthread_mutex_unlock(&g_reg_lock);
     info[0] = prev_end;
     info[1] = (old ? 1ull << 39 : GUEST_HI) - prev_end;
     memcpy((void *)out, info, 0x28);
@@ -288,7 +309,7 @@ static void *thread_main(void *arg) {
     { char tn[16]; snprintf(tn, sizeof tn, "g%llu c%d p%d", (unsigned long long)t->id, t->gate, t->prio); prctl(PR_SET_NAME, tn); }
 #endif
     crash_handler_install();
-    if (guest_prio_high(t->prio)) plat_thread_guest_priority(true);
+    if (guest_prio_high(t->prio) || t == g_main_kthread) plat_thread_guest_priority(true);
     if (t == g_main_kthread) { extern void sampler_main_thread(void); sampler_main_thread(); }
     rt_set_fpcr(0);
     if (!setjmp(t->unwind)) {
@@ -311,6 +332,7 @@ static void *thread_main(void *arg) {
 static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int prio, int core) {
     KThread *t = calloc(1, sizeof *t);
     pthread_cond_init(&t->cond, NULL);
+    pthread_cond_init(&t->gcond, NULL);
     t->obj.type = KOBJ_THREAD;
     t->entry = entry;
     t->prio = prio;
@@ -413,8 +435,14 @@ static void gate_update_preempt(Gate *g) {  // (gate mutex held)
     g->preempt = g->owner && b && b->prio < g->owner->prio;
     bool any = false;
     for (int i = 0; i < GATE_CORES; i++) any |= g_gates[i].preempt;
-    if (any) __atomic_or_fetch(&g_fnprof, 2, __ATOMIC_RELAXED);
-    else __atomic_and_fetch(&g_fnprof, ~2, __ATOMIC_RELAXED);
+    // Avoid dirtying g_fnprof's cache line on every gate_enter/gate_leave when bit 1 hasn't changed:
+    // every lifted guest function reads g_fnprof on entry (FN_ENTER), so unconditional atomic RMW caused
+    // cross-core cache-line bouncing across all threads.
+    bool had = (__atomic_load_n(&g_fnprof, __ATOMIC_RELAXED) & 2) != 0;
+    if (any != had) {
+        if (any) __atomic_or_fetch(&g_fnprof, 2, __ATOMIC_RELAXED);
+        else __atomic_and_fetch(&g_fnprof, ~2, __ATOMIC_RELAXED);
+    }
 }
 
 static void gate_leave(KThread *t) {
@@ -424,16 +452,24 @@ static void gate_leave(KThread *t) {
     t->gate_held = false;
     if (g->owner == t) g->owner = NULL;
     gate_update_preempt(g);
-    pthread_cond_broadcast(&g->cv);
+    KThread *next = gate_best(g);
+    if (next) pthread_cond_signal(&next->gcond);
     pthread_mutex_unlock(&g->m);
 }
 
+_Atomic uint64_t g_gt_gate_ns;  // (vulkan/exec.c [hitch] game-thread core-gate wait breakdown)
 static void gate_enter(KThread *t) {
     if (!t || t->gate_held || t->ungated > 0 || !gates_on()) return;
     if (t->gate_want != t->gate) t->gate = t->gate_want;  // (SetThreadCoreMask since: the new core from now on)
     if (t->gate < 0) return;
     Gate *g = &g_gates[t->gate];
     pthread_mutex_lock(&g->m);
+    if (!g->owner && !g->waiters) {  // uncontended fast path: skip clock queries, waiter list link/unlink, and preempt update
+        g->owner = t;
+        t->gate_held = true;
+        pthread_mutex_unlock(&g->m);
+        return;
+    }
     t->gate_ticket = ++g->ticket;
     t->gnext = g->waiters;
     g->waiters = t;
@@ -461,7 +497,7 @@ static void gate_enter(KThread *t) {
         gate_update_preempt(g);
         struct timespec ts;
         deadline(&ts, 2000000);
-        pthread_cond_timedwait(&g->cv, &g->m, &ts);
+        pthread_cond_timedwait(&t->gcond, &g->m, &ts);
         if (g_rt_unwind) { give_up = true; break; }
         if (plat_now_ns() - t0 > GATE_GIVE_UP_MS * 1000000ull) {
             static _Atomic int nlog;
@@ -483,6 +519,8 @@ static void gate_enter(KThread *t) {
     pthread_mutex_unlock(&g->m);
     uint64_t waited = plat_now_ns() - t0;
     g_blocked_ns += waited;
+    if (t == g_main_kthread)
+        atomic_fetch_add_explicit(&g_gt_gate_ns, waited, memory_order_relaxed);
     // ODYSSEY_LOG_GATE_MS=<ms>: waits for a core longer than that (a game thread kept from running: stutters)
     static double log_ms = -2;
     if (log_ms == -2) log_ms = getenv("ODYSSEY_LOG_GATE_MS") ? atof(getenv("ODYSSEY_LOG_GATE_MS")) : -1;
@@ -762,14 +800,16 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
             }
     }
     for (;;) {
+        t->sync_n = count;
         for (int i = 0; i < count; i++) {
             KObject *o = handle_get(hs[i]);
-            if (!o) { r = R_INVALID_HANDLE; goto out; }
-            if (o->signaled) { *index = i; r = R_OK; goto out; }
+            if (!o) { t->sync_n = 0; r = R_INVALID_HANDLE; goto out; }
+            if (i < 16) t->sync_objs[i] = o;
+            if (o->signaled) { t->sync_n = 0; *index = i; r = R_OK; goto out; }
         }
-        if (t->cancel) { t->cancel = false; r = R_CANCELLED; goto out; }
-        if (g_rt_unwind) { r = R_CANCELLED; goto out; }
-        if (timeout == 0) { r = R_TIMEOUT; goto out; }
+        if (t->cancel) { t->cancel = false; t->sync_n = 0; r = R_CANCELLED; goto out; }
+        if (g_rt_unwind) { t->sync_n = 0; r = R_CANCELLED; goto out; }
+        if (timeout == 0) { t->sync_n = 0; r = R_TIMEOUT; goto out; }
         t->in_sync_wait = true;
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
@@ -777,6 +817,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
         t->in_sync_wait = false;
+        t->sync_n = 0;
         if (!ok) { r = R_TIMEOUT; goto out; }
     }
 out:
@@ -924,8 +965,15 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x0D: {  // SetThreadPriority
         KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
-        if (o && (KThread *)o == t_cur) plat_thread_guest_priority(guest_prio_high((int)x[1]));  // (its own: see thread_main)
+        if (o && o->type == KOBJ_THREAD) {
+            KThread *th = (KThread *)o;
+            th->prio = (int)x[1];
+            bool high = guest_prio_high(th->prio);
+            if (th == t_cur) plat_thread_guest_priority(high);
+#ifdef _WIN32
+            else if (th->win_handle) SetThreadPriority((HANDLE)th->win_handle, high ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+#endif
+        }
         x[0] = o ? R_OK : R_INVALID_HANDLE;
         break;
     }

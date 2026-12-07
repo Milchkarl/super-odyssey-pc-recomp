@@ -22,6 +22,7 @@
 #include "../../ui/events.h"
 #include "../../diagnostics.h"
 #include "../../updater.h"
+#include "../../hle/dualsense_haptics.h"
 #include "dlss_probe.h"
 #include "xess_sdk.h"
 #include "fsr3_sdk.h"
@@ -41,9 +42,10 @@
 static bool chosen_gpu_is_nvidia(void);  // (below: Streamline only for NVIDIA's cards)
 
 VkG g_vk;
+static PFN_vkSetHdrMetadataEXT g_fn_set_hdr_metadata;
 static _Atomic bool g_no_present;  // (quitting: no present to a window going away - ui_run)
 bool vk_image_share_small(VkImageCreateInfo *ci) {
-    static uint32_t fams[2];
+    static _Thread_local uint32_t fams[2];
     if (g_vk.cqfam == UINT32_MAX || g_vk.cqfam == g_vk.qfam || ci->samples != VK_SAMPLE_COUNT_1_BIT) return false;
     if ((uint64_t)ci->extent.width * ci->extent.height * ci->extent.depth * ci->arrayLayers > 65536) return false;  // (e.g. 32x32x32 lookup tables)
     fams[0] = g_vk.qfam, fams[1] = g_vk.cqfam;
@@ -53,7 +55,7 @@ bool vk_image_share_small(VkImageCreateInfo *ci) {
     return true;
 }
 void vk_buffer_share(VkBufferCreateInfo *bi) {
-    static uint32_t fams[2];
+    static _Thread_local uint32_t fams[2];
     if (g_vk.cqfam == UINT32_MAX || g_vk.cqfam == g_vk.qfam) return;
     fams[0] = g_vk.qfam, fams[1] = g_vk.cqfam;
     bi->sharingMode = VK_SHARING_MODE_CONCURRENT;
@@ -159,7 +161,12 @@ static void create_instance(void) {
     if (r != VK_SUCCESS && validate) {
         LOG("[vk] validation layer unavailable (%d); continuing without\n", r);
         ci.enabledLayerCount = 0;
-        ci.enabledExtensionCount--;
+        for (uint32_t i = 0; i < ci.enabledExtensionCount; i++) {
+            if (!strcmp(ext[i], VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+                ext[i] = ext[--ci.enabledExtensionCount];
+                break;
+            }
+        }
         validate = false;
         r = create(&ci, NULL, &g_vk.inst);
     }
@@ -196,50 +203,57 @@ static int gpu_score(uint32_t i, const VkPhysicalDeviceProperties *p) {
     return p->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p->deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
 }
 
-// Whether the card gpu_score picks is NVIDIA's (before the instance: a short-lived one of our own, without Streamline)
-static bool chosen_gpu_is_nvidia(void) {
-    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
-    VkInstance inst;
-    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return true;  // (as before: Streamline decides)
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(inst, &n, NULL);
-    VkPhysicalDevice pd[16];
-    if (n > 16) n = 16;
-    vkEnumeratePhysicalDevices(inst, &n, pd);
-    int best = -1;
-    uint32_t vendor = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pd[i], &p);
-        int sc = gpu_score(i, &p);
-        if (sc > best) best = sc, vendor = p.vendorID;
+// Cached best Vulkan 1.3 physical device properties across pre-device boot probes (Streamline, low-end detection,
+// shader preparation identity) so startup creates at most one throwaway VkInstance instead of three.
+static bool probe_best_gpu(VkPhysicalDeviceProperties *out) {
+    if (g_vk.props.vendorID) { *out = g_vk.props; return true; }
+    static bool probed, valid;
+    static VkPhysicalDeviceProperties cached;
+    static char cached_gpu[sizeof g_settings.gpu];
+    static char cached_env[32];
+    const char *env = getenv("ODYSSEY_GPU");
+    if (!env) env = "";
+    if (!probed || strcmp(cached_gpu, g_settings.gpu) != 0 || strcmp(cached_env, env) != 0) {
+        probed = true;
+        valid = false;
+        memset(&cached, 0, sizeof cached);
+        snprintf(cached_gpu, sizeof cached_gpu, "%s", g_settings.gpu);
+        snprintf(cached_env, sizeof cached_env, "%s", env);
+        VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+        VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
+        VkInstance inst;
+        if (vkCreateInstance(&ci, NULL, &inst) == VK_SUCCESS) {
+            uint32_t n = 0;
+            vkEnumeratePhysicalDevices(inst, &n, NULL);
+            VkPhysicalDevice pd[16];
+            if (n > 16) n = 16;
+            vkEnumeratePhysicalDevices(inst, &n, pd);
+            int best = -1;
+            for (uint32_t i = 0; i < n; i++) {
+                VkPhysicalDeviceProperties p;
+                vkGetPhysicalDeviceProperties(pd[i], &p);
+                int sc = gpu_score(i, &p);
+                if (sc > best) best = sc, cached = p, valid = true;
+            }
+            vkDestroyInstance(inst, NULL);
+        }
     }
-    vkDestroyInstance(inst, NULL);
-    if (vendor && vendor != 0x10de) LOG("[streamline] not used: the card that draws isn't NVIDIA's\n");
-    return !vendor || vendor == 0x10de;
+    if (valid) *out = cached;
+    return valid;
+}
+
+// Whether the card gpu_score picks is NVIDIA's (before the instance: reuses probe_best_gpu)
+static bool chosen_gpu_is_nvidia(void) {
+    VkPhysicalDeviceProperties p;
+    if (!probe_best_gpu(&p)) return true;  // (as before: Streamline decides)
+    if (p.vendorID && p.vendorID != 0x10de) LOG("[streamline] not used: the card that draws isn't NVIDIA's\n");
+    return !p.vendorID || p.vendorID == 0x10de;
 }
 // The VkPhysicalDeviceType of the card gpu_score will pick, -1 without one: for a first start's settings, before any
-// window or device (runtime/settings.c settings_low_end) - a short-lived instance, as chosen_gpu_is_nvidia's
+// window or device (runtime/settings.c settings_low_end)
 int vk_first_start_gpu_type(void) {
-    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
-    VkInstance inst;
-    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return -1;
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(inst, &n, NULL);
-    VkPhysicalDevice pd[16];
-    if (n > 16) n = 16;
-    vkEnumeratePhysicalDevices(inst, &n, pd);
-    int best = -1, type = -1;
-    for (uint32_t i = 0; i < n; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pd[i], &p);
-        int sc = gpu_score(i, &p);
-        if (sc > best) best = sc, type = (int)p.deviceType;
-    }
-    vkDestroyInstance(inst, NULL);
-    return best < 0 ? -1 : type;
+    VkPhysicalDeviceProperties p;
+    return probe_best_gpu(&p) ? (int)p.deviceType : -1;
 }
 // (the menu's Graphics card list: the Vulkan 1.3 cards found at start, by name)
 static char g_gpu_names[8][VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -413,12 +427,27 @@ void vk_device_fault_report(void) {
             (unsigned long long)vend[i].vendorFaultData);
 }
 
+static bool dyn_state_wanted(uint32_t vendor, uint32_t api_version) {
+    const char *e = getenv("ODYSSEY_DYN_STATE");
+    if (e && *e) return atoi(e) != 0;
+#ifdef _WIN32
+    // Intel's legacy Windows drivers (Vulkan 1.3.215, HD / UHD 620, #183) advertise
+    // VK_EXT_vertex_input_dynamic_state but drop multi-attribute 3D geometry while drawing 2D HUD.
+    // Keep dynamic vertex input / EDS3 off on pre-1.3.250 Intel Windows drivers unless forced.
+    if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250)) return false;
+#else
+    (void)vendor;
+    (void)api_version;
+#endif
+    return true;
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[32];
+    const char *ext[40];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -528,6 +557,49 @@ static void create_device(void) {
             ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
         }
     }
+    // Dynamic pipeline state extensions (ODYSSEY_DYN_STATE=0 disables): move vertex input, blend/write-mask/a2c,
+    // polygon mode, and depth clamp out of pipeline keys so cold boot & traversal link 5-10x fewer pipelines and
+    // shadow-map depth-clamp draws never recompile pre-rasterization shader libraries (#160).
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    bool has_eds3 = false, has_vids = false, want_dyn_dc = false;
+    if (dyn_state_wanted(g_vk.props.vendorID, g_vk.props.apiVersion)) {
+        if (has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &eds3_have};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
+            g_vk.dyn_poly_mode = eds3_have.extendedDynamicState3PolygonMode != 0;
+            want_dyn_dc = eds3_have.extendedDynamicState3DepthClampEnable != 0;
+            g_vk.dyn_blend = eds3_have.extendedDynamicState3ColorBlendEnable &&
+                             eds3_have.extendedDynamicState3ColorBlendEquation &&
+                             eds3_have.extendedDynamicState3ColorWriteMask &&
+                             eds3_have.extendedDynamicState3AlphaToCoverageEnable;
+            if (g_vk.dyn_poly_mode || want_dyn_dc || g_vk.dyn_blend) {
+                has_eds3 = true;
+                ext[n_ext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+            }
+        }
+        if (has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vids_have};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
+            if (vids_have.vertexInputDynamicState) {
+                has_vids = true;
+                g_vk.dyn_vertex_input = true;
+                vids_en.vertexInputDynamicState = VK_TRUE;
+                ext[n_ext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+            }
+        }
+    }
+    bool has_hdr_meta = false;
+    if (g_vk.colorspace_ext && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
+        ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+        has_hdr_meta = true;
+    }
     free(ep);
 
     // features the backend relies on (all present on current desktop drivers)
@@ -574,9 +646,11 @@ static void create_device(void) {
     b->independentBlend = h->independentBlend;
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
+    g_vk.feat_fill_non_solid = h->fillModeNonSolid != 0;
     b->samplerAnisotropy = h->samplerAnisotropy;
     g_vk.feat_aniso = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
+    g_vk.feat_bc = h->textureCompressionBC != 0;
     // (ASTC: Intel's integrated GPUs, Adreno and Apple's decode it themselves, and textures.c made ASTC images there
     // without the feature on - outside Vulkan's rules, on the driver #163 / #199 / #234 crash in. Off: decoded on the
     // CPU, as on desktop GPUs)
@@ -633,6 +707,22 @@ static void create_device(void) {
     g_vk.storage_write_without_format = b->shaderStorageImageWriteWithoutFormat;
     if (g_vk.placed_heap) { placed.pNext = f.pNext; f.pNext = &placed; }
     if (g_pw_enabled) { pidf.presentId = VK_TRUE, pwf.presentWait = VK_TRUE, pwf.pNext = f.pNext; f.pNext = &pidf; }
+    if (g_vk.dyn_blend && !h->independentBlend) g_vk.dyn_blend = false;
+    g_vk.dyn_depth_clamp = want_dyn_dc && g_vk.features_depth_clamp;
+    if (has_eds3) {
+        eds3_en.extendedDynamicState3PolygonMode = g_vk.dyn_poly_mode ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3DepthClampEnable = g_vk.dyn_depth_clamp ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3ColorBlendEnable = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3ColorBlendEquation = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3ColorWriteMask = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.extendedDynamicState3AlphaToCoverageEnable = g_vk.dyn_blend ? VK_TRUE : VK_FALSE;
+        eds3_en.pNext = f.pNext;
+        f.pNext = &eds3_en;
+    }
+    if (has_vids) {
+        vids_en.pNext = f.pNext;
+        f.pNext = &vids_en;
+    }
     if (!h->shaderInt64) LOG("[vk] warning: no shaderInt64 (64-bit address math in shaders)\n");
     static const float prios[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     VkDeviceQueueCreateInfo qis[5];
@@ -660,6 +750,31 @@ static void create_device(void) {
     }
 #endif
     VK_CHECK(create_dev(g_vk.phys, &di, NULL, &g_vk.dev));
+    if (g_vk.dyn_poly_mode) {
+        g_vk.fn_set_polygon_mode = (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetPolygonModeEXT");
+        if (!g_vk.fn_set_polygon_mode) g_vk.dyn_poly_mode = false;
+    }
+    if (g_vk.dyn_depth_clamp) {
+        g_vk.fn_set_depth_clamp_enable = (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthClampEnableEXT");
+        if (!g_vk.fn_set_depth_clamp_enable) g_vk.dyn_depth_clamp = false;
+    }
+    if (g_vk.dyn_blend) {
+        g_vk.fn_set_color_blend_enable = (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEnableEXT");
+        g_vk.fn_set_color_blend_equation = (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEquationEXT");
+        g_vk.fn_set_color_write_mask = (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorWriteMaskEXT");
+        g_vk.fn_set_a2c_enable = (PFN_vkCmdSetAlphaToCoverageEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetAlphaToCoverageEnableEXT");
+        if (!g_vk.fn_set_color_blend_enable || !g_vk.fn_set_color_blend_equation ||
+            !g_vk.fn_set_color_write_mask || !g_vk.fn_set_a2c_enable)
+            g_vk.dyn_blend = false;
+    }
+    if (g_vk.dyn_vertex_input) {
+        g_vk.fn_set_vertex_input = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetVertexInputEXT");
+        if (!g_vk.fn_set_vertex_input) g_vk.dyn_vertex_input = false;
+    }
+    if (has_hdr_meta)
+        g_fn_set_hdr_metadata = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(g_vk.dev, "vkSetHdrMetadataEXT");
+    LOG("[vk] dynamic state: vertex_input=%d blend=%d poly_mode=%d depth_clamp=%d\n",
+        (int)g_vk.dyn_vertex_input, (int)g_vk.dyn_blend, (int)g_vk.dyn_poly_mode, (int)g_vk.dyn_depth_clamp);
 #ifdef _WIN32
     vk_sl_device_ready(g_vk.inst, g_vk.phys, g_vk.dev, g_vk.qfam);
 #endif
@@ -783,6 +898,7 @@ static _Atomic bool autosave_running;
 static _Atomic uint64_t autosave_ns;  // (how long the last one took: a big cache is saved less often)
 static void *autosave_thread(void *a) {
     (void)a;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
     uint64_t t0 = plat_now_ns();
     bool pcache = atomic_load(&autosave_pcache);
     if (pcache) vk_pipeline_cache_save();  // (the big one: only when the driver compiled something)
@@ -801,16 +917,36 @@ static void pcache_autosave(void) {
     static int on = -1;
     if (on < 0) on = !getenv("ODYSSEY_NO_AUTOSAVE");
     if (!on) return;
-    static uint64_t last;
-    uint64_t now = plat_now_ns(), every = 30000000000ull;
-    if (atomic_load(&autosave_ns) * 20 > every) every = atomic_load(&autosave_ns) * 20;
-    if (!last) last = now;
-    if (now - last < every || (!atomic_load(&g_pcache_dirty) && !atomic_load(&g_lists_dirty)) ||
-        atomic_load(&autosave_running))
-        return;
-    last = now;
-    atomic_store(&autosave_pcache, atomic_exchange(&g_pcache_dirty, 0) != 0);
-    atomic_store(&g_lists_dirty, 0);
+    static uint64_t last_list, last_pcache;
+    uint64_t now = plat_now_ns();
+    if (!last_list) last_list = last_pcache = now;
+    if (atomic_load(&autosave_running)) return;
+    unsigned pdirty = atomic_load(&g_pcache_dirty);
+    unsigned ldirty = atomic_load(&g_lists_dirty);
+    if (!pdirty && !ldirty) return;
+    // Never run the multi-second vkGetPipelineCacheData() dump during active play or brief menu toggles:
+    // on a large cache it allocates ~850 MB and locks the driver's VkPipelineCache mutex for 3+ seconds,
+    // stalling any shader/pipeline creation on kingdom arrival (248 ms spike). Full cache saves on clean
+    // exit (quick_exit_handler); only opt-in ODYSSEY_AUTOSAVE_PCACHE=1 enables mid-play cache dumps.
+    // Small recipe/drawn lists (~2-5 ms, lock-free snapshot) still save in the background every 60 s.
+    static int pcache_midplay = -1;
+    if (pcache_midplay < 0) pcache_midplay = getenv("ODYSSEY_AUTOSAVE_PCACHE") && atoi(getenv("ODYSSEY_AUTOSAVE_PCACHE"));
+    bool quiet = !menu_overlay_lockfree();
+    uint64_t pcache_every = 180000000000ull;
+    if (atomic_load(&autosave_ns) * 60 > pcache_every) pcache_every = atomic_load(&autosave_ns) * 60;
+    bool want_pcache = pcache_midplay && pdirty > 0 && ((quiet && now - last_pcache >= 15000000000ull) ||
+                                                        (pdirty >= 32 && now - last_pcache >= pcache_every));
+    bool want_lists = ldirty > 0 && now - last_list >= 60000000000ull;
+    if (!want_pcache && !want_lists) return;
+    if (want_pcache) {
+        last_pcache = last_list = now;
+        atomic_store(&g_pcache_dirty, 0);
+        atomic_store(&g_lists_dirty, 0);
+    } else {
+        last_list = now;
+        atomic_store(&g_lists_dirty, 0);
+    }
+    atomic_store(&autosave_pcache, want_pcache);
     atomic_store(&autosave_running, true);
     pthread_t t;
     if (pthread_create(&t, NULL, autosave_thread, NULL) == 0) pthread_detach(t);
@@ -825,15 +961,20 @@ static void pcache_autosave(void) {
 // updated install prepares again instead of compiling the changed shaders while playing.
 #define PREPARED_MARK "cache/prepared-3"
 #define CACHE_START_MARKER "cache/starting"
-#define CACHE_START_TAG "vulkan-loading-cache-v3\n"
+#define CACHE_START_TAG "vulkan-loading-cache-v3"
 static _Atomic bool cache_start_pending;
-static bool cache_start_interrupted(void) {
-    char tag[sizeof CACHE_START_TAG];
+static int cache_start_interrupted_count(void) {
+    char tag[64];
     FILE *f = fopen(CACHE_START_MARKER, "r");
-    if (!f) return false;
-    bool pending = fgets(tag, sizeof tag, f) && !strcmp(tag, CACHE_START_TAG);
+    if (!f) return 0;
+    int count = 0;
+    if (fgets(tag, sizeof tag, f) && !strncmp(tag, CACHE_START_TAG, strlen(CACHE_START_TAG))) {
+        const char *colon = strchr(tag, ':');
+        count = colon ? atoi(colon + 1) : 1;
+        if (count < 1) count = 1;
+    }
     fclose(f);
-    return pending;
+    return count;
 }
 
 // A damaged record found in the SPIR-V pack last time (shaders.c pack_load): the pack set aside and the shaders
@@ -851,21 +992,23 @@ static void damaged_pack_aside(void) {
 
 void vk_cache_crash_guard(void) {
     damaged_pack_aside();
-    if (cache_start_interrupted()) {
+    int interrupted = cache_start_interrupted_count();
+    if (interrupted >= 2) {
+        // Only set caches aside after two consecutive interrupted starts (avoids nuking all prepared caches on
+        // a single user-aborted startup or transient OOM).
         recovering_pipeline_cache = true;
-        LOG("[vk] the last start ended early: the driver's pipeline caches are set aside (once)\n");
+        LOG("[vk] two consecutive starts ended early: the driver's pipeline caches are set aside (once)\n");
         remove("cache/vk_pipelines.bin.old");
         rename("cache/vk_pipelines.bin", "cache/vk_pipelines.bin.old");
         remove("cache/prepare.list");
         remove(PREPARED_MARK);
-        remove("cache/precompiled");  // (the marker before generations)
+        remove("cache/precompiled");
         remove("cache/precompile.list");
         remove("cache/precompile.next");
         remove("cache/precompile-v2.list");
         remove("cache/precompile-v2.next");
         remove("cache/precompile-v3.list");
         remove("cache/precompile-v3.next");
-        // Keep the captured render states. The recovery boot loads the recipes without building them.
         DIR *d = opendir("cache/pbin");
         for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
             if (e->d_name[0] == '.') continue;
@@ -874,14 +1017,15 @@ void vk_cache_crash_guard(void) {
             remove(path);
         }
         if (d) closedir(d);
+        interrupted = 0;
+    } else if (interrupted == 1) {
+        LOG("[vk] previous start ended early; keeping prepared shader caches (will reset if this start also fails)\n");
     }
-    // (asked before the marker below: with it written, prepare_due takes this start for one that ended early - the
-    // warm-up's hold, vk_init's end)
     prep_due_at_start = !recovering_pipeline_cache && vk_prepare_due();
     mkdir("cache", 0755);
     FILE *f = fopen(CACHE_START_MARKER, "w");
     if (f) {
-        fputs(CACHE_START_TAG, f);
+        fprintf(f, "%s:%d\n", CACHE_START_TAG, interrupted + 1);
         fclose(f);
         atomic_store(&cache_start_pending, true);
     }
@@ -1001,9 +1145,31 @@ static VkPresentModeKHR present_mode(void) {
 
 // (the menu's HDR row: whether this display offers HDR10, and whether the window is)
 static bool g_hdr10_offered;
+static int g_hdr_meta_peak, g_hdr_meta_white;
+static void apply_hdr_metadata(bool force) {
+    if (!g_vk.sc_hdr || !g_vk.swapchain || !g_fn_set_hdr_metadata) return;
+    int peak = g_settings.hdr_peak > 0 ? g_settings.hdr_peak : 1000;
+    int white = g_settings.hdr_game_white > 0 ? g_settings.hdr_game_white : 203;
+    if (!force && peak == g_hdr_meta_peak && white == g_hdr_meta_white) return;
+    g_hdr_meta_peak = peak;
+    g_hdr_meta_white = white;
+    // BT.2020 mastering primaries + D65 white point (SMPTE ST 2086) so Windows 11 DWM / displays tone-map accurately (#253).
+    VkHdrMetadataEXT meta = {
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = (float)peak,
+        .minLuminance = 0.001f,
+        .maxContentLightLevel = (float)peak,
+        .maxFrameAverageLightLevel = (float)white,
+    };
+    g_fn_set_hdr_metadata(g_vk.dev, 1, &g_vk.swapchain, &meta);
+}
 int vk_hdr_state(void) { return g_vk.sc_hdr ? 2 : g_hdr10_offered ? 1 : 0; }
 
-static void create_swapchain(void) {
+static bool create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     // (failing: the window's surface gone for a moment - exclusive full screen while the display sleeps or another
     // program takes it, during the minutes of a game-code build: AMD's driver answers VK_ERROR_UNKNOWN, #184. As when
@@ -1012,13 +1178,12 @@ static void create_swapchain(void) {
     if (cr != VK_SUCCESS) {
         static int n;
         if (n++ < 5) LOG("[vk] the window's surface can't be read (%d): no picture until it can\n", cr);
-        SDL_Delay(50);
-        return;
+        return false;
     }
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)w, (uint32_t)h};
-    if (!ext.width || !ext.height) return;  // minimised
+    if (!ext.width || !ext.height) return false;  // minimised or occluded exclusive fullscreen
     uint32_t nf = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL);
     VkSurfaceFormatKHR fmts[64];
@@ -1095,6 +1260,7 @@ static void create_swapchain(void) {
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
     g_vk.sc_count = 8;
+    apply_hdr_metadata(true);
 #ifdef _WIN32
     if (fg_made) {
         uint32_t n = 0;  // (the count first: its get-images fills as many as asked, not as it has)
@@ -1120,17 +1286,26 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+    return true;
 }
 
 void vk_queue_lock(void), vk_queue_unlock(void);
-static void recreate_swapchain(void) {
+static bool recreate_swapchain(void) {
+    // Check surface availability BEFORE vkDeviceWaitIdle so a minimized / unfocused exclusive-fullscreen window
+    // (caps.currentExtent == 0x0 or surface lost) never stalls the GPU or hammers swapchain recreation 120x/sec.
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps) != VK_SUCCESS) return false;
+    int w, h;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)w, (uint32_t)h};
+    if (!ext.width || !ext.height) return false;
 #ifdef _WIN32
     vk_fg_wait();  // (frame generation's presenter: its queues quiet too)
 #endif
     vk_queue_lock();  // (vkDeviceWaitIdle: no submission on the queue meanwhile - exec.c, the presenter)
     device_wait_idle();
     vk_queue_unlock();
-    create_swapchain();
+    return create_swapchain();
 }
 
 // ================================================================== frames
@@ -1189,12 +1364,36 @@ uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (the last present's
 bool vk_frame_begin(const float clear[4]) {
     present_lock();  // (until vk_frame_end)
     cur_frame.ok = false;
+    SDL_WindowFlags wf = SDL_GetWindowFlags(window);
+    bool has_focus = (wf & SDL_WINDOW_INPUT_FOCUS) != 0;
+    static bool sc_occluded, had_focus;
+    static uint64_t sc_retry_ns;
+    bool focus_regained = has_focus && !had_focus;
+    had_focus = has_focus;
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    if (!w || !h) { present_unlock(); return false; }  // minimised
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height || g_need_recreate) {
+    if ((wf & SDL_WINDOW_MINIMIZED) || !w || !h) { sc_occluded = true; present_unlock(); return false; }
+    // When exclusive fullscreen loses focus, SDL can still report the old pixel dimensions while Vulkan's surface
+    // is occluded (0x0 extent or VK_ERROR_OUT_OF_DATE_KHR). Back off retries to 100 ms until focus returns instead
+    // of calling vkDeviceWaitIdle + recreate_swapchain + sc_acquire 120 times per second.
+    if (sc_occluded) {
+        uint64_t now = plat_now_ns();
+        if (!focus_regained && !g_need_recreate && now < sc_retry_ns) { present_unlock(); return false; }
         g_need_recreate = false;
-        recreate_swapchain();
+        if (!recreate_swapchain()) {
+            sc_retry_ns = now + 100000000ull;
+            present_unlock();
+            return false;
+        }
+        sc_occluded = false;
+    } else if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height || g_need_recreate) {
+        g_need_recreate = false;
+        if (!recreate_swapchain()) {
+            sc_occluded = true;
+            sc_retry_ns = plat_now_ns() + 100000000ull;
+            present_unlock();
+            return false;
+        }
     }
     if (!g_vk.swapchain) { present_unlock(); return false; }
     static int trace = -1;
@@ -1208,10 +1407,11 @@ bool vk_frame_begin(const float clear[4]) {
     VkResult r = sc_acquire(acquire_sem[slot], &cur_frame.image);
     g_pw_wait_ns = pw1 - pw0, g_pw_acquire_ns = plat_now_ns() - pw1;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        recreate_swapchain();
-        r = sc_acquire(acquire_sem[slot], &cur_frame.image);
+        if (recreate_swapchain()) r = sc_acquire(acquire_sem[slot], &cur_frame.image);
     }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {  // (out of date again: the window is being resized / restored)
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {  // (out of date again: window resizing / occluded exclusive fullscreen)
+        sc_occluded = true;
+        sc_retry_ns = plat_now_ns() + 100000000ull;
         static uint64_t nfail;
         if (nfail++ % 600 == 0) LOG("[vk] acquire failed: %d (%llu times)\n", r, (unsigned long long)nfail);
         present_unlock();
@@ -1233,6 +1433,7 @@ bool vk_frame_begin(const float clear[4]) {
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
+    apply_hdr_metadata(false);
     return true;
 }
 
@@ -1357,7 +1558,7 @@ void vk_frame_end(const char *shot_path) {
     vk_queue_unlock();
     vk_pacing_presented(pidv, sent && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR));
     g_pw_present_ns = plat_now_ns() - pp0;
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g_need_recreate = true;
     cur_frame.ok = false;
     if (shot_path) {
         vk_wait_seq(seq);
@@ -1548,6 +1749,14 @@ static void overlay_draw(VkCommandBuffer cb) {
     vk_full_barrier(cb);
     vk_frame_resume();
     vk_ui_hdr_draw(cb, view, e.width, e.height);
+}
+
+// Entry point for Setup, Start Screen, and --configure (runtime/ui/setup.mm): ensures ImGui is routed through
+// overlay_draw() (SDR offscreen buffer + PQ BT.2020 composite) whenever the swapchain is HDR10 (#253).
+void vk_overlay_draw(void *cb) {
+    vk_queue_lock();
+    overlay_draw((VkCommandBuffer)cb);
+    vk_queue_unlock();
 }
 
 // (render lock) the usual way: a window image over the whole window, the overlay (the menu) over it
@@ -1983,17 +2192,14 @@ static bool frame_placement(float v[4], float pv[8]) {
     // its scene is the 1280x720 corner of the 1600x900 window texture, which the upscalers don't take (yet) - a lower
     // resolution there would only be blurrier.
     double dlss_scale = vk_temporal_scale();
-    if ((g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY) && dlss_scale && os.vh >= 480 &&
-        !settings_handheld()) {
-        // ...rounded to a size the game's own smaller targets divide into whole pixels: width a multiple of 16, height
-        // of 60 (a fifteenth of the game's 900 lines). FSR 2 / DLSS Quality at 16:10 (1280 x 800: 853 x 533) left
-        // its quarter-size targets at 133.3 lines: the game's lighting passes sampled them off - dark smears over
-        // the ground, half-black buildings (owner's Steam Deck report, 2026-11-16). Whole quarters (532 lines) fixed
-        // that but not the ground mist (a white dome over Cap Kingdom's snow at 532 and 536 lines, right at 540 -
-        // as at 16:9's 480 and 75%'s 600). ODYSSEY_TEMPORAL_SNAP_H=<lines> for tests.
-        static double snap_h = 0;
-        if (!snap_h) snap_h = getenv("ODYSSEY_TEMPORAL_SNAP_H") ? atof(getenv("ODYSSEY_TEMPORAL_SNAP_H")) : 60;
-        double rw = fmax(16, floor(os.vw * dlss_scale / 16 + 0.5) * 16), rh = fmax(snap_h, floor(os.vh * dlss_scale / snap_h + 0.5) * snap_h);
+    // Apply the upscaler's per-axis scale (Quality 66.7%, Balanced 58.8%, Performance 50%, DLAA 100%) whenever
+    // Internal resolution is Match display, 100%, or a fixed mode whose size equals the display picture (the menu
+    // deduplicates fixed twins like 1440p on a 1440p screen onto 100%).
+    bool at_display = g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY ||
+                      (fabs(GAME_W * os.sx - os.vw) <= 2.0 && fabs(GAME_H * os.sy - os.vh) <= 2.0);
+    if (at_display && dlss_scale && os.vh >= 480 && !settings_handheld()) {
+        double rw = 0, rh = 0;
+        vk_temporal_render_size(os.vw, os.vh, dlss_scale, &rw, &rh);
         os.sx = rw / GAME_W;
         os.sy = rh / GAME_H;
     }
@@ -2494,9 +2700,12 @@ static void backend_present_locked(NvnTexture *t, bool handed) {
                 if (!minute_t0) minute_t0 = now, minute_f0 = total_frames;
                 if (now - minute_t0 >= 60.0) {
                     extern const char *odyssey_stage_name(void);
+                    extern void vk_cached_ram_bytes(uint64_t *priv_out, uint64_t *res_out);
+                    uint64_t rpriv = 0, rres = 0;
+                    vk_cached_ram_bytes(&rpriv, &rres);
                     LOG("[status] %.0f min: %s, %.1f FPS (lowest 2 s: %.1f), worst frame %.0f ms, memory %.1f GB in RAM, "
                         "%.1f GB committed\n", now / 60.0, odyssey_stage_name(), (total_frames - minute_f0) / (now - minute_t0),
-                        minute_low, minute_worst * 1000.0, plat_resident_bytes() / 1073741824.0, plat_private_bytes() / 1073741824.0);
+                        minute_low, minute_worst * 1000.0, rres / 1073741824.0, rpriv / 1073741824.0);
                     minute_t0 = now, minute_f0 = total_frames, minute_low = 1e9, minute_worst = 0;
                 }
             }
@@ -2518,6 +2727,9 @@ void vk_exec_init(void);
 // exit() from any thread: let the GPU finish, keep the pipeline cache, then end the process without the DLL
 // teardown (driver / validation-layer threads can stall it for minutes while the game's threads still run).
 static void quick_exit_handler(void) {
+#ifdef _WIN32
+    input_haptics_shutdown();
+#endif
     static int trace = -1;
     if (trace < 0) trace = getenv("ODYSSEY_VK_TRACE") != NULL;
     { extern void sampler_flush(void); sampler_flush(); }  // (a sampling session still going: written out)
@@ -2525,6 +2737,7 @@ static void quick_exit_handler(void) {
     vk_validation_summary();  // (ODYSSEY_VK_VALIDATION: the distinct messages)
     if (trace) LOG("[vk] exit: waiting for the GPU\n");
     if (g_vk.dev) {
+        vk_fg_wait();
         vk_queue_lock();
         device_wait_idle();
         vk_queue_unlock();
@@ -2604,8 +2817,14 @@ void ui_window_init(void) {
         else pthread_detach(probe);
     }
     vk_astc_gpu_selftest();  // (ODYSSEY_ASTC_SELFTEST only: the GPU and CPU ASTC decoders on random blocks)
-    extern void vk_fsr3_init(void);
-    vk_fsr3_init();
+    {
+        extern void vk_fsr3_init(void);
+        static pthread_t fsr_probe;
+        if (getenv("ODYSSEY_FSR3_PROBE_SYNC") ||
+            pthread_create(&fsr_probe, NULL, (void *(*)(void *))vk_fsr3_init, NULL))
+            vk_fsr3_init();
+        else pthread_detach(fsr_probe);
+    }
 #endif
     create_swapchain();
     vk_exec_init();
@@ -2700,40 +2919,19 @@ static bool g_prepare_skipped;  // (the player said Later: not this start)
 #ifndef PREP_ID
 #define PREP_ID "dev"
 #endif
-#define PREP_REV 2  // (2, 0.5.2: saved translations labelled with PREP_ID - prepared once more so they match)
+#define PREP_REV 3  // (3: VK_EXT_extended_dynamic_state3 / VK_EXT_vertex_input_dynamic_state pipeline libraries)
 // (a mark written the old way for the same shader sources: {PREP_ID "." PREP_REV, its "app <version>"} - 0.4.7 was
 // released from these sources, so its players are not prepared once more; void as soon as either changes)
 static const char *const prep_same_as[][2] = {{"50739c27e9a1.1", "0.4.7"}};
 static void prep_identity(char out[128]) {
     static char id[128];
     static bool done;
-    if (!done) {  // (before the renderer's own device: a short-lived instance, the GPU chosen as pick_device does)
+    if (!done) {  // (reuses probe_best_gpu: avoids a duplicate throwaway VkInstance on startup)
         done = true;
-        VkPhysicalDeviceProperties best = g_vk.props;
-        if (!best.vendorID) {
-            VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-            VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
-            VkInstance inst;
-            if (vkCreateInstance(&ci, NULL, &inst) == VK_SUCCESS) {
-                uint32_t n = 0;
-                vkEnumeratePhysicalDevices(inst, &n, NULL);
-                VkPhysicalDevice pd[16];
-                if (n > 16) n = 16;
-                vkEnumeratePhysicalDevices(inst, &n, pd);
-                int best_score = -1;
-                for (uint32_t i = 0; i < n; i++) {
-                    VkPhysicalDeviceProperties p;
-                    vkGetPhysicalDeviceProperties(pd[i], &p);
-                    int score = gpu_score(i, &p);
-                    if (score < 0) continue;
-                    if (score > best_score) best_score = score, best = p;
-                }
-                vkDestroyInstance(inst, NULL);
-            }
-        }
-        if (best.vendorID)
-            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d", best.vendorID, best.deviceID, best.driverVersion,
-                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID));
+        VkPhysicalDeviceProperties best = {0};
+        if (probe_best_gpu(&best) && best.vendorID)
+            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d", best.vendorID, best.deviceID, best.driverVersion,
+                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted(best.vendorID, best.apiVersion));
     }
     memcpy(out, id, 128);
 }
@@ -2796,7 +2994,7 @@ static bool prepare_due(bool log, char key[64]) {
     struct stat st;
     // A recovery boot runs with fresh driver caches. The cache guard clears the completion marker so the
     // next normal boot prepares the shaders again.
-    if (cache_start_interrupted()) { if (log) LOG("[prep] not this start: the last start ended early (a recovery start; the next one prepares)\n"); return false; }
+    if (recovering_pipeline_cache || cache_start_interrupted_count() >= 2) { if (log) LOG("[prep] not this start: two consecutive starts ended early (a recovery start; the next one prepares)\n"); return false; }
     bool requested = vk_prepare_requested();
     bool cached = vk_spirv_cache_available();
     // (PREPARED_MARK: a full pass finished, or was closed by the player - written below. A cache without it was
@@ -2861,7 +3059,7 @@ static void prep_seed(void) {
     char seed[1100];
     struct stat st;
     mkdir("cache", 0755);
-    if (stat("cache/graphics-pipelines.bin", &st) == 0) return;
+    if (stat("cache/graphics-pipelines.bin", &st) == 0 && st.st_size >= 64) return;
     if (rt_resource("pipeline-seed.bin.zst", "data/pipeline-seed.bin.zst", seed, sizeof seed))
         LOG("[prep] pipeline seed: %s\n", vk_seed_unpack(seed, "cache/graphics-pipelines.bin") ? "unpacked" : "unpacking failed");
     else

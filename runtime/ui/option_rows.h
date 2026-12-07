@@ -49,3 +49,8 @@ void opt_end(void);
 // the next page's first row takes the controller's cursor (Down on the tab bar: ImGui's own pick across the nested
 // panes was unreliable - some tabs went to a row further down, some nowhere). Cleared by the next opt_begin / call.
 void opt_focus_first(bool on);
+// Mark the next row with an inline "Restart" badge (shown when a restart-only setting differs from boot state).
+void opt_next_restart(void);
+// Live settings search filter (Ctrl+F): non-empty string hides rows whose label/description do not match.
+void opt_set_filter(const char *query);
+bool opt_filter_active(void);

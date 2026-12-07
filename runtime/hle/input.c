@@ -23,6 +23,7 @@
 #include "../nvn/kbprompts.h"
 #include "motion_gate.h"
 #include "dsu.h"
+#include "dualsense_haptics.h"
 #include "../switch2.h"
 #include "../xinput_fallback.h"
 
@@ -46,6 +47,32 @@ static _Atomic bool spin_pad_pressed, shot_pad_pressed;  // (the spin throw's / 
 static _Atomic bool spin_key_pressed, shot_key_pressed;  // (their keys / mouse buttons)
 static _Atomic bool up_pad_pressed, up_key_pressed, down_pad_pressed, down_key_pressed;  // (the up throw's button / key pressed: -> fill_state)
 static SDL_Gamepad *pad;
+static _Atomic bool pad_is_fine;  // (Switch Pro / Joy-Con / DualSense: cached on event thread for input_vibration)
+static pthread_mutex_t pad_rumble_lock = PTHREAD_MUTEX_INITIALIZER;  // guards pad close vs SDL_RumbleGamepad
+#ifdef _WIN32
+static bool haptics_shutdown;
+static _Atomic bool haptics_refresh_pending;
+
+void input_haptics_refresh(void) {
+    atomic_store(&haptics_refresh_pending, true);
+}
+
+static void haptics_apply_pending(void) {
+    if (!atomic_exchange(&haptics_refresh_pending, false)) return;
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (!haptics_shutdown) dualsense_haptics_set_pad(pad);
+    pthread_mutex_unlock(&pad_rumble_lock);
+}
+
+void input_haptics_shutdown(void) {
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (!haptics_shutdown) {
+        haptics_shutdown = true;
+        dualsense_haptics_shutdown();
+    }
+    pthread_mutex_unlock(&pad_rumble_lock);
+}
+#endif
 // ---- The Steam Deck's gyro with Steam Input on (#68, #89, #100). Steam gives the game its virtual controller
 // (0x28de/0x11ff: buttons and sticks as the player set them up in Steam) and hides the Deck's own controller
 // (0x28de/0x1205) through SDL_GAMECONTROLLER_IGNORE_DEVICES - and the virtual one has no motion sensors, so the game
@@ -565,6 +592,9 @@ void hle__ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE(Cpu *c) {
 // no menu / name entry / installer up, the setting on); otherwise it is free and shown as usual.
 extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
 void input_mouse_window(SDL_Window *w) {
+#ifdef _WIN32
+    haptics_apply_pending();
+#endif
     input_cappy_service(input_primary_id());
     bool want = w && g_settings.mouse_camera && !host_test && !menu_input_captured() && SDL_GetKeyboardFocus() == w &&
                 !in_game_menu();  // (in the game's menus the pointer is free: it points at their items)
@@ -586,6 +616,8 @@ void input_reset(void) {
     memset(keys_down, 0, sizeof keys_down);
     recompute_keyboard();
     atomic_store(&pending_presses, 0);
+    atomic_store(&shake_pad_down, false);
+    atomic_store(&walk_pad_down, false);
     input_cappy_reset_presses();
     mouse_forget();
 }
@@ -816,6 +848,9 @@ static void motion_push(uint64_t now) {
         // -4 with ODYSSEY_PAD_STYLE=dual threw Cappy down to roll on the ground; as a Pro Controller, a spin)
         bool downflick = now < atomic_load(&downflick_inject_until_ns);
         bool upflick = !downflick && now < atomic_load(&upflick_inject_until_ns);
+        // (1.2.5's shake, kept: a 30 ms turn before the shake's rise, then stillness - tried for #204 on 2026-12-06 -
+        // left in-air presses with no throw at all, keyboard and gyro alike; the game reads a turn before the rise as
+        // the swing's end. Measure any change here with 3+ runs of the spin test: see the motion-swing notes.)
         bool flip = (mot.shake_ticks++ / 3) & 1;
         f[0] = 0, f[1] = flip ? 3.5f : -3.5f, f[2] = -1;
         f[3] = upflick ? up_turn : downflick ? -up_turn : 0, f[4] = upflick || downflick ? 0 : flick ? 4.0f : 0,
@@ -875,6 +910,7 @@ int input_motion_calibration(void) {
 }
 
 static void motion_open(void) {
+    if (motion_src_id == DSU_JOYSTICK_ID) return;  // don't clobber an active DSU motion stream on pad events (#156)
     bool a = false, g = false;
     SDL_Gamepad *src = pad;
     // (Steam's virtual controller: it lists a gyro and an accelerometer but sends zeros - the owner's Deck 2026-11-19)
@@ -1104,12 +1140,14 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
     // in one burst: within 20 ms these states were filled at the game's clock between its reports, a repeat of the
     // last reading, and aiming with it stuttered. Its reports carry their own times, so it gets 60 ms.)
     uint64_t live_ns = motion_src_id && switch2_owns(motion_src_id) ? 60000000ull : 20000000ull;
-    bool sensor_live = live && mot.has_gyro && mot.last_push_ns && now - mot.last_push_ns < live_ns && !shake_held(now);
+    bool shaking = shake_held(now);
+    bool sensor_live = live && mot.has_gyro && mot.last_push_ns && now - mot.last_push_ns < live_ns && !shaking;
     if (!sensor_live) {
         uint64_t prev = mot.last_push_ns;
         uint64_t due = prev && now > prev ? (now - prev) / MOTION_TICK_NS : 1;
         bool gap = due > 16;
         if (due > 16) due = 16;
+        if (shaking && due > 3) due = 3;  // cap synthetic shake batch to one half-phase so 33 ms frames don't self-cancel (#168/#204)
         if (!due && !mot.hist_n) due = 1;
         for (uint64_t i = 0; i < due; i++) motion_push(now);
         // (the rest of a 5 ms step carried to the next read: #185 - set to now, it was dropped at every read, and the
@@ -1189,8 +1227,18 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
 // takes over at its first press; its icons and motion follow)
 static void use_pad(SDL_Gamepad *p) {
     if (!p || p == pad || SDL_GetGamepadID(p) == input_cappy_id() || motion_only_id(SDL_GetGamepadID(p))) return;
+    SDL_GamepadType gt = SDL_GetGamepadType(p);
+    bool fine = gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
+                gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
+                gt == SDL_GAMEPAD_TYPE_PS5;
+    pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+    if (!haptics_shutdown) dualsense_haptics_set_pad(p);
+#endif
     pad = p;
+    atomic_store(&pad_is_fine, fine);
     atomic_store(&primary_id, SDL_GetGamepadID(p));
+    pthread_mutex_unlock(&pad_rumble_lock);
     LOG("[input] gamepad: %s (%04x:%04x%s)\n", SDL_GetGamepadName(pad), SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad),
         SDL_GetGamepadSteamHandle(pad) ? ", Steam Input" : "");
     if (steam_motion_unhidden) {  // (what SDL lists: Steam's virtual controller and the Deck's own)
@@ -1249,25 +1297,33 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
         if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
+            pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+            dualsense_haptics_set_pad(NULL);
+#endif
             SDL_CloseGamepad(pad);
             pad = NULL;
-            atomic_store(&shake_pad_down, false);  // (its Shake button held as it went: no release comes - shook on)
+            atomic_store(&pad_is_fine, false);
             atomic_store(&primary_id, 0);
+            pthread_mutex_unlock(&pad_rumble_lock);
+            atomic_store(&shake_pad_down, false);  // (its Shake button held as it went: no release comes - shook on)
             int n = 0;  // (another one still connected takes over)
             SDL_JoystickID *ids = SDL_GetGamepads(&n);
             for (int i = 0; i < n && !pad; i++) if (ids[i] != e->gdevice.which) use_pad(SDL_GetGamepadFromID(ids[i]));
             SDL_free(ids);
             if (!pad) { note_family(); motion_open(); }
         } else {
+            pthread_mutex_lock(&pad_rumble_lock);
             SDL_Gamepad *p = SDL_GetGamepadFromID(e->gdevice.which);
             if (p) SDL_CloseGamepad(p);
+            pthread_mutex_unlock(&pad_rumble_lock);
             if (e->gdevice.which == motion_src_id) motion_open();
         }
         recompute_pad();
         break;
     case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
         if (e->gsensor.which == DSU_JOYSTICK_ID) {  // (hle/dsu.c)
-            if (e->gsensor.sensor == SDL_SENSOR_INVALID) { if (motion_src_id == DSU_JOYSTICK_ID) motion_open(); break; }
+            if (e->gsensor.sensor == SDL_SENSOR_INVALID) { if (motion_src_id == DSU_JOYSTICK_ID) { motion_src_id = 0; motion_open(); } break; }
             if (motion_src_id != DSU_JOYSTICK_ID) motion_use_dsu();
         }
         motion_event(&e->gsensor);
@@ -1294,6 +1350,25 @@ void input_handle_event(const SDL_Event *e) {
         if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && abs(e->gaxis.value) > 16000)
             kbprompts_note_device(false), pointer_note_device(true);
         recompute_pad();
+        if (pad) {
+            // Rising-edge detection for triggers bound to Spin / Up / Down / Screenshot actions (20413c8 miss)
+            static bool prev_lt, prev_rt;
+            bool lt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000;
+            bool rt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000;
+            if (lt && !prev_lt) {
+                if (g_settings.spin_pad == PADB_LTRIGGER) atomic_store(&spin_pad_pressed, true);
+                if (g_settings.shot_pad == PADB_LTRIGGER) atomic_store(&shot_pad_pressed, true);
+                if (g_settings.up_pad == PADB_LTRIGGER) atomic_store(&up_pad_pressed, true);
+                if (g_settings.down_pad == PADB_LTRIGGER) atomic_store(&down_pad_pressed, true);
+            }
+            if (rt && !prev_rt) {
+                if (g_settings.spin_pad == PADB_RTRIGGER) atomic_store(&spin_pad_pressed, true);
+                if (g_settings.shot_pad == PADB_RTRIGGER) atomic_store(&shot_pad_pressed, true);
+                if (g_settings.up_pad == PADB_RTRIGGER) atomic_store(&up_pad_pressed, true);
+                if (g_settings.down_pad == PADB_RTRIGGER) atomic_store(&down_pad_pressed, true);
+            }
+            prev_lt = lt; prev_rt = rt;
+        }
         {   // the shake button (Controls: "Shake button"): held -> the game sees a shaken controller (hid_sixaxis_states)
             int b = g_settings.motion_shake_pad;
             bool down = false;
@@ -1793,7 +1868,9 @@ static void fill_state(Cpu *c) {
         extern uint64_t odyssey_stage_ticks(void);
         static uint64_t spin_at;  // (the update it started at, + 1)
         uint64_t tick = odyssey_stage_ticks();
-        bool spin_press = atomic_exchange(&spin_pad_pressed, false) | atomic_exchange(&spin_key_pressed, false);
+        bool spin_pad = atomic_exchange(&spin_pad_pressed, false);
+        bool spin_key = atomic_exchange(&spin_key_pressed, false);
+        bool spin_press = spin_pad || spin_key;
         // (#154: turning the left stick moved and turned Mario - he drifted right - and the throw pressed near its end
         // could come out as a plain throw before the spin. A shake with Cappy on Mario's head is the game's own spin
         // throw, as the controller's motion gives it: the press shakes for 250 ms instead, the stick untouched.
@@ -1814,10 +1891,13 @@ static void fill_state(Cpu *c) {
             spin_angle = (float)dt * 0.78539816f;
             if (dt >= 10) b |= 1ull << BTN_Y;
         }
-        if (atomic_exchange(&shot_pad_pressed, false) | atomic_exchange(&shot_key_pressed, false)) input_screenshot();
-        if ((atomic_exchange(&up_pad_pressed, false) | atomic_exchange(&up_key_pressed, false)) && !menu)
+        bool shot_pad = atomic_exchange(&shot_pad_pressed, false), shot_key = atomic_exchange(&shot_key_pressed, false);
+        if (shot_pad || shot_key) input_screenshot();
+        bool up_pad = atomic_exchange(&up_pad_pressed, false), up_key = atomic_exchange(&up_key_pressed, false);
+        if ((up_pad || up_key) && !menu)
             atomic_store(&upflick_inject_until_ns, plat_now_ns() + 250000000ull);
-        if ((atomic_exchange(&down_pad_pressed, false) | atomic_exchange(&down_key_pressed, false)) && !menu)
+        bool down_pad = atomic_exchange(&down_pad_pressed, false), down_key = atomic_exchange(&down_key_pressed, false);
+        if ((down_pad || down_key) && !menu)
             atomic_store(&downflick_inject_until_ns, plat_now_ns() + 250000000ull);
         // Homing throw (Controls "Shake button and key", #137): a press throws Cappy (Y for 5 updates) and, 16 updates
         // later with Cappy out, shakes the controller for 250 ms - the homing attack. A shake while Cappy sits on
@@ -1950,15 +2030,21 @@ HLE_FUNC("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS
     LOG("[input] style set update event bound\n");
 }
 
-// Vibration: the SDK's vibration node graph and sead's vibration thread stay recompiled and send the game's HD rumble -
-// a low and a high band's amplitude for each device (left / right Joy-Con, or the two sides of a Pro Controller) -
+static void vibration_hd_sample(float out[4], const float value[4], float strength) {
+    for (int b = 0; b < 2; b++) {
+        float amp = value[2 * b], freq = value[2 * b + 1];
+        out[2 * b] = isfinite(amp) ? fminf(fmaxf(amp, 0), 1) * strength : 0;
+        out[2 * b + 1] = isfinite(freq) && freq > 0 ? freq : (b ? 320 : 160);
+    }
+}
+
+// Vibration: the SDK's recompiled vibration thread sends the game's HD rumble -
+// a low and a high band's amplitude and frequency for each side of the controller -
 // through the hid service (services/hid_set.c: SendVibrationValue(s)) to here: onto the gamepad's two motors, the
 // stronger side per band (low band: the low-frequency motor). Sent again while it lasts, so a value runs 250 ms at most:
 // a game that stops sending stops the rumble. Controls tab "Vibration" (`vibration` in settings.ini).
-// A Switch 2 controller over Bluetooth (runtime/switch2.c, settings.ini `switch2`) takes the value itself instead: both
-// bands' amplitude and frequency for each side, every value as the game sets it, played on its actuators at their 5 ms
-// sample rate - the HD rumble as on the console. value: the VibrationValue (low amplitude, low frequency, high
-// amplitude, high frequency).
+// Switch 2 controllers over Bluetooth and the primary DualSense with RenHDrum take both bands per side,
+// before the two-motor mix. The VibrationValue is low amplitude, low frequency, high amplitude, high frequency.
 void input_vibration(uint32_t handle, const float value[4]) {
     static float lo[2][2], hi[2][2];
     static float hd[2][2][4] = {{{0, 160, 0, 320}, {0, 160, 0, 320}}, {{0, 160, 0, 320}, {0, 160, 0, 320}}};
@@ -1971,23 +2057,36 @@ void input_vibration(uint32_t handle, const float value[4]) {
     if (player > 1) return;
     float amp_low = value[0], amp_high = value[2];
     lo[player][side] = isfinite(amp_low) ? amp_low : 0, hi[player][side] = isfinite(amp_high) ? amp_high : 0;
+    float strength = g_settings.rumble_strength > 0 && g_settings.rumble_strength <= 100 ? g_settings.rumble_strength / 100.0f : 1.0f;
     {   // (a Switch 2 controller over Bluetooth: the game's own values, both sides, as they come)
         uint32_t id = player == 1 ? input_cappy_id() : input_primary_id();
         if (id && switch2_owns(id)) {
             float *o = hd[player][side];
-            float strength = g_settings.rumble_strength > 0 && g_settings.rumble_strength <= 100 ? g_settings.rumble_strength / 100.0f : 1.0f;
-            if (!g_settings.rumble) strength = 0;
-            for (int b = 0; b < 2; b++) {
-                float a = value[2 * b], f = value[2 * b + 1];
-                o[2 * b] = isfinite(a) ? fminf(fmaxf(a, 0), 1) * strength : 0;
-                o[2 * b + 1] = isfinite(f) && f > 0 ? f : b ? 320 : 160;  // (the bands' neutral frequencies)
-            }
+            vibration_hd_sample(o, value, g_settings.rumble ? strength : 0);
             if (log) LOG("[input] rumble player %u side %d: %.2f @ %.0f Hz, %.2f @ %.0f Hz (Switch 2 controller)\n", player + 1,
                          side, o[0], o[1], o[2], o[3]);
             switch2_rumble_hd(id, (const float (*)[4])hd[player]);
             return;
         }
     }
+#ifdef _WIN32
+    if (player == 0 && dualsense_haptics_has_pad()) {
+        float sample[4];
+        vibration_hd_sample(sample, value, g_settings.rumble ? strength : 0);
+        pthread_mutex_lock(&pad_rumble_lock);
+        bool handled = dualsense_haptics_vibration(side, sample);
+        if (handled && (last_l[0] || last_h[0])) {
+            SDL_RumbleGamepad(pad, 0, 0, 0);
+            last_l[0] = last_h[0] = 0;
+        }
+        pthread_mutex_unlock(&pad_rumble_lock);
+        if (handled) {
+            if (log) LOG("[haptics] side %d: %.2f @ %.0f Hz, %.2f @ %.0f Hz\n",
+                         side, sample[0], sample[1], sample[2], sample[3]);
+            return;
+        }
+    }
+#endif
     float l = fmaxf(lo[player][0], lo[player][1]), h = fmaxf(hi[player][0], hi[player][1]);
     if (!g_settings.rumble) l = h = 0;
     // (the Joy-Cons' actuators are strong: the game's amplitudes are mostly 0.02-0.2, which an Xbox-style gamepad's
@@ -1995,11 +2094,7 @@ void input_vibration(uint32_t handle, const float value[4]) {
     // 0.015, nothing. Not on controllers with HD rumble or voice coils - Switch Pro, Joy-Con, DualSense: they take the
     // game's amplitudes as on the Switch. Boosted there, the game's steady footstep rumble (~0.1 while walking) became
     // a constant strong buzz on a Pro Controller - owner, 2026-11-15)
-    SDL_Gamepad *gp = pad;
-    SDL_GamepadType gt = gp ? SDL_GetGamepadType(gp) : SDL_GAMEPAD_TYPE_UNKNOWN;
-    bool fine = gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
-                gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
-                gt == SDL_GAMEPAD_TYPE_PS5;
+    bool fine = atomic_load(&pad_is_fine);
     if (fine) {
         l = l < 0.015f ? 0 : fminf(l, 1);
         h = h < 0.015f ? 0 : fminf(h, 1);
@@ -2007,7 +2102,6 @@ void input_vibration(uint32_t handle, const float value[4]) {
         l = l < 0.015f ? 0 : (fminf(l, 1) + powf(fminf(l, 1), 0.4f)) * 0.5f;
         h = h < 0.015f ? 0 : (fminf(h, 1) + powf(fminf(h, 1), 0.4f)) * 0.5f;
     }
-    float strength = g_settings.rumble_strength > 0 && g_settings.rumble_strength <= 100 ? g_settings.rumble_strength / 100.0f : 1.0f;
     l *= strength, h *= strength;
     uint16_t L = (uint16_t)(l * 65535.0f), H = (uint16_t)(h * 65535.0f);
     uint64_t now = plat_now_ns();
@@ -2015,11 +2109,10 @@ void input_vibration(uint32_t handle, const float value[4]) {
     last_l[player] = L, last_h[player] = H, last_ns[player] = now;
     if (log) LOG("[input] rumble player %u %.2f %.2f\n", player + 1, L / 65535.0, H / 65535.0);
     if (player == 1) { input_cappy_rumble(L / 65535.0f, H / 65535.0f); return; }
-    // (by its id, looked up now: the game's thread here, while the event thread may close `pad` when the controller is
-    // unplugged - a closed gamepad's pointer was used)
-    SDL_JoystickID id = (SDL_JoystickID)input_primary_id();
-    SDL_Gamepad *p = id ? SDL_GetGamepadFromID(id) : NULL;
-    if (p) SDL_RumbleGamepad(p, L, H, (L | H) ? 250 : 0);
+    // (held under pad_rumble_lock so SDL_CloseGamepad on the event thread cannot race with SDL_RumbleGamepad)
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (pad) SDL_RumbleGamepad(pad, L, H, (L | H) ? 250 : 0);
+    pthread_mutex_unlock(&pad_rumble_lock);
 }
 
 HLE_FUNC("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", hid_init_vibration) { (void)c; }
