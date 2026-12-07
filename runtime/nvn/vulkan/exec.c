@@ -263,6 +263,7 @@ static void queue_submit_now(const SubJob *j);
 
 static void *submitter(void *a) {
     (void)a;
+    plat_thread_guest_priority(true);
     t_submitter = true;
     for (;;) {
         pthread_mutex_lock(&sq_mx);
@@ -1347,6 +1348,7 @@ static void dq_run(DqHdr *h) {
 
 static void *dq_main(void *arg) {
     (void)arg;
+    plat_thread_guest_priority(true);
     for (;;) {
         uint64_t r = atomic_load_explicit(&dq_r, memory_order_relaxed);
         uint64_t w = atomic_load_explicit(&dq_w, memory_order_acquire);
@@ -1411,6 +1413,7 @@ static bool dq_enabled(void) {
 
 // (render thread) wait until the recording thread has made every queued call
 static _Atomic uint64_t dq_producer;  // (the thread queueing: the render thread)
+static _Atomic uint64_t g_dq_sync_ns;
 static void dq_sync(void) {
     if (!dq_on) return;
     {   // (diagnostic: another thread syncing records into the command buffer the recording thread may still be filling)
@@ -1425,6 +1428,8 @@ static void dq_sync(void) {
     // (the queueing thread: what it added but hasn't published yet, first)
     if (atomic_load_explicit(&dq_producer, memory_order_relaxed) == (uint64_t)(uintptr_t)pthread_self()) dq_publish();
     uint64_t w = atomic_load_explicit(&dq_w, memory_order_relaxed);
+    if ((int64_t)(atomic_load_explicit(&dq_r, memory_order_acquire) - w) >= 0) return;
+    uint64_t s0 = plat_now_ns();
     int spin = 0;
     uint64_t t0 = 0;
     // (until the worker is at or PAST w, not exactly at it: a thread other than the render thread syncs too - a texture
@@ -1447,6 +1452,7 @@ static void dq_sync(void) {
             sched_yield();
         }
     }
+    atomic_fetch_add_explicit(&g_dq_sync_ns, plat_now_ns() - s0, memory_order_relaxed);
 }
 
 // (render thread) room for a packet of `size` payload bytes; dq_push adds it
@@ -2181,10 +2187,16 @@ bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 // present_ns: time in backend_present's acquire/blit/present.
 extern uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (device.c: the last present's parts)
 extern _Atomic uint64_t g_last_prefetch_ns;  // (textures.c: last vk_tex_prefetch duration)
+extern _Atomic uint64_t g_rq_idle_ns, g_rq_frame_ns, g_rq_destroy_ns;  // (rqueue.c)
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     static uint64_t last_t, l_exec, l_sub, l_wait, l_draws, l_subs;
+    static uint64_t l_idle, l_fdec, l_tdes, l_dqs;
     static int nauto;
     uint64_t now = SDL_GetTicksNS();
+    uint64_t cur_idle = atomic_load_explicit(&g_rq_idle_ns, memory_order_relaxed);
+    uint64_t cur_fdec = atomic_load_explicit(&g_rq_frame_ns, memory_order_relaxed);
+    uint64_t cur_tdes = atomic_load_explicit(&g_rq_destroy_ns, memory_order_relaxed);
+    uint64_t cur_dqs = atomic_load_explicit(&g_dq_sync_ns, memory_order_relaxed);
     static int env_init;
     static uint64_t env_hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: explicit override)
     if (!env_init) {
@@ -2206,14 +2218,18 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
             if (!prof) nauto++;
             uint64_t dt = now - last_t, ex = cum_exec - l_exec, sb = cum_exec_sub - l_sub, wt = cum_wait - l_wait;
             uint64_t pf = atomic_load_explicit(&g_last_prefetch_ns, memory_order_relaxed);
-            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (list %.1f, submit %.1f, GPU waits %.1f) + present %.1f + prefetch %.1f + other %.1f; %llu draws, "
+            uint64_t rqi = cur_idle - l_idle, fdec = cur_fdec - l_fdec, tdes = cur_tdes - l_tdes, dqs = cur_dqs - l_dqs;
+            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (list %.1f, submit %.1f, dq_sync %.1f, GPU waits %.1f) + present %.1f + prefetch %.1f + rq_idle %.1f + frame_done %.1f + tex_free %.1f + other %.1f; %llu draws, "
                 "%llu submits, compiles %d, links %d; present: GPU wait %.1f, acquire %.1f, present call %.1f\n",
-                (unsigned long long)frame, dt / 1e6, ex / 1e6, (ex > sb ? ex - sb : 0) / 1e6, sb / 1e6, wt / 1e6, present_ns / 1e6, pf / 1e6,
-                ((double)dt - ex - present_ns - pf) / 1e6, (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
+                (unsigned long long)frame, dt / 1e6, ex / 1e6, (ex > sb ? ex - sb : 0) / 1e6, sb / 1e6, dqs / 1e6, wt / 1e6,
+                present_ns / 1e6, pf / 1e6, rqi / 1e6, fdec / 1e6, tdes / 1e6,
+                ((double)dt - ex - present_ns - pf - rqi - fdec - tdes) / 1e6,
+                (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
                 atomic_load(&stat_compiles), atomic_load(&stat_links), g_pw_wait_ns / 1e6, g_pw_acquire_ns / 1e6, g_pw_present_ns / 1e6);
         }
     }
     last_t = now; l_exec = cum_exec; l_sub = cum_exec_sub; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
+    l_idle = cur_idle; l_fdec = cur_fdec; l_tdes = cur_tdes; l_dqs = cur_dqs;
 }
 
 // Off-render-thread memory & VRAM telemetry snapshot (eliminates 48-71 ms D3DKMT / K32GetProcessMemoryInfo
@@ -4035,8 +4051,7 @@ static bool preload_room(bool known) {
         used = plat_resident_bytes();
         atomic_store_explicit(&cached_used, used, memory_order_relaxed);
     }
-    uint64_t soft = (b * 3) / 4;
-    if (soft > (8ull << 30)) soft = 8ull << 30;
+    uint64_t soft = (b * 3) / 4;  // 12 GB on >=24 GB PCs (budget 16 GB), 3-6 GB on <=16 GB PCs
     uint64_t lim = known ? b : soft;
     bool over = used && used > lim;
     if (known) {
@@ -4665,12 +4680,11 @@ static void drawn_add(Prog *p, bool held) {
     pthread_mutex_lock(&drawn_lock);
     drawn_load();
     bool changed = drawn_insert(h, held || builds_block());
-    bool save = changed && ++drawn_new >= 100 && !held;  // (also now and then: a killed run keeps it)
+    if (changed) drawn_new++;
     pthread_mutex_unlock(&drawn_lock);
-    if (save) vk_drawn_programs_save();
-    if (changed && held) {
-        atomic_fetch_add(&g_lists_dirty, 1);  // (saved by the autosave, without the pipeline cache)
-    }
+    // Never write cache/drawn_programs.bin synchronously on the render thread (NTFS + AV scan = 15-35 ms stall);
+    // let the background autosave_thread flush it off-thread.
+    if (changed) atomic_fetch_add(&g_lists_dirty, 1);
 }
 
 static void remember_frame_hold(Prog *p) {

@@ -924,15 +924,19 @@ static void pcache_autosave(void) {
     unsigned pdirty = atomic_load(&g_pcache_dirty);
     unsigned ldirty = atomic_load(&g_lists_dirty);
     if (!pdirty && !ldirty) return;
-    // Defer the heavy vkGetPipelineCacheData() dump (hundreds of MB) to when the menu is open or >=180 s intervals
-    // with >=32 real shader compiles (never during kingdom arrival/warming, which is the busiest CPU/RAM moment);
-    // small recipe/drawn lists still save every 30 s.
+    // Never run the multi-second vkGetPipelineCacheData() dump during active play or brief menu toggles:
+    // on a large cache it allocates ~850 MB and locks the driver's VkPipelineCache mutex for 3+ seconds,
+    // stalling any shader/pipeline creation on kingdom arrival (248 ms spike). Full cache saves on clean
+    // exit (quick_exit_handler); only opt-in ODYSSEY_AUTOSAVE_PCACHE=1 enables mid-play cache dumps.
+    // Small recipe/drawn lists (~2-5 ms, lock-free snapshot) still save in the background every 60 s.
+    static int pcache_midplay = -1;
+    if (pcache_midplay < 0) pcache_midplay = getenv("ODYSSEY_AUTOSAVE_PCACHE") && atoi(getenv("ODYSSEY_AUTOSAVE_PCACHE"));
     bool quiet = !menu_overlay_lockfree();
     uint64_t pcache_every = 180000000000ull;
     if (atomic_load(&autosave_ns) * 60 > pcache_every) pcache_every = atomic_load(&autosave_ns) * 60;
-    bool want_pcache = pdirty > 0 && ((quiet && now - last_pcache >= 15000000000ull) ||
-                                      (pdirty >= 32 && now - last_pcache >= pcache_every));
-    bool want_lists = ldirty > 0 && now - last_list >= 30000000000ull;
+    bool want_pcache = pcache_midplay && pdirty > 0 && ((quiet && now - last_pcache >= 15000000000ull) ||
+                                                        (pdirty >= 32 && now - last_pcache >= pcache_every));
+    bool want_lists = ldirty > 0 && now - last_list >= 60000000000ull;
     if (!want_pcache && !want_lists) return;
     if (want_pcache) {
         last_pcache = last_list = now;

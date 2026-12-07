@@ -1634,9 +1634,9 @@ void vk_tex_prefetch(void) {
     static bool idle_loading;
     uint64_t inits = nvn_texture_inits();
     if (inits == idle_inits && loading == idle_loading) return;
-    // In play, cap prefetched textures at 1 MB when ASTC is GPU-decoded/native (prevents a single multi-MB upload
-    // + compute decode from overshooting the 0.75-1.5 ms frame budget); keep 256 KB for CPU-decoded ASTC.
-    uint64_t play_cap = (g_vk.feat_astc || vk_astc_gpu_ready()) ? (1u << 20) : (256u << 10);
+    // In play, cap prefetched textures at 512 KB when ASTC is GPU-decoded/native (prevents a single large upload
+    // + compute decode from overshooting the 0.75-1.5 ms 120 FPS budget); keep 256 KB for CPU-decoded ASTC.
+    uint64_t play_cap = (g_vk.feat_astc || vk_astc_gpu_ready()) ? (512u << 10) : (256u << 10);
     NvnTexture *c[64];
     int n = nvn_untouched_textures(c, 64, loading ? 0 : play_cap);
     if (!n) { idle_inits = inits, idle_loading = loading; return; }

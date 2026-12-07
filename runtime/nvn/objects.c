@@ -980,6 +980,13 @@ static void tex_finalized(NvnTexture *t) {
     pthread_mutex_unlock(&g_tex_lock);
 }
 
+bool nvn_texture_is_dead(const NvnTexture *t) {
+    pthread_mutex_lock(&g_tex_lock);
+    bool dead = t && t->live <= 0;
+    pthread_mutex_unlock(&g_tex_lock);
+    return dead;
+}
+
 // Per present: GPU resources of the textures whose time came. (Released outside g_tex_lock: the renderer takes its
 // lock first and then this one, debug logging. A texture initialized again meanwhile just gets a new image.)
 static void tex_process_releases(void) {
@@ -989,7 +996,7 @@ static void tex_process_releases(void) {
     g_presents++;
     if (!g_tex_nrelease) { pthread_mutex_unlock(&g_tex_lock); return; }
     // Pace destruction bursts (32/frame normally, 64 when >512 queued) so a stage unload or streaming tick never
-    // blocks the game main thread on 256 consecutive vk_render_lock() acquisitions in one frame.
+    // floods the render queue in one frame.
     int cap = g_tex_nrelease > 512 ? 64 : 32;
     size_t k = 0;
     for (size_t i = 0; i < g_tex_nrelease; i++) {
@@ -1000,7 +1007,13 @@ static void tex_process_releases(void) {
     }
     g_tex_nrelease = k;
     pthread_mutex_unlock(&g_tex_lock);
-    for (int i = 0; i < n; i++) backend_texture_destroyed(due[i]);
+    // Dispatch destruction onto the render thread when enabled so the game main thread never stalls on
+    // vk_render_lock() right after pushing RQ_PRESENT while the render thread is presenting / prefetching.
+    bool rq = rq_enabled();
+    for (int i = 0; i < n; i++) {
+        if (rq) rq_push(RQ_TEX_DESTROY, due[i], 0);
+        else backend_texture_destroyed(due[i]);
+    }
 }
 
 // Live textures with guest storage the renderer hasn't touched yet (textures.c vk_tex_prefetch): up to max, a scan that

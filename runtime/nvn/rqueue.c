@@ -155,6 +155,7 @@ void rq_ask_mid_serve(uint64_t seq) {
 }
 bool rq_paint_window(void) { return atomic_load(&q_done) < atomic_load(&prio_window); }
 void rq_ask_stats(uint64_t *served, uint64_t *early) { *served = prio_served, *early = prio_early; }
+_Atomic uint64_t g_rq_idle_ns, g_rq_frame_ns, g_rq_destroy_ns;  // (vulkan/exec.c [hitch] breakdown)
 static void *render_thread(void *arg) {
     (void)arg;
     RT_THREAD_NAME("render");
@@ -203,7 +204,9 @@ static void *render_thread(void *arg) {
                 }
             }
             if (q_head != q_tail) break;
+            uint64_t iw0 = plat_now_ns();
             pthread_cond_wait(&q_cv, &q_mx);
+            atomic_fetch_add_explicit(&g_rq_idle_ns, plat_now_ns() - iw0, memory_order_relaxed);
         }
         RqItem it = q[q_head % RQ_N];
         pthread_mutex_unlock(&q_mx);
@@ -226,8 +229,20 @@ static void *render_thread(void *arg) {
             __atomic_store_n(&s->signaled, 1, __ATOMIC_RELEASE);
             break;
         }
-        case RQ_FRAME: backend_frame_done(it.p, it.a); break;
+        case RQ_FRAME: {
+            uint64_t ft0 = plat_now_ns();
+            backend_frame_done(it.p, it.a);
+            atomic_fetch_add_explicit(&g_rq_frame_ns, plat_now_ns() - ft0, memory_order_relaxed);
+            break;
+        }
         case RQ_PRESENT: backend_present(it.p); atomic_fetch_sub(&q_presents, 1); break;
+        case RQ_TEX_DESTROY: {
+            extern bool nvn_texture_is_dead(const NvnTexture *t);
+            uint64_t dt0 = plat_now_ns();
+            if (nvn_texture_is_dead(it.p)) backend_texture_destroyed(it.p);
+            atomic_fetch_add_explicit(&g_rq_destroy_ns, plat_now_ns() - dt0, memory_order_relaxed);
+            break;
+        }
         case RQ_ODYSSEY_POSE: odyssey_pose_render_frame(it.p); break;
 #ifndef __APPLE__
         case RQ_EXTRA_FRAME: { extern void renderer_extra_frame(bool on); renderer_extra_frame(it.a != 0); break; }
