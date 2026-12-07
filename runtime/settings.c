@@ -73,6 +73,7 @@ Settings g_settings = {
     .antialias = AA_OFF,  // (owner 2026-11-20: the defaults for everyone - Off)
     .rumble = true,
     .rumble_strength = 100,
+    .renhdrum = true,
     .motion = true,
     .motion_shake_pad = -1,
     .motion_shake_key = 514,  // (BIND_MOUSE_MIDDLE: the middle mouse button - nothing else uses it by default)
@@ -532,6 +533,7 @@ void settings_load(void) {
         else if (!strcmp(key, "overlay_position")) g_settings.overlay_position = atoi(val) != 0;
         else if (!strcmp(key, "vibration")) g_settings.rumble = atoi(val) != 0;
         else if (!strcmp(key, "vibration_strength")) { int v = atoi(val); g_settings.rumble_strength = v >= 25 && v <= 100 ? v : 100; }
+        else if (!strcmp(key, "renhdrum")) g_settings.renhdrum = atoi(val) != 0;
         else if (!strcmp(key, "switch2")) { int v = atoi(val); g_settings.switch2 = v >= 0 && v <= 2 ? v : 0; }
         else if (!strcmp(key, "motion")) g_settings.motion = atoi(val) != 0;
         else if (!strcmp(key, "motion_invert_x")) g_settings.motion_invert_x = atoi(val) != 0;
@@ -781,6 +783,7 @@ void settings_save(void) {
             g_settings.overlay_render, g_settings.overlay_position);
     fprintf(f, "vibration = %d\n", g_settings.rumble);
     fprintf(f, "vibration_strength = %d\n", g_settings.rumble_strength);
+    fprintf(f, "renhdrum = %d\n", g_settings.renhdrum);
     fprintf(f, "switch2 = %d\n", g_settings.switch2);
     fprintf(f, "motion = %d\n", g_settings.motion);
     fprintf(f, "motion_invert_x = %d\n", g_settings.motion_invert_x);
@@ -1009,7 +1012,7 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     KEEP(spin_pad); KEEP(spin_key); KEEP(shot_pad); KEEP(shot_key); KEEP(amiibo); KEEP(first_person_mario);
     KEEP(up_pad); KEEP(up_key); KEEP(down_pad); KEEP(down_key); KEEP(controller_style);
     KEEP(walk_pad); KEEP(walk_key); KEEP(walk_mode); KEEP(walk_speed);
-    KEEP(mouse_no_recenter); KEEP(mouse_smoothing); KEEP(rumble); KEEP(rumble_strength); KEEP(switch2);
+    KEEP(mouse_no_recenter); KEEP(mouse_smoothing); KEEP(rumble); KEEP(rumble_strength); KEEP(renhdrum); KEEP(switch2);
     KEEP(stick_deadzone_l); KEEP(stick_deadzone_r); KEEP(stick_range_l); KEEP(stick_range_r); KEEP(motion_gyro_sens);
     KEEP(shake_homing); KEEP(dsu); KEEP(dsu_port); KEEP(dsu_slot);
     memcpy(g_settings.dsu_host, keep.dsu_host, sizeof keep.dsu_host);

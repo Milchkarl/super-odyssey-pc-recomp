@@ -769,3 +769,14 @@ dist:
 
 build/test_shaders: tools/test_shaders.m runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h
 	$(CLANG) -O1 -fobjc-arc -framework Metal -framework Foundation -o $@ tools/test_shaders.m runtime/nvn/maxwell/translate.c
+
+# NSZ / XCZ / NSP + HtmlDocument manual extraction tests (tests/nsz_test.c: #182, #157).
+NSZ_TEST := $(B)/test_nsz$(if $(filter windows,$(PLATFORM)),.exe)
+$(NSZ_TEST): tests/nsz_test.c runtime/nxpkg.c runtime/nxcrypto.c runtime/nxpkg.h runtime/nxcrypto.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Wno-unused-function -Wno-format -Iruntime $(OSFLAGS) \
+		-o $@ tests/nsz_test.c runtime/nxpkg.c runtime/nxcrypto.c -l:libzstd.a
+
+.PHONY: test-nsz
+test-nsz: $(NSZ_TEST)
+	$(NSZ_TEST)

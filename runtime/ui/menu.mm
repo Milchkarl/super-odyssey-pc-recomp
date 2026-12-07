@@ -8,6 +8,10 @@
 #include <string>
 #include "../hle/dsu.h"
 extern "C" void input_controller_style_changed(void);  // (hle/input.c: Controls > Controller type)
+#ifdef _WIN32
+extern "C" void input_haptics_refresh(void);           // (hle/input.c: Controls > DualSense HD haptics)
+extern "C" const char *dualsense_haptics_status(void); // (hle/dualsense_haptics.c: live RenHDrum status)
+#endif
 #include <SDL3/SDL.h>
 #include <ctype.h>
 #include <math.h>
@@ -2712,6 +2716,15 @@ static void tab_about(void) {
             g_settings.rumble_strength = pct[i];
     }
 #ifdef _WIN32
+    {
+        if (!g_settings.rumble) opt_disable_next();
+        opt_next_note(dualsense_haptics_status());
+        if (opt_toggle("DualSense HD haptics (RenHDrum)", &g_settings.renhdrum, true,
+                       "Play the Switch's HD rumble natively on a Sony DualSense or DualSense Edge controller through "
+                       "RenHDrum (USB HD haptics or Bluetooth). Place renhdrum.dll next to SuperOdysseyRecomp.exe and "
+                       "disable Steam Input for the controller. Off: standard two-motor rumble. Applies at once."))
+            input_haptics_refresh();
+    }
     {   // runtime/switch2*.c (settings.ini `switch2`; 2 also logs every Bluetooth device, kept as it is here)
         bool on = g_settings.switch2 != 0;
         if (opt_toggle("Switch 2 controllers (Bluetooth)", &on, false,

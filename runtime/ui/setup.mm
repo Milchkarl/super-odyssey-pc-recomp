@@ -128,7 +128,7 @@ static void find_game(const std::string &dir, int depth, std::string &exefs, std
         std::string n = e->d_name;
         if (n[0] == '.') continue;
         std::string ext = ext_of(n);
-        if (package.empty() && (ext == ".xci" || ext == ".nsp")) package = dir + "/" + n;
+        if (package.empty() && (ext == ".xci" || ext == ".nsp" || ext == ".nsz" || ext == ".xcz")) package = dir + "/" + n;
         if (n != "StageData" && n != "ObjectData" && is_dir(dir + "/" + n)) sub.push_back(dir + "/" + n);
     }
     closedir(d);
@@ -191,17 +191,23 @@ static std::string g_notice;    // a problem with a choice, shown under it
 static int g_notice_row = -1;
 
 enum { ROW_GAME, ROW_UPDATE, ROW_KEYS, ROW_DEST };
-static bool game_is_package(const std::string &g) { std::string e = ext_of(g); return e == ".nsp" || e == ".xci"; }
+static bool game_is_package(const std::string &g) {
+    std::string e = ext_of(g);
+    return e == ".nsp" || e == ".xci" || e == ".nsz" || e == ".xcz";
+}
 
 static void choose_game(const std::string &p) {
     pthread_mutex_lock(&g_lock);
     g_pick_game = p;
     g_notice.clear(), g_notice_row = -1;
     std::string e = ext_of(p);
+#ifdef __APPLE__
     if (e == ".nsz" || e == ".xcz") {
-        g_notice = "Compressed NSZ / XCZ files can't be read: decompress it to an NSP / XCI first.", g_notice_row = ROW_GAME;
+        g_notice = "Compressed NSZ / XCZ files aren't supported on macOS yet: decompress it to an NSP / XCI first.", g_notice_row = ROW_GAME;
         g_pick_game.clear();
-    } else if (game_is_package(p) && g_keys.empty()) {
+    } else
+#endif
+    if (game_is_package(p) && g_keys.empty()) {
         g_keys = find_keys(p);
     }
     pthread_mutex_unlock(&g_lock);
@@ -337,6 +343,13 @@ static bool files_from_package(const std::string &root, const std::string &pkg, 
     set_step(u ? "Writing the game data with the update (checking every block)..." : "Writing the game data (checking every block)...");
     bool ok = u ? nxpkg_extract_romfs_patched(p, u, (root + "/romfs.bin").c_str(), data_progress, why, sizeof why)
                 : nxpkg_extract_romfs(p, (root + "/romfs.bin").c_str(), data_progress, why, sizeof why);
+    if (ok && (nxpkg_has_manual(u) || nxpkg_has_manual(p))) {
+        set_step("Extracting the Action Guide...");
+        char mwhy[256] = "";
+        NxPkg *mp = nxpkg_has_manual(u) ? u : p;
+        if (!nxpkg_extract_manual(mp, (root + "/manual").c_str(), mwhy, sizeof mwhy))
+            LOG("[setup] Action Guide extraction skipped: %s\n", mwhy);
+    }
     nxpkg_close(p), nxpkg_close(u);
     if (!ok) { fail("Reading the game file failed", why); return false; }
     set_step("Copying the videos...");
@@ -357,9 +370,9 @@ static bool files_from_folder(const std::string &root, const std::string &src) {
     find_game(src, 0, exefs, romfs, package);
     LOG("[setup] exefs: %s, romfs: %s\n", exefs.empty() ? "(none)" : exefs.c_str(), romfs.empty() ? "(none)" : romfs.c_str());
     if (exefs.empty() || romfs.empty()) {
-        if (!package.empty()) fail("That folder holds a game file", "Choose the NSP or XCI file itself (NSP / XCI file), with your prod.keys.");
+        if (!package.empty()) fail("That folder holds a game file", "Choose the NSP, XCI, NSZ, or XCZ file itself (Game file), with your prod.keys.");
         else if (g_scan_errno == EPERM || g_scan_errno == EACCES) fail("No access to that folder", "Copy the game files to a folder you own and choose that.");
-        else fail("No game files found there", "Choose your NSP or XCI file, or the folder with the extracted game (exefs and romfs).");
+        else fail("No game files found there", "Choose your NSP / XCI / NSZ / XCZ file, or the folder with the extracted game (exefs and romfs).");
         return false;
     }
     if (loader_peek_game((exefs + "/main").c_str()) != GAME_ODYSSEY) {
@@ -1543,18 +1556,18 @@ void setup_draw(float scale, void *font_v, void *font_big_v) {
             ImGui::SetWindowFontScale(1);
             ImGui::PopStyleColor();
         } else {
-        row("1. Your game: Super Mario Odyssey", game, "An NSP or XCI dumped from your console, or the extracted folder",
+        row("1. Your game: Super Mario Odyssey", game, "An NSP, XCI, NSZ, or XCZ dumped from your console, or the extracted folder",
             textw, scale, ROW_GAME, notice, notice_row);
         if (update_supported())
-            row("2. Update 1.4.1 (optional)", update, pkg ? "The 1.4.1 update dumped from your console, as an NSP"
-                                                            : "For an NSP or XCI game file", textw, scale,
+            row("2. Update 1.4.1 (optional)", update, pkg ? "The 1.4.1 update dumped from your console, as an NSP or NSZ"
+                                                            : "For an NSP, XCI, NSZ, or XCZ game file", textw, scale,
                 ROW_UPDATE, notice, notice_row, !pkg);
         else
             row("2. Update 1.4.1", "", "Not supported yet - planned for a later version", textw, scale, ROW_UPDATE, notice, notice_row, true);
         if (pkg || !keys.empty())
             row("3. prod.keys", keys, "The prod.keys dumped from your own console", textw, scale, ROW_KEYS, notice, notice_row);
         else
-            row("3. prod.keys", "", "Only needed for an NSP or XCI file", textw, scale, ROW_KEYS, notice, notice_row, true);
+            row("3. prod.keys", "", "Only needed for an NSP, XCI, NSZ, or XCZ file", textw, scale, ROW_KEYS, notice, notice_row, true);
         row("4. Install the game to", dest, "", textw, scale, ROW_DEST, notice, notice_row);
         ImGui::Dummy(ImVec2(0, 16 * scale));
         bool ready = !game.empty() && (!pkg || !keys.empty());
@@ -1630,7 +1643,11 @@ bool setup_run(const char *root) {
         bool busy = g_state.load() == ST_BUSY;
         switch (busy ? (int)DLG_NONE : g_want_dialog.exchange(DLG_NONE)) {
         case DLG_GAME_FILE: {
+#ifdef __APPLE__
             static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI)", "nsp;xci"}};
+#else
+            static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI, NSZ, XCZ)", "nsp;xci;nsz;xcz"}};
+#endif
             SDL_ShowOpenFileDialog(picked_game, NULL, w, f, 1, NULL, false);
             break;
         }
@@ -1642,7 +1659,11 @@ bool setup_run(const char *root) {
         }
         case DLG_DEST: SDL_ShowOpenFolderDialog(picked_dest, NULL, w, g_here.c_str(), false); break;
         case DLG_UPDATE: {
+#ifdef __APPLE__
             static const SDL_DialogFileFilter f[] = {{"Update (NSP)", "nsp"}};
+#else
+            static const SDL_DialogFileFilter f[] = {{"Update (NSP, NSZ)", "nsp;nsz"}};
+#endif
             SDL_ShowOpenFileDialog(picked_update, NULL, w, f, 1, NULL, false);
             break;
         }

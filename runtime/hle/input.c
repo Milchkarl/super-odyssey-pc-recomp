@@ -51,6 +51,18 @@ static _Atomic bool pad_is_fine;  // (Switch Pro / Joy-Con / DualSense: cached o
 static pthread_mutex_t pad_rumble_lock = PTHREAD_MUTEX_INITIALIZER;  // guards pad close vs SDL_RumbleGamepad
 #ifdef _WIN32
 static bool haptics_shutdown;
+static _Atomic bool haptics_refresh_pending;
+
+void input_haptics_refresh(void) {
+    atomic_store(&haptics_refresh_pending, true);
+}
+
+static void haptics_apply_pending(void) {
+    if (!atomic_exchange(&haptics_refresh_pending, false)) return;
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (!haptics_shutdown) dualsense_haptics_set_pad(pad);
+    pthread_mutex_unlock(&pad_rumble_lock);
+}
 
 void input_haptics_shutdown(void) {
     pthread_mutex_lock(&pad_rumble_lock);
@@ -580,6 +592,9 @@ void hle__ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE(Cpu *c) {
 // no menu / name entry / installer up, the setting on); otherwise it is free and shown as usual.
 extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
 void input_mouse_window(SDL_Window *w) {
+#ifdef _WIN32
+    haptics_apply_pending();
+#endif
     input_cappy_service(input_primary_id());
     bool want = w && g_settings.mouse_camera && !host_test && !menu_input_captured() && SDL_GetKeyboardFocus() == w &&
                 !in_game_menu();  // (in the game's menus the pointer is free: it points at their items)
