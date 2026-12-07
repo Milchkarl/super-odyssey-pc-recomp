@@ -493,11 +493,13 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
     pthread_mutex_unlock(&cq_lock);
 }
 
+static _Atomic uint64_t g_sub_reset_ns, g_vcache_ns;
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
         wait_why = "ring slot";
         vk_wait_seq(s->seq);
+        uint64_t sr0 = plat_now_ns();
         cq_resolve_done(s->seq);
         if (s->ts) {  // (profiling) GPU time of that submission
             uint64_t t[2];
@@ -507,6 +509,7 @@ static Sub *sub(void) {
             s->ts = false;
         }
         for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
+        atomic_fetch_add_explicit(&g_sub_reset_ns, plat_now_ns() - sr0, memory_order_relaxed);
         s->cur_pool = 0;
         s->seq = submit_seq + 1;
         s->main_begun = s->upload_begun = false;
@@ -1353,8 +1356,14 @@ static void *dq_main(void *arg) {
         uint64_t r = atomic_load_explicit(&dq_r, memory_order_relaxed);
         uint64_t w = atomic_load_explicit(&dq_w, memory_order_acquire);
         if (r == w) {
-            int spin = 0;
-            while (r == atomic_load_explicit(&dq_w, memory_order_acquire) && spin < 4000) { SDL_CPUPauseInstruction(); spin++; }
+            // Spin up to 250 us before sleeping on the condvar so dq_main stays hot across render passes within
+            // an active frame (avoids repeated OS kernel mutex/condvar wakeup jitter on Windows mid-frame) while
+            // still sleeping during the inter-frame vsync/idle gap.
+            uint64_t spin_t0 = plat_now_ns();
+            for (int spin = 0; r == atomic_load_explicit(&dq_w, memory_order_acquire); spin++) {
+                SDL_CPUPauseInstruction();
+                if ((spin & 255) == 255 && plat_now_ns() - spin_t0 >= 250000ull) break;
+            }
             if (r == atomic_load_explicit(&dq_w, memory_order_acquire)) {
                 // (sleeping: dq_sleeping, then dq_w checked again - both sequentially consistent, as dq_push's store of
                 // dq_w and its read of dq_sleeping: one side always sees the other. With release / acquire only, both
@@ -1375,10 +1384,12 @@ static void *dq_main(void *arg) {
             }
             continue;
         }
+        int batch_n = 0;
         while (r != w) {
             DqHdr *h = (DqHdr *)(dq_ring + r % DQ_RING);
             if (h->op != DQ_SKIP) dq_run(h);
             r += h->size;
+            if ((++batch_n & 63) == 0) atomic_store_explicit(&dq_r, r, memory_order_release);
         }
         atomic_store_explicit(&dq_r, r, memory_order_release);
     }
@@ -2186,12 +2197,12 @@ bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 // in active play by default, capped to 25 lines/session) with where the frame's time went.
 // present_ns: time in backend_present's acquire/blit/present.
 extern uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (device.c: the last present's parts)
-extern _Atomic uint64_t g_last_prefetch_ns;  // (textures.c: last vk_tex_prefetch duration)
+extern _Atomic uint64_t g_last_prefetch_ns, g_tex_create_ns, g_tex_upload_ns;  // (textures.c)
 extern _Atomic uint64_t g_rq_idle_ns, g_rq_frame_ns, g_rq_destroy_ns;  // (rqueue.c)
 extern _Atomic uint64_t g_gt_sync_ns, g_gt_ask_ns, g_gt_gate_ns, g_gt_vsync_ns;
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     static uint64_t last_t, l_exec, l_sub, l_wait, l_draws, l_subs;
-    static uint64_t l_idle, l_fdec, l_tdes, l_dqs;
+    static uint64_t l_idle, l_fdec, l_tdes, l_dqs, l_tcr, l_tup, l_vc, l_srst;
     static uint64_t l_gsync, l_gask, l_ggate, l_gvsync;
     static int nauto;
     uint64_t now = SDL_GetTicksNS();
@@ -2199,6 +2210,10 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     uint64_t cur_fdec = atomic_load_explicit(&g_rq_frame_ns, memory_order_relaxed);
     uint64_t cur_tdes = atomic_load_explicit(&g_rq_destroy_ns, memory_order_relaxed);
     uint64_t cur_dqs = atomic_load_explicit(&g_dq_sync_ns, memory_order_relaxed);
+    uint64_t cur_tcr = atomic_load_explicit(&g_tex_create_ns, memory_order_relaxed);
+    uint64_t cur_tup = atomic_load_explicit(&g_tex_upload_ns, memory_order_relaxed);
+    uint64_t cur_vc = atomic_load_explicit(&g_vcache_ns, memory_order_relaxed);
+    uint64_t cur_srst = atomic_load_explicit(&g_sub_reset_ns, memory_order_relaxed);
     uint64_t cur_gsync = atomic_load_explicit(&g_gt_sync_ns, memory_order_relaxed);
     uint64_t cur_gask = atomic_load_explicit(&g_gt_ask_ns, memory_order_relaxed);
     uint64_t cur_ggate = atomic_load_explicit(&g_gt_gate_ns, memory_order_relaxed);
@@ -2214,9 +2229,9 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     if (!hitch_ns) {
         int hz = settings_game_hz();
         uint64_t target_ns = hz > 0 ? 1000000000ull / (uint64_t)hz : 16666667ull;
-        uint64_t scaled_ns = target_ns + target_ns / 2;  // 1.5x target frame budget (50 ms at 30 FPS, 25 ms at 60 FPS)
+        uint64_t scaled_ns = target_ns + target_ns / 2;  // 1.5x target frame budget (50 ms at 30 FPS, 25 ms at 60 FPS, 14 ms floor at 120+ FPS)
         hitch_ns = prof ? (scaled_ns > 50000000ull ? scaled_ns : 50000000ull)
-                        : (scaled_ns > 22000000ull ? scaled_ns : 22000000ull);
+                        : (scaled_ns > 14000000ull ? scaled_ns : 14000000ull);
     }
     if (last_t && now - last_t > hitch_ns) {
         extern bool odyssey_scene_warming(void);
@@ -2225,9 +2240,11 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
             uint64_t dt = now - last_t, ex = cum_exec - l_exec, sb = cum_exec_sub - l_sub, wt = cum_wait - l_wait;
             uint64_t pf = atomic_load_explicit(&g_last_prefetch_ns, memory_order_relaxed);
             uint64_t rqi = cur_idle - l_idle, fdec = cur_fdec - l_fdec, tdes = cur_tdes - l_tdes, dqs = cur_dqs - l_dqs;
-            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (list %.1f, submit %.1f, dq_sync %.1f, GPU waits %.1f) + present %.1f + prefetch %.1f + rq_idle %.1f + frame_done %.1f + tex_free %.1f + other %.1f; %llu draws, "
+            uint64_t tcr = cur_tcr - l_tcr, tup = cur_tup - l_tup, vc = cur_vc - l_vc, srst = cur_srst - l_srst;
+            LOG("[hitch] frame %llu: %.0f ms = backend exec %.1f (list %.1f [tex_new %.1f, tex_up %.1f, vcache %.1f, sub_rst %.1f, dq_sync %.1f], submit %.1f, GPU waits %.1f) + present %.1f + prefetch %.1f + rq_idle %.1f + frame_done %.1f + tex_free %.1f + other %.1f; %llu draws, "
                 "%llu submits, compiles %d, links %d; present: GPU wait %.1f, acquire %.1f, present call %.1f; game: sync %.1f, paint_ask %.1f, gate %.1f, vsync %.1f\n",
-                (unsigned long long)frame, dt / 1e6, ex / 1e6, (ex > sb ? ex - sb : 0) / 1e6, sb / 1e6, dqs / 1e6, wt / 1e6,
+                (unsigned long long)frame, dt / 1e6, ex / 1e6, (ex > sb ? ex - sb : 0) / 1e6,
+                tcr / 1e6, tup / 1e6, vc / 1e6, srst / 1e6, dqs / 1e6, sb / 1e6, wt / 1e6,
                 present_ns / 1e6, pf / 1e6, rqi / 1e6, fdec / 1e6, tdes / 1e6,
                 ((double)dt - ex - present_ns - pf - rqi - fdec - tdes) / 1e6,
                 (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs),
@@ -2237,6 +2254,7 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     }
     last_t = now; l_exec = cum_exec; l_sub = cum_exec_sub; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
     l_idle = cur_idle; l_fdec = cur_fdec; l_tdes = cur_tdes; l_dqs = cur_dqs;
+    l_tcr = cur_tcr; l_tup = cur_tup; l_vc = cur_vc; l_srst = cur_srst;
     l_gsync = cur_gsync; l_gask = cur_gask; l_ggate = cur_ggate; l_gvsync = cur_gvsync;
 }
 
@@ -9443,7 +9461,10 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = hi - lo,
                                  .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL) != VK_SUCCESS) { memset(e, 0, sizeof *e); return false; }
+        uint64_t vcb0 = plat_now_ns();
+        VkResult vcr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL);
+        atomic_fetch_add_explicit(&g_vcache_ns, plat_now_ns() - vcb0, memory_order_relaxed);
+        if (vcr != VK_SUCCESS) { memset(e, 0, sizeof *e); return false; }
         e->lo = lo; e->hi = hi;
         vc_bytes += hi - lo;
     }
@@ -9491,6 +9512,7 @@ void vc_flush(void) {
         i = j;
     }
     prof_vc_scan_ns += SDL_GetTicksNS() - t0;
+    atomic_fetch_add_explicit(&g_vcache_ns, SDL_GetTicksNS() - t0, memory_order_relaxed);
     VkCommandBuffer cb = vk_upload_cmd();
     for (int i = 0; i < vc_npend; i++) {
         VcEnt *e = &vc_tab[vc_pend[i]];

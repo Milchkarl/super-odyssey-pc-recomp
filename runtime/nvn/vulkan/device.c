@@ -1169,7 +1169,7 @@ static void apply_hdr_metadata(bool force) {
 }
 int vk_hdr_state(void) { return g_vk.sc_hdr ? 2 : g_hdr10_offered ? 1 : 0; }
 
-static void create_swapchain(void) {
+static bool create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     // (failing: the window's surface gone for a moment - exclusive full screen while the display sleeps or another
     // program takes it, during the minutes of a game-code build: AMD's driver answers VK_ERROR_UNKNOWN, #184. As when
@@ -1178,13 +1178,12 @@ static void create_swapchain(void) {
     if (cr != VK_SUCCESS) {
         static int n;
         if (n++ < 5) LOG("[vk] the window's surface can't be read (%d): no picture until it can\n", cr);
-        SDL_Delay(50);
-        return;
+        return false;
     }
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)w, (uint32_t)h};
-    if (!ext.width || !ext.height) return;  // minimised
+    if (!ext.width || !ext.height) return false;  // minimised or occluded exclusive fullscreen
     uint32_t nf = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL);
     VkSurfaceFormatKHR fmts[64];
@@ -1287,17 +1286,26 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+    return true;
 }
 
 void vk_queue_lock(void), vk_queue_unlock(void);
-static void recreate_swapchain(void) {
+static bool recreate_swapchain(void) {
+    // Check surface availability BEFORE vkDeviceWaitIdle so a minimized / unfocused exclusive-fullscreen window
+    // (caps.currentExtent == 0x0 or surface lost) never stalls the GPU or hammers swapchain recreation 120x/sec.
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps) != VK_SUCCESS) return false;
+    int w, h;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)w, (uint32_t)h};
+    if (!ext.width || !ext.height) return false;
 #ifdef _WIN32
     vk_fg_wait();  // (frame generation's presenter: its queues quiet too)
 #endif
     vk_queue_lock();  // (vkDeviceWaitIdle: no submission on the queue meanwhile - exec.c, the presenter)
     device_wait_idle();
     vk_queue_unlock();
-    create_swapchain();
+    return create_swapchain();
 }
 
 // ================================================================== frames
@@ -1356,12 +1364,36 @@ uint64_t g_pw_wait_ns, g_pw_acquire_ns, g_pw_present_ns;  // (the last present's
 bool vk_frame_begin(const float clear[4]) {
     present_lock();  // (until vk_frame_end)
     cur_frame.ok = false;
+    SDL_WindowFlags wf = SDL_GetWindowFlags(window);
+    bool has_focus = (wf & SDL_WINDOW_INPUT_FOCUS) != 0;
+    static bool sc_occluded, had_focus;
+    static uint64_t sc_retry_ns;
+    bool focus_regained = has_focus && !had_focus;
+    had_focus = has_focus;
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    if (!w || !h) { present_unlock(); return false; }  // minimised
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height || g_need_recreate) {
+    if ((wf & SDL_WINDOW_MINIMIZED) || !w || !h) { sc_occluded = true; present_unlock(); return false; }
+    // When exclusive fullscreen loses focus, SDL can still report the old pixel dimensions while Vulkan's surface
+    // is occluded (0x0 extent or VK_ERROR_OUT_OF_DATE_KHR). Back off retries to 100 ms until focus returns instead
+    // of calling vkDeviceWaitIdle + recreate_swapchain + sc_acquire 120 times per second.
+    if (sc_occluded) {
+        uint64_t now = plat_now_ns();
+        if (!focus_regained && !g_need_recreate && now < sc_retry_ns) { present_unlock(); return false; }
         g_need_recreate = false;
-        recreate_swapchain();
+        if (!recreate_swapchain()) {
+            sc_retry_ns = now + 100000000ull;
+            present_unlock();
+            return false;
+        }
+        sc_occluded = false;
+    } else if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height || g_need_recreate) {
+        g_need_recreate = false;
+        if (!recreate_swapchain()) {
+            sc_occluded = true;
+            sc_retry_ns = plat_now_ns() + 100000000ull;
+            present_unlock();
+            return false;
+        }
     }
     if (!g_vk.swapchain) { present_unlock(); return false; }
     static int trace = -1;
@@ -1375,10 +1407,11 @@ bool vk_frame_begin(const float clear[4]) {
     VkResult r = sc_acquire(acquire_sem[slot], &cur_frame.image);
     g_pw_wait_ns = pw1 - pw0, g_pw_acquire_ns = plat_now_ns() - pw1;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        recreate_swapchain();
-        r = sc_acquire(acquire_sem[slot], &cur_frame.image);
+        if (recreate_swapchain()) r = sc_acquire(acquire_sem[slot], &cur_frame.image);
     }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {  // (out of date again: the window is being resized / restored)
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {  // (out of date again: window resizing / occluded exclusive fullscreen)
+        sc_occluded = true;
+        sc_retry_ns = plat_now_ns() + 100000000ull;
         static uint64_t nfail;
         if (nfail++ % 600 == 0) LOG("[vk] acquire failed: %d (%llu times)\n", r, (unsigned long long)nfail);
         present_unlock();
@@ -1525,7 +1558,7 @@ void vk_frame_end(const char *shot_path) {
     vk_queue_unlock();
     vk_pacing_presented(pidv, sent && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR));
     g_pw_present_ns = plat_now_ns() - pp0;
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g_need_recreate = true;
     cur_frame.ok = false;
     if (shot_path) {
         vk_wait_seq(seq);
