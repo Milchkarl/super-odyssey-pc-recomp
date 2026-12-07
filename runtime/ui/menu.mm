@@ -3112,24 +3112,34 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
             if (pl + 10 < sizeof pend_summary) snprintf(pend_summary + pl, sizeof pend_summary - pl, "%sMods", pl ? ", " : "");
         }
         if (pend > 0) {
-            float bh = ImGui::GetFontSize() * 1.55f, rw = ImGui::GetContentRegionAvail().x;
+            // The message wraps onto as many lines as it needs and the banner grows to hold them (it was one line
+            // clipped at the button: with a few settings changed the list ended mid-word, owner 2026-12-06).
+            float fs = ImGui::GetFontSize(), line_h = fs * 1.8f, rw = ImGui::GetContentRegionAvail().x;
+            float btn_h = fs * 1.3f, m = (line_h - btn_h) * 0.5f;  // (the button's margin: the same on every side)
+            char msg[360];
+            snprintf(msg, sizeof msg, pend == 1 ? tr_fmt("%d setting needs a restart to apply (%s)")
+                                                : tr_fmt("%d settings need a restart to apply (%s)"), pend, pend_summary);
+#ifndef __APPLE__
+            float btn_w = fmaxf(155 * scale, ImGui::CalcTextSize(tr("Restart now")).x + 32 * scale);
+#else
+            float btn_w = 0;  // (no Restart now button on macOS)
+            (void)btn_h;
+#endif
+            float tx = 16 * scale, text_w = fmaxf(80 * scale, rw - tx - (btn_w > 0 ? btn_w + m + tx : tx));
+            float text_h = ImGui::CalcTextSize(msg, NULL, false, text_w).y;
+            float bh = fmaxf(line_h, text_h + (line_h - fs));  // (the one-line banner's padding above and below)
             ImVec2 rp = ImGui::GetCursorScreenPos();
             ImDrawList *rdl = ImGui::GetWindowDrawList();
             rdl->AddRectFilled(rp, ImVec2(rp.x + rw, rp.y + bh), theme_u32(kRestartBgV), 7 * scale);
             rdl->AddRect(rp, ImVec2(rp.x + rw, rp.y + bh), theme_u32(kWarnV, 0.65f), 7 * scale, 0, fmaxf(1.0f, scale));
-            char msg[360];
-            snprintf(msg, sizeof msg, pend == 1 ? tr_fmt("%d setting needs a restart to apply (%s)")
-                                                : tr_fmt("%d settings need a restart to apply (%s)"), pend, pend_summary);
-            float btn_w = 155 * scale;
-            rdl->PushClipRect(rp, ImVec2(rp.x + rw - btn_w - 18 * scale, rp.y + bh), true);
-            rdl->AddText(ImVec2(rp.x + 14 * scale, rp.y + (bh - ImGui::GetFontSize()) * 0.5f), theme_u32(kWarnV), msg);
-            rdl->PopClipRect();
+            rdl->AddText(ImGui::GetFont(), fs, ImVec2(rp.x + tx, rp.y + (bh - text_h) * 0.5f), theme_u32(kWarnV), msg,
+                         NULL, text_w);
 #ifndef __APPLE__
-            ImGui::SetCursorScreenPos(ImVec2(rp.x + rw - btn_w - 8 * scale, rp.y + 4 * scale));
+            ImGui::SetCursorScreenPos(ImVec2(rp.x + rw - btn_w - m, rp.y + (bh - btn_h) * 0.5f));
             ImGui::PushStyleColor(ImGuiCol_Button, kAccentV);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccentHotV);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentDeepV);
-            if (ImGui::Button(tr("Restart now"), ImVec2(btn_w, bh - 8 * scale))) {
+            if (ImGui::Button(tr("Restart now"), ImVec2(btn_w, btn_h))) {
                 settings_save();
                 updater_restart();
             }
