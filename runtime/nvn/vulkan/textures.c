@@ -317,8 +317,8 @@ void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags as
 // Images and buffers destroyed by the guest are kept until the submissions that may use them have completed,
 // then handed off to a low-priority background reaper thread so Windows WDDM vkFreeMemory() / D3DKMTDestroyAllocation2
 // stalls (20-60 ms when emptying a VMA block) never block the render thread inside backend_execute().
-typedef struct { VkImage img; VmaAllocation mem; VkImageView view; uint64_t seq; } Dead;
-typedef struct { VkImage img; VkBuffer buf; VmaAllocation mem; VkImageView view; } ReapItem;
+typedef struct { VkImage img; VmaAllocation mem; VkImageView view; VkFramebuffer fb; uint64_t seq; } Dead;
+typedef struct { VkImage img; VkBuffer buf; VmaAllocation mem; VkImageView view; VkFramebuffer fb; } ReapItem;
 static Dead *dead;
 static int ndead, cap_dead;
 static void views_forget(TexBackend *b);
@@ -344,7 +344,8 @@ static int vk_reaper_thread(void *arg) {
         ReapItem it = reap_q[reap_head++];
         if (reap_head == reap_tail) reap_head = reap_tail = 0;
         pthread_mutex_unlock(&reap_mx);
-        if (it.view) vkDestroyImageView(g_vk.dev, it.view, NULL);
+        if (it.fb) vkDestroyFramebuffer(g_vk.dev, it.fb, NULL);
+        else if (it.view) vkDestroyImageView(g_vk.dev, it.view, NULL);
         else if (it.buf) vmaDestroyBuffer(g_vk.vma, it.buf, it.mem);
         else if (it.img || it.mem) vmaDestroyImage(g_vk.vma, it.img, it.mem);
     }
@@ -361,7 +362,8 @@ static void reap_push_batch(const ReapItem *items, int count) {
     if (!reap_started) {
         pthread_mutex_unlock(&reap_mx);
         for (int i = 0; i < count; i++) {
-            if (items[i].view) vkDestroyImageView(g_vk.dev, items[i].view, NULL);
+            if (items[i].fb) vkDestroyFramebuffer(g_vk.dev, items[i].fb, NULL);
+            else if (items[i].view) vkDestroyImageView(g_vk.dev, items[i].view, NULL);
             else if (items[i].buf) vmaDestroyBuffer(g_vk.vma, items[i].buf, items[i].mem);
             else if (items[i].img || items[i].mem) vmaDestroyImage(g_vk.vma, items[i].img, items[i].mem);
         }
@@ -388,7 +390,8 @@ static void reap_push_batch(const ReapItem *items, int count) {
     }
     pthread_mutex_unlock(&reap_mx);
     for (int i = 0; i < count; i++) {
-        if (items[i].view) vkDestroyImageView(g_vk.dev, items[i].view, NULL);
+        if (items[i].fb) vkDestroyFramebuffer(g_vk.dev, items[i].fb, NULL);
+        else if (items[i].view) vkDestroyImageView(g_vk.dev, items[i].view, NULL);
         else if (items[i].buf) vmaDestroyBuffer(g_vk.vma, items[i].buf, items[i].mem);
         else if (items[i].img || items[i].mem) vmaDestroyImage(g_vk.vma, items[i].img, items[i].mem);
     }
@@ -419,7 +422,7 @@ void vk_collect_dead(void) {
         if (log_dead && dead[i].view)
             LOG("[dead] view %p destroyed (deferred at %llu, done %llu, pending %llu)\n", (void *)dead[i].view,
                 (unsigned long long)dead[i].seq, (unsigned long long)done, (unsigned long long)vk_pending_seq());
-        batch[nb++] = (ReapItem){.img = dead[i].img, .mem = dead[i].mem, .view = dead[i].view};
+        batch[nb++] = (ReapItem){.img = dead[i].img, .mem = dead[i].mem, .view = dead[i].view, .fb = dead[i].fb};
         if (nb == 64) { reap_push_batch(batch, nb); nb = 0; }
     }
     if (nb) reap_push_batch(batch, nb);
@@ -716,6 +719,7 @@ static void defer(Dead d) {
 
 void vk_defer_image(VkImage img, VmaAllocation mem) { defer((Dead){.img = img, .mem = mem}); }
 void vk_defer_view(VkImageView v) { defer((Dead){.view = v}); }
+void vk_defer_framebuffer(VkFramebuffer fb) { if (fb) defer((Dead){.fb = fb}); }
 
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv);  // (exec.c: ODYSSEY_VK_DEVLOST_TRACE)
 

@@ -442,6 +442,21 @@ static bool dyn_state_wanted(uint32_t vendor, uint32_t api_version) {
     return true;
 }
 
+static bool legacy_renderpass_wanted(uint32_t vendor, uint32_t api_version) {
+    const char *e = getenv("ODYSSEY_VK_RENDERPASS");
+    if (e && *e) return atoi(e) != 0;
+#ifdef _WIN32
+    // Legacy Intel Windows Vulkan drivers (Gen6-Gen10 31.0.101.2xxx, Vulkan 1.3.215, #122/#148/#163/#199/#220/#234)
+    // crash in igvk64.dll (+0x5cfab2 reading 0x298) inside vkCmdBeginRendering on the first depth-only shadow-map pass.
+    // Fall back to classic VkRenderPass + VkFramebuffer for all game passes on pre-1.3.250 Intel Windows drivers.
+    if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250)) return true;
+#else
+    (void)vendor;
+    (void)api_version;
+#endif
+    return false;
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -484,6 +499,12 @@ static void create_device(void) {
     g_vk.checkpoints = getenv("ODYSSEY_VK_CHECKPOINTS") && has_ext(ep, ne, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (g_vk.checkpoints) ext[n_ext++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
     else if (getenv("ODYSSEY_VK_CHECKPOINTS")) LOG("[vk] no VK_NV_device_diagnostic_checkpoints\n");
+    g_vk.legacy_renderpass = legacy_renderpass_wanted(g_vk.props.vendorID, g_vk.props.apiVersion);
+    if (g_vk.legacy_renderpass) {
+        const char *e = getenv("ODYSSEY_VK_RENDERPASS");
+        LOG("[vk] render passes: classic VkRenderPass (%s)\n",
+            e && *e ? "ODYSSEY_VK_RENDERPASS" : "Intel Windows driver < Vulkan 1.3.250");
+    }
     // Pipeline libraries: the driver compiles a program's shaders once, a new combination of vertex layout, targets and
     // blending only links them (well under a millisecond instead of the 20-200 ms of a whole pipeline: the hitches when
     // something new shows up). Only with fast linking. ODYSSEY_NO_GPL=1: whole pipelines as before.
@@ -491,8 +512,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplf = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
-    if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
-        !getenv("ODYSSEY_NO_GPL")) {
+    if (!g_vk.legacy_renderpass && has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && !getenv("ODYSSEY_NO_GPL")) {
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &gplp};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
         VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &gplf};
@@ -503,7 +524,8 @@ static void create_device(void) {
         ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
         ext[n_ext++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
     }
-    LOG("[vk] pipeline libraries: %s\n", g_vk.gpl ? "on" : getenv("ODYSSEY_NO_GPL") ? "off (ODYSSEY_NO_GPL)" : "not supported");
+    LOG("[vk] pipeline libraries: %s\n", g_vk.gpl ? "on" : g_vk.legacy_renderpass ? "off (classic VkRenderPass)" :
+        getenv("ODYSSEY_NO_GPL") ? "off (ODYSSEY_NO_GPL)" : "not supported");
     // maintenance5: a point drawn by a vertex shader that writes no point size is one pixel (undefined without it; Odyssey
     // draws a few point lists that way - the validation layer flagged them)
     VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
@@ -2930,8 +2952,9 @@ static void prep_identity(char out[128]) {
         done = true;
         VkPhysicalDeviceProperties best = {0};
         if (probe_best_gpu(&best) && best.vendorID)
-            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d", best.vendorID, best.deviceID, best.driverVersion,
-                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted(best.vendorID, best.apiVersion));
+            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d%s", best.vendorID, best.deviceID, best.driverVersion,
+                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted(best.vendorID, best.apiVersion),
+                     legacy_renderpass_wanted(best.vendorID, best.apiVersion) ? " rp 1" : "");
     }
     memcpy(out, id, 128);
 }
