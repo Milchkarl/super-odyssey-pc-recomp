@@ -67,6 +67,8 @@ void *ui_metal_device(void);
 bool vk_frame_begin(const float clear[4]);
 void vk_frame_end(const char *shot_path);
 void *vk_frame_cmd(void);
+void vk_overlay_draw(void *cb);
+int vk_hdr_state(void);
 int vk_prepare_install(void (*progress)(int phase, int done, int total), volatile int *cancel);
 #endif
 void ui_window_init(void);
@@ -1218,9 +1220,7 @@ static void page_frame(SDL_Window *w, const char *shot) {
 #else
     static const float bgc[4] = {0, 0, 0, 1};
     if (vk_frame_begin(bgc)) {
-        int pw, ph;
-        SDL_GetWindowSizeInPixels(w, &pw, &ph);
-        menu_render(vk_frame_cmd(), (uint32_t)pw, (uint32_t)ph);
+        vk_overlay_draw(vk_frame_cmd());
         vk_frame_end(shot);
     } else {
         SDL_Delay(16);
@@ -1698,11 +1698,10 @@ bool setup_run(const char *root) {
             }
         }
 #else
-        static const float bgc[4] = {92 / 255.0f, 148 / 255.0f, 238 / 255.0f, 1};
-        if (vk_frame_begin(bgc)) {
-            int pw, ph;
-            SDL_GetWindowSizeInPixels(w, &pw, &ph);
-            menu_render(vk_frame_cmd(), (uint32_t)pw, (uint32_t)ph);
+        static const float bgc_sdr[4] = {92 / 255.0f, 148 / 255.0f, 238 / 255.0f, 1};
+        static const float bgc_hdr[4] = {0, 0, 0, 1};
+        if (vk_frame_begin(vk_hdr_state() == 2 ? bgc_hdr : bgc_sdr)) {
+            vk_overlay_draw(vk_frame_cmd());
             frame++;
             bool s = shot && frame == atol(shot);
             vk_frame_end(s ? "build/setup.png" : NULL);

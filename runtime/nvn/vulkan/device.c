@@ -426,9 +426,19 @@ void vk_device_fault_report(void) {
             (unsigned long long)vend[i].vendorFaultData);
 }
 
-static bool dyn_state_wanted(void) {
+static bool dyn_state_wanted(uint32_t vendor, uint32_t api_version) {
     const char *e = getenv("ODYSSEY_DYN_STATE");
-    return !e || !*e || atoi(e) != 0;
+    if (e && *e) return atoi(e) != 0;
+#ifdef _WIN32
+    // Intel's legacy Windows drivers (Vulkan 1.3.215, HD / UHD 620, #183) advertise
+    // VK_EXT_vertex_input_dynamic_state but drop multi-attribute 3D geometry while drawing 2D HUD.
+    // Keep dynamic vertex input / EDS3 off on pre-1.3.250 Intel Windows drivers unless forced.
+    if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250)) return false;
+#else
+    (void)vendor;
+    (void)api_version;
+#endif
+    return true;
 }
 
 static void create_device(void) {
@@ -558,7 +568,7 @@ static void create_device(void) {
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
     bool has_eds3 = false, has_vids = false, want_dyn_dc = false;
-    if (dyn_state_wanted()) {
+    if (dyn_state_wanted(g_vk.props.vendorID, g_vk.props.apiVersion)) {
         if (has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
             VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &eds3_have};
             vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
@@ -1670,6 +1680,14 @@ static void overlay_draw(VkCommandBuffer cb) {
     vk_full_barrier(cb);
     vk_frame_resume();
     vk_ui_hdr_draw(cb, view, e.width, e.height);
+}
+
+// Entry point for Setup, Start Screen, and --configure (runtime/ui/setup.mm): ensures ImGui is routed through
+// overlay_draw() (SDR offscreen buffer + PQ BT.2020 composite) whenever the swapchain is HDR10 (#253).
+void vk_overlay_draw(void *cb) {
+    vk_queue_lock();
+    overlay_draw((VkCommandBuffer)cb);
+    vk_queue_unlock();
 }
 
 // (render lock) the usual way: a window image over the whole window, the overlay (the menu) over it
@@ -2847,7 +2865,7 @@ static void prep_identity(char out[128]) {
         VkPhysicalDeviceProperties best = {0};
         if (probe_best_gpu(&best) && best.vendorID)
             snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d", best.vendorID, best.deviceID, best.driverVersion,
-                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted());
+                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted(best.vendorID, best.apiVersion));
     }
     memcpy(out, id, 128);
 }

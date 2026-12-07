@@ -124,6 +124,7 @@ Settings g_settings = {
     .warmup = WARMUP_AUTO,  // (Long - every recorded pipeline ready before play - where the PC has the memory for it)
     .check_updates = true,
     .config_at_start = true,
+    .menu_guide_button = true,
 };
 
 volatile bool g_app_unfocused;
@@ -139,6 +140,8 @@ static void settings_steam_deck(void) {
     g_settings.res_mode = RES_DISPLAY;
     g_settings.aspect = ASPECT_FILL;
     g_settings.hud_edges = 1;
+    // Steam button opens the SteamOS overlay on top of the game; keep it from toggling our settings menu behind it (#251).
+    g_settings.menu_guide_button = false;
 }
 
 // A low-end PC's first start (owner 2026-12-04): the open crash and slowness reports come from integrated graphics
@@ -699,6 +702,7 @@ void settings_load(void) {
         else if (!strcmp(key, "check_updates")) g_settings.check_updates = atoi(val) != 0;
         else if (!strcmp(key, "config_at_start")) g_settings.config_at_start = atoi(val) != 0;
         else if (!strcmp(key, "reduce_motion")) g_settings.reduce_motion = atoi(val) != 0;
+        else if (!strcmp(key, "menu_guide_button")) g_settings.menu_guide_button = atoi(val) != 0;
         else if (!strcmp(key, "mouse_camera")) g_settings.mouse_camera = atoi(val) != 0;
         else if (!strcmp(key, "mouse_menus")) g_settings.mouse_menus = atoi(val) != 0;
         else if (!strcmp(key, "mouse_sensitivity")) {
@@ -884,6 +888,7 @@ void settings_save(void) {
     fprintf(f, "check_updates = %d\n", g_settings.check_updates);
     fprintf(f, "config_at_start = %d\n", g_settings.config_at_start);
     fprintf(f, "reduce_motion = %d\n", g_settings.reduce_motion);
+    fprintf(f, "menu_guide_button = %d\n", g_settings.menu_guide_button);
     fprintf(f, "mouse_camera = %d\n", g_settings.mouse_camera);
     fprintf(f, "mouse_menus = %d\n", g_settings.mouse_menus);
     fprintf(f, "mouse_sensitivity = %d\n", g_settings.mouse_sensitivity);
@@ -1011,7 +1016,7 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     KEEP(motion_shake_threshold); KEEP(mouse_camera); KEEP(mouse_menus); KEEP(mouse_sensitivity);
     KEEP(mouse_sensitivity_y); KEEP(mouse_invert_x); KEEP(mouse_invert_y); KEEP(stick_camera_x); KEEP(stick_camera_y);
     KEEP(stick_camera_invert_x); KEEP(stick_camera_invert_y); KEEP(prompts); KEEP(language); KEEP(menu_language);
-    KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(check_updates); KEEP(discord_presence);
+    KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(menu_guide_button); KEEP(check_updates); KEEP(discord_presence);
     KEEP(online);
 #undef KEEP
     memcpy(g_settings.gpu, keep.gpu, sizeof keep.gpu);

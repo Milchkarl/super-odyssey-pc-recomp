@@ -424,6 +424,14 @@ bool menu_handle_event(const SDL_Event *e) {
         if (capturing()) reset_menu_events();
         return false;
     }
+    // SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS delivers controller input even while an overlay (SteamOS,
+    // Xbox Game Bar) or another window has focus: ignore it here so navigating SteamOS never changes settings (#251).
+    if (g_app_unfocused && (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
+                            e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)) {
+        back_pad = start_pad = 0;
+        for (bool &held : stick_down) held = false;
+        return false;
+    }
     // Controls tab waiting for a new binding: it takes the press - in the menu and on the configuration page before the
     // game (g_setup: there the prompt waited for ever, it never got a key or a click - #40)
     if ((g_open.load() || g_setup.load()) && bind_capture_event(e)) return true;
@@ -491,7 +499,8 @@ bool menu_handle_event(const SDL_Event *e) {
         if (e->gbutton.button == SDL_GAMEPAD_BUTTON_BACK && (down || back_pad == pad)) back_pad = down ? pad : 0;
         if (e->gbutton.button == SDL_GAMEPAD_BUTTON_START && (down || start_pad == pad)) start_pad = down ? pad : 0;
         if (down && !typing && !g_setup.load() &&
-            ((!chord && back_pad && back_pad == start_pad) || e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE)) {
+            ((!chord && back_pad && back_pad == start_pad) ||
+             (g_settings.menu_guide_button && e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE))) {
             if (!g_quit_prompt.load()) set_open(!g_open.load());
             return true;
         }
@@ -2239,7 +2248,7 @@ static void tab_system(float scale) {
         opt_next_dropdown();
         if (opt_choice_resolved("Menu language", &g_settings.menu_language, MENU_LANG_AUTO, vals, names, MENU_LANG_COUNT - 1,
                                 now, "This menu's own language and the configuration screen's. Translations are available for "
-                                     "Korean, Brazilian Portuguese, Chinese (Simplified), and Spanish (Latin America); others "
+                                     "Korean, Brazilian Portuguese and Chinese (Simplified); others "
                                      "show in English. Applies the next time the game starts."))
             settings_save();
     }
@@ -2814,6 +2823,9 @@ static void tab_about(void) {
     opt_section("Controls");
     controls_bindings_draw(ImGui::GetFontSize() / 34);
     opt_section("Menu");
+    opt_toggle("Home / Guide button opens menu", &g_settings.menu_guide_button, !plat_is_steam_deck(),
+               "Open or close this menu with the controller's Home / Guide / Steam / PlayStation / Xbox button. "
+               "Turn off on Steam Deck so pressing the Steam button only opens SteamOS (Back + Start still opens this menu).");
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start"));
     ImGui::TextDisabled("%s", tr("Select:  A / Cross  (Enter)        Back:  B / Circle  (Esc)        Switch tabs:  L / R  (Q / E)"));

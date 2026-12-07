@@ -426,6 +426,24 @@ void vk_collect_dead(void) {
 
 static __thread bool t_prefetch;  // (vk_tex_prefetch, below) uploading ahead of a first use
 static void count_image(TexBackend *b);  // (the menu's memory estimates: below)
+static int snorm_sub_mode(void) {
+    static int sub_mode = -2;
+    if (sub_mode == -2) {
+        const char *e = getenv("ODYSSEY_SNORM_SUB");
+#ifdef _WIN32
+        sub_mode = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x8086 ? 1 : -1;
+#else
+        sub_mode = e ? atoi(e) != 0 : -1;
+#endif
+    }
+    return sub_mode;
+}
+
+static bool is_snorm_vkfmt(VkFormat vf) {
+    return vf == VK_FORMAT_R8_SNORM || vf == VK_FORMAT_R8G8_SNORM || vf == VK_FORMAT_R8G8B8A8_SNORM ||
+           vf == VK_FORMAT_R16_SNORM || vf == VK_FORMAT_R16G16_SNORM || vf == VK_FORMAT_R16G16B16A16_SNORM;
+}
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     b->sx = b->scalable ? tex_factor(b, t, false) : 1;
@@ -552,30 +570,23 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // into SNORM and then crashes beginning the pass. On Intel's Windows drivers SNORM targets are now always
         // substituted, and without the blit source too - uploads convert SNORM -> float on the CPU.)
         // ODYSSEY_SNORM_SUB=1 / 0: substituted on any GPU (tests) / never.)
-        static int sub_mode = -2;
-        if (sub_mode == -2) {
-            const char *e = getenv("ODYSSEY_SNORM_SUB");
-#ifdef _WIN32
-            sub_mode = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x8086 ? 1 : -1;
-#else
-            sub_mode = e ? atoi(e) != 0 : -1;
-#endif
-        }
+        int sub_mode = snorm_sub_mode();
         const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
         const VkFormatFeatureFlags sub_need = need | blit | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
                                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                                               VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         if (sub && !format_supports(sub, sub_need) && sub_alt && format_supports(sub_alt, sub_need)) sub = sub_alt;
-        // (forced: render targets only - NVN's COMPRESSIBLE flag, 0x8, which the game's targets carry and its normal
-        // maps, SNORM too and uploaded, don't: Cap Kingdom 1.4.1, the G-buffer's normals 0x8, the 128x128 / 64x64
-        // SNORM textures 0)
+        // (forced: render targets only - NVN's COMPRESSIBLE flag 0x8 on 1.4.1, or b->snorm_rt when bound as a color
+        // target in begin_pass on 1.0.0 (#163, #220); uploaded SNORM normal maps stay SNORM)
+        bool force_snorm = sub_mode == 1 && ((t->flags & 0x8) || b->snorm_rt);
         bool want = sub && !b->guest_format && samples == 1 && sub_mode != 0 &&
-                    ((sub_mode == 1 && (t->flags & 0x8)) || (int)vf == test_fmt || !format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
-        if (want && ((sub_mode == 1 && (t->flags & 0x8)) || format_supports(vf, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) &&
+                    (force_snorm || (int)vf == test_fmt || !format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
+        if (want && (force_snorm || format_supports(vf, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) &&
             format_supports(sub, sub_need)) {
             static int nlog;
-            if (nlog++ < 10) LOG("[vk] format %d (nvn %#x, flags %#x) %s: %d instead (%ux%u)\n", vf, t->format, t->flags,
-                                 sub_mode == 1 && (t->flags & 0x8) ? "not drawn into on this driver" : "can't be drawn into here", sub, tw, th);
+            if (nlog++ < 10) LOG("[vk] format %d (nvn %#x, flags %#x%s) %s: %d instead (%ux%u)\n", vf, t->format, t->flags,
+                                 b->snorm_rt ? ", rt" : "",
+                                 force_snorm ? "not drawn into on this driver" : "can't be drawn into here", sub, tw, th);
             b->guest_format = vf;
             vf = sub;
         } else if (want) {  // (why not: the next report says)
@@ -1574,7 +1585,16 @@ static TexBackend *vk_tex_(NvnTexture *t, bool for_render) {
         upload_texture(t, b);
         if (b->uploaded) b->paint_cpu_pending = false;
     }
-    if (for_render) b->gpu_owned = true;
+    if (for_render) {
+        // On Intel Windows (#163, #220), SMO 1.0.0 can create SNORM G-buffer targets without the 0x8 COMPRESSIBLE flag;
+        // promote them to float lazily on first render-target bind before vkCmdBeginRendering sees an SNORM attachment.
+        if (snorm_sub_mode() == 1 && !b->guest_format && !b->snorm_rt && b->samples <= 1 && is_snorm_vkfmt(b->format)) {
+            b->snorm_rt = true;
+            destroy_image(b);
+            create_image(t, b);
+        }
+        b->gpu_owned = true;
+    }
     else if (!b->gpu_owned) {
         extern uint64_t prof_up_ns;
         uint64_t t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;

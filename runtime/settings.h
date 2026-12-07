@@ -233,6 +233,7 @@ typedef struct {
     int grade_flare;     // 0..100: the darkest shades deepened (0: off)
     int grade_bloom;     // 0..100: the game's glow, 50 = as the game
     bool reduce_motion;  // disable smooth menu transitions and animated focus/slider easing
+    bool menu_guide_button;  // allow controller Home / Guide / Steam button to open this menu (off by default on Steam Deck, #251)
 } Settings;
 // The pipeline warm-up at start: Auto picks Long on PCs with 16 GB of memory or more
 enum { WARMUP_AUTO = 0, WARMUP_NORMAL = 1, WARMUP_LONG = 2, WARMUP_COUNT };

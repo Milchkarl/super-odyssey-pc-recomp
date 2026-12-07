@@ -2185,10 +2185,20 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     static uint64_t last_t, l_exec, l_sub, l_wait, l_draws, l_subs;
     static int nauto;
     uint64_t now = SDL_GetTicksNS();
-    static uint64_t hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: the threshold; 50 when prof=1, 22 auto)
-    if (!hitch_ns) {
+    static int env_init;
+    static uint64_t env_hitch_ns;  // (ODYSSEY_HITCH_MS=<ms>: explicit override)
+    if (!env_init) {
+        env_init = 1;
         const char *e = getenv("ODYSSEY_HITCH_MS");
-        hitch_ns = e ? (uint64_t)(atof(e) * 1e6) : (prof ? 50000000ull : 22000000ull);
+        if (e && *e) env_hitch_ns = (uint64_t)(atof(e) * 1e6);
+    }
+    uint64_t hitch_ns = env_hitch_ns;
+    if (!hitch_ns) {
+        int hz = settings_game_hz();
+        uint64_t target_ns = hz > 0 ? 1000000000ull / (uint64_t)hz : 16666667ull;
+        uint64_t scaled_ns = target_ns + target_ns / 2;  // 1.5x target frame budget (50 ms at 30 FPS, 25 ms at 60 FPS)
+        hitch_ns = prof ? (scaled_ns > 50000000ull ? scaled_ns : 50000000ull)
+                        : (scaled_ns > 22000000ull ? scaled_ns : 22000000ull);
     }
     if (last_t && now - last_t > hitch_ns) {
         extern bool odyssey_scene_warming(void);
@@ -3083,6 +3093,9 @@ static void begin_pass(void) {
                     i < st.rt.ncolor ? "color" : "depth", i, t->width, t->height, t->format, t->flags, t->target, asx, pass_sx), nmixed++;
         }
     }
+    // Strip trailing VK_NULL_HANDLE color attachments: Vulkan permits omitting trailing unused MRT slots, and legacy
+    // Intel Windows drivers (Vulkan 1.3.215, #163/#220) dereference NULL VkImageView handles inside vkCmdBeginRendering.
+    while (pass_ncolor > 0 && ca[pass_ncolor - 1].imageView == VK_NULL_HANDLE) pass_ncolor--;
     pass_w = minw; pass_h = minh;
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = pass_ncolor ? ca : NULL,

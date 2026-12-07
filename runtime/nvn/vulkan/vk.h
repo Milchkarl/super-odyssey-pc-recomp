@@ -145,6 +145,7 @@ typedef struct TexBackend {
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
     bool gpu_owned, uploaded, dynamic, storage, color_attach;
+    bool snorm_rt;          // bound as a color render target on Intel Windows: forces SNORM -> float substitution even without NVN COMPRESSIBLE flag (#163, #220)
     bool prefetched;        // uploaded ahead of its first use (vk_tex_prefetch): looked at again at that use
     bool paint_cpu_pending; // explicit CPU edits must reach the image even if its next use is a render target
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
