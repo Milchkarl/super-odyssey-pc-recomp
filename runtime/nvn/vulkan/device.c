@@ -660,7 +660,9 @@ static void create_device(void) {
                                             .shaderFloat16 = have12.shaderFloat16,
                                             .shaderSubgroupExtendedTypes = have12.shaderSubgroupExtendedTypes,
                                             .timelineSemaphore = VK_TRUE, .shaderInt8 = VK_TRUE, .samplerMirrorClampToEdge = VK_TRUE,
-                                            .uniformAndStorageBuffer8BitAccess = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,
+                                            // (Turnip on Adreno 750 has no uniformAndStorageBuffer8BitAccess, and no shader here uses it)
+                                            .uniformAndStorageBuffer8BitAccess = have12.uniformAndStorageBuffer8BitAccess,
+                                            .storageBuffer8BitAccess = VK_TRUE,
                                             .scalarBlockLayout = VK_TRUE, .pNext = &f13};
     VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                                             .uniformAndStorageBuffer16BitAccess = have11.uniformAndStorageBuffer16BitAccess,

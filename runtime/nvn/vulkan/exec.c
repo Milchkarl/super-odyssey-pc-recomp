@@ -8737,6 +8737,9 @@ uint64_t vk_cq_last(void);
 static int gwin_state;  // (the windowed heap import: below, gmem_info)
 static VkBuffer gwin_buf[6];
 static uint64_t gwin_base[6], gwin_size[6];
+// (#193) the placed heap bound from a per-draw offset, where it is over the GPU's maxStorageBufferRange: gslide_on
+static int gslide = -1;
+static uint64_t gslide_cap;
 
 // Constant buffer k of a stage (renderer.m bind_cbufs), copied into transient memory.
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -8767,7 +8770,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             float maxpt = g_vk.props.limits.pointSizeRange[1] > 0 ? g_vk.props.limits.pointSizeRange[1] : 2048.0f;
             memcpy(&drv[0x610 / 4], &maxpt, 4);
         }
-        if (gwin_state == 1 && si->uses_gmem && gwin_buf[stage]) {  // (windowed import: addresses within the stage's window)
+        if ((gwin_state == 1 || gslide == 1) && si->uses_gmem && gwin_buf[stage]) {  // (windowed import / slid binding: addresses within the stage's window)
             uint32_t base = stage == 5 ? 0x310 : 0x110 + 0x100 * (stage == 1 ? 4 : 0);
             for (int i = 0; i < 16; i++) {
                 uint64_t a = st.sbuf[stage][i].addr;
@@ -9120,8 +9123,50 @@ static int gwin_span(uint64_t lo, uint64_t hi) {
     return gwin_n++;
 }
 
+// (#193) Turnip on Adreno: maxStorageBufferRange is 128 MB, the placed heap one buffer of ~3.3 GB - a shader's
+// read past the first 128 MB of gmem_ returned nothing (nn::font's per-character storage buffer: no game text at all).
+// There each draw binds the heap's buffer from an offset just below its stage's storage buffers, the range the GPU's
+// limit, and cbuf 0's addresses are rebased by it (cbuf_info), as the windowed import does. Decided once the heap is
+// placed. ODYSSEY_VK_GMEM_SLIDE=1 / 0 forces it on / off.
+static bool gslide_on(void) {
+    if (gslide < 0) {
+        if (!gmem_buf) return false;
+        const char *e = getenv("ODYSSEY_VK_GMEM_SLIDE");
+        uint64_t cap = g_vk.props.limits.maxStorageBufferRange;
+        gslide_cap = cap & ~0xFFFFull;
+        gslide = e ? atoi(e) != 0 : (cap && cap < gmem_size);
+        if (!gmem_placed || !gslide_cap || gwin_state == 1) gslide = 0;
+        LOG("[vk] guest heap %llu MB, largest storage buffer binding %llu MB: %s\n", (unsigned long long)(gmem_size >> 20),
+            (unsigned long long)(cap >> 20), gslide ? "bound from each draw's own offset (addresses rebased)" : "bound whole");
+    }
+    return gslide == 1;
+}
+
 // This stage's draw / dispatch: the window holding all its storage buffers (gwin_buf / gwin_base / gwin_size)
 static void gwin_select(int stage) {
+    if (gslide == 1) {
+        gwin_buf[stage] = VK_NULL_HANDLE; gwin_base[stage] = 0; gwin_size[stage] = 0;
+        if (stage == 5 || !gmem_buf) return;  // (compute: its device-local copy, gfast_prepare; the heap whole as before)
+        uint64_t l0 = ~0ull, h0 = 0;
+        for (int i = 0; i < 16; i++) {
+            uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
+            if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE >= gmem_size) continue;
+            uint64_t l = a - HEAP_BASE, h = l + sz > gmem_size ? gmem_size : l + sz;
+            if (l < l0) l0 = l;
+            if (h > h0) h0 = h;
+        }
+        if (!h0) l0 = 0;  // (no storage buffer: nothing reads it)
+        l0 &= ~0xFFFFull;
+        if (h0 > l0 + gslide_cap) {
+            static int told;
+            if (told++ < 8) LOG("[vk] a stage's storage buffers span %llu MB, over the %llu MB this GPU binds: the far ones read 0\n",
+                                (unsigned long long)((h0 - l0) >> 20), (unsigned long long)(gslide_cap >> 20));
+        }
+        gwin_buf[stage] = gmem_buf;
+        gwin_base[stage] = l0;
+        gwin_size[stage] = gmem_size - l0 < gslide_cap ? gmem_size - l0 : gslide_cap;
+        return;
+    }
     uint64_t lo = ~0ull, hi = 0;
     for (int i = 0; i < 16; i++) {
         uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
@@ -9168,6 +9213,7 @@ static VkDescriptorBufferInfo gmem_info(void) {
 static VkDescriptorBufferInfo gmem_info_stage(int stage) {
     VkDescriptorBufferInfo r = gmem_info();
     if (gwin_state == 1 && gwin_buf[stage]) return (VkDescriptorBufferInfo){gwin_buf[stage], 0, gwin_size[stage]};
+    if (gslide == 1 && gwin_buf[stage] && gmem_buf) return (VkDescriptorBufferInfo){gmem_buf, gwin_base[stage], gwin_size[stage]};
     return r;  // (the whole heap; with windows and none for this stage, the zeros)
 }
 
@@ -9998,7 +10044,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     VkDescriptorImageInfo ii[MAX_BIND];
     int n = 0;
     int sg = stage == 1 ? 1 : 0;
-    if (si->uses_gmem) { gmem_ready(); if (gwin_state == 1) gwin_select(stage); }  // (before cbuf 0: its addresses)
+    if (si->uses_gmem) { gmem_ready(); if (gwin_state == 1 || gslide_on()) gwin_select(stage); }  // (before cbuf 0: its addresses)
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set) continue;
