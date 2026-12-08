@@ -52,6 +52,7 @@ typedef struct {
     bool features_depth_clamp;  // depthClamp enabled (exec.c: nvnCommandBufferSetDepthClamp)
     bool feat_fill_non_solid;   // fillModeNonSolid enabled (exec.c: wireframe / recipe_formats_ok)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking: shaders compile per program, pipelines link (exec.c)
+    bool legacy_renderpass;  // classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering (Intel Windows drivers older than 31.0.101.2145 / ODYSSEY_VK_RENDERPASS=1)
     bool pbin;  // VK_KHR_pipeline_binary: shader libraries saved as data and created from it (exec.c lib_binary_*)
     bool headless;  // the shader preparation's process (device.c vk_headless_init)
     bool cache_control;  // pipelineCreationCacheControl: "only if the driver has it compiled" (exec.c libs_from_cache)
@@ -192,6 +193,7 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 // buffer -> image in guest texels (textures.c: a scaled allocation gets the region scaled in)
 void vk_copy_buffer_to_image(VkCommandBuffer cb, TexBackend *b, VkBuffer buf, const VkBufferImageCopy *rg);
 void vk_defer_view(VkImageView v);
+void vk_defer_framebuffer(VkFramebuffer fb);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);
 

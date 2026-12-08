@@ -57,6 +57,8 @@ static void dq_sync(void);
 #define DQ_SYNCED(call) (dq_sync(), call)
 #define vkCmdBeginRendering(...) DQ_SYNCED(vkCmdBeginRendering(__VA_ARGS__))
 #define vkCmdEndRendering(...) DQ_SYNCED(vkCmdEndRendering(__VA_ARGS__))
+#define vkCmdBeginRenderPass(...) DQ_SYNCED(vkCmdBeginRenderPass(__VA_ARGS__))
+#define vkCmdEndRenderPass(...) DQ_SYNCED(vkCmdEndRenderPass(__VA_ARGS__))
 #define vkCmdBindDescriptorSets(...) DQ_SYNCED(vkCmdBindDescriptorSets(__VA_ARGS__))
 #define vkCmdBindIndexBuffer(...) DQ_SYNCED(vkCmdBindIndexBuffer(__VA_ARGS__))
 #define vkCmdBindPipeline(...) DQ_SYNCED(vkCmdBindPipeline(__VA_ARGS__))
@@ -2962,6 +2964,139 @@ static void debug_probe(void) {
     last = v, last_b = b;
 }
 
+// Classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering, for Intel's Windows drivers older than
+// 31.0.101.2145 (#163/#199/#220/#234: vkCmdBeginRendering crashes in igvk64.dll+0x5cfab2, reading 0x298, in game
+// 1.0.0's opening; device.c legacy_renderpass_wanted). ODYSSEY_VK_RENDERPASS=1 / 0: on any GPU / never.
+static bool depth_clamp_seen;  // the game has turned depth clamp on (CMD_SET_DEPTH_CLAMP; begin_pass's clamp-pass log)
+typedef struct {
+    VkFormat color[8];
+    VkFormat depth;
+    VkFormat stencil;
+    uint32_t ncolor;
+    uint32_t samples;
+    uint8_t clear_mask;
+} RpKey;
+typedef struct { RpKey k; VkRenderPass rp; bool used; } RpEnt;
+#define RP_TAB 1024
+static RpEnt rp_tab[RP_TAB];
+static pthread_mutex_t rp_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static VkRenderPass rp_get(uint32_t ncolor, const VkFormat color[8], VkFormat depth, VkFormat stencil, uint32_t samples, uint8_t clear_mask) {
+    RpKey k = {0};
+    k.ncolor = ncolor > 8 ? 8 : ncolor;
+    for (uint32_t i = 0; i < k.ncolor; i++) k.color[i] = color[i];
+    k.depth = depth;
+    k.stencil = stencil;
+    k.samples = samples > 1 ? samples : 1;
+    k.clear_mask = clear_mask;
+    uint64_t h = 0xcbf29ce484222325ull;
+    const uint8_t *bytes = (const uint8_t *)&k;
+    for (size_t i = 0; i < sizeof k; i++) { h ^= bytes[i]; h *= 0x100000001B3ull; }
+    pthread_mutex_lock(&rp_lock);
+    uint32_t slot = (uint32_t)h & (RP_TAB - 1);
+    for (uint32_t p = 0; p < RP_TAB; p++, slot = (slot + 1) & (RP_TAB - 1)) {
+        if (!rp_tab[slot].used) break;
+        if (memcmp(&rp_tab[slot].k, &k, sizeof k) == 0) {
+            VkRenderPass rp = rp_tab[slot].rp;
+            pthread_mutex_unlock(&rp_lock);
+            return rp;
+        }
+    }
+    VkAttachmentDescription atts[9];
+    VkAttachmentReference cref[8];
+    uint32_t natt = 0;
+    for (uint32_t i = 0; i < k.ncolor; i++) {
+        if (k.color[i] == VK_FORMAT_UNDEFINED) {
+            cref[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED};
+            continue;
+        }
+        uint32_t idx = natt++;
+        atts[idx] = (VkAttachmentDescription){
+            .format = k.color[i], .samples = (VkSampleCountFlagBits)k.samples,
+            .loadOp = (k.clear_mask & (1u << i)) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
+        cref[i] = (VkAttachmentReference){idx, VK_IMAGE_LAYOUT_GENERAL};
+    }
+    VkFormat ds_fmt = k.depth ? k.depth : k.stencil;
+    VkAttachmentReference dref = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (ds_fmt != VK_FORMAT_UNDEFINED) {
+        uint32_t idx = natt++;
+        atts[idx] = (VkAttachmentDescription){
+            .format = ds_fmt, .samples = (VkSampleCountFlagBits)k.samples,
+            .loadOp = k.depth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = k.depth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .stencilLoadOp = k.stencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = k.stencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
+        dref = (VkAttachmentReference){idx, VK_IMAGE_LAYOUT_GENERAL};
+    }
+    VkSubpassDescription sub = {
+        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = k.ncolor, .pColorAttachments = k.ncolor ? cref : NULL,
+        .pDepthStencilAttachment = ds_fmt ? &dref : NULL};
+    VkRenderPassCreateInfo rpci = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = natt, .pAttachments = natt ? atts : NULL,
+        .subpassCount = 1, .pSubpasses = &sub};
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateRenderPass(g_vk.dev, &rpci, NULL, &rp));
+    if (!rp_tab[slot].used) {
+        rp_tab[slot] = (RpEnt){.k = k, .rp = rp, .used = true};
+    }
+    pthread_mutex_unlock(&rp_lock);
+    return rp;
+}
+
+typedef struct {
+    VkRenderPass rp_compat;
+    uint32_t w, h, natt;
+    VkImageView views[9];
+} FbKey;
+typedef struct { FbKey k; VkFramebuffer fb; bool used; } FbEnt;
+#define FB_TAB 512
+static FbEnt fb_tab[FB_TAB];
+static uint32_t fb_view_gen;
+
+static void fb_cache_clear(void) {
+    for (int i = 0; i < FB_TAB; i++) {
+        if (fb_tab[i].used && fb_tab[i].fb) vk_defer_framebuffer(fb_tab[i].fb);
+        fb_tab[i].used = false;
+        fb_tab[i].fb = VK_NULL_HANDLE;
+    }
+}
+
+static VkFramebuffer fb_get(VkRenderPass rp_compat, uint32_t w, uint32_t h, uint32_t natt, const VkImageView views[9]) {
+    extern uint32_t vk_view_gen;
+    if (fb_view_gen != vk_view_gen) {
+        fb_cache_clear();
+        fb_view_gen = vk_view_gen;
+    }
+    FbKey k = {0};
+    k.rp_compat = rp_compat;
+    k.w = w; k.h = h; k.natt = natt > 9 ? 9 : natt;
+    for (uint32_t i = 0; i < k.natt; i++) k.views[i] = views[i];
+    uint64_t hash = 0xcbf29ce484222325ull;
+    const uint8_t *bytes = (const uint8_t *)&k;
+    for (size_t i = 0; i < sizeof k; i++) { hash ^= bytes[i]; hash *= 0x100000001B3ull; }
+    uint32_t slot = (uint32_t)hash & (FB_TAB - 1);
+    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (FB_TAB - 1)) {
+        if (!fb_tab[slot].used) break;
+        if (memcmp(&fb_tab[slot].k, &k, sizeof k) == 0) return fb_tab[slot].fb;
+    }
+    VkFramebufferCreateInfo fbci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = rp_compat,
+        .attachmentCount = k.natt, .pAttachments = k.natt ? k.views : NULL,
+        .width = w, .height = h, .layers = 1};
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFramebuffer(g_vk.dev, &fbci, NULL, &fb));
+    if (fb_tab[slot].used && fb_tab[slot].fb) vk_defer_framebuffer(fb_tab[slot].fb);
+    fb_tab[slot] = (FbEnt){.k = k, .fb = fb, .used = true};
+    return fb;
+}
+
 static NvnTexture *dbg_color[8], *dbg_depth;  // debug frames: the open pass's attachments (begin_pass)
 static int dbg_ncolor, dbg_draws;
 static void vk_end_pass_at(int line);
@@ -2974,7 +3109,8 @@ static bool fb_disjoint_barrier;  // (resolve_feedback) a barrier since the last
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
-    vkCmdEndRendering(vk_cmd());
+    if (g_vk.legacy_renderpass) vkCmdEndRenderPass(vk_cmd());
+    else vkCmdEndRendering(vk_cmd());
     in_pass = false;
     fb_disjoint_barrier = false;
     if (pass_nlin) linear_writeback();
@@ -3143,23 +3279,52 @@ static void begin_pass(void) {
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = pass_ncolor ? ca : NULL,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
     vk_checkpoint(cb, "pass %d color, %ux%u, depth %p", pass_ncolor, minw, minh, (void *)st.rt.depth);
-    {   // ODYSSEY_LOG_CLAMP_PASSES=1 (#163 / #199 / #234: Intel's driver crashes in the pass begun after the game's first
-        // nvnCommandBufferSetDepthClamp): the attachments of the first 12 passes once depth clamp was set
+    {   // ODYSSEY_LOG_CLAMP_PASSES=1 (#163 / #199 / #234: Intel's driver crashes in a pass begun after the game's first
+        // nvnCommandBufferSetDepthClamp): the attachments of the first 128 passes begun after it. On by itself with the
+        // classic render passes, so a crash report names the pass it crashed in (the last one logged). (The game turns
+        // clamp on and off inside its shadow pass, begun before it: hence the command, not st.depth_clamp here. Game
+        // 1.0.0's opening: a 2x1 B10G11R11 pass, ~40 R8 ones up to 32x32, then the 256x256 R8G8_SNORM one.)
         static int lg = -1, n;
-        if (lg < 0) lg = getenv("ODYSSEY_LOG_CLAMP_PASSES") != NULL;
-        if (lg && st.depth_clamp && n < 12) {
+        if (lg < 0) lg = getenv("ODYSSEY_LOG_CLAMP_PASSES") || g_vk.legacy_renderpass ? 128 : 0;
+        if (depth_clamp_seen && n < lg) {
             n++;
             char cs[200] = "";
             size_t o = 0;
             for (uint32_t i = 0; i < pass_ncolor && o < sizeof cs - 40; i++)
                 o += (size_t)snprintf(cs + o, sizeof cs - o, " c%u:%s/%d", i, ca[i].imageView ? "view" : "NULL", (int)pass_color[i]);
-            LOG("[clamp-pass] %ux%u colors %u%s depth %s (fmt %d, has_d %d has_s %d, rt.depth %p f%#x dview %d) frame %llu\n",
+            LOG("[clamp-pass] %ux%u colors %u%s depth %s (fmt %d, has_d %d has_s %d, rt.depth %p f%#x dview %d, rp=%s) frame %llu\n",
                 minw, minh, pass_ncolor, cs, has_d || has_s ? "view" : "none", (int)pass_depth, has_d, has_s,
                 (void *)st.rt.depth, st.rt.depth ? st.rt.depth->format : 0, (int)st.rt.has_dview,
+                g_vk.legacy_renderpass ? "classic" : "dynamic",
                 (unsigned long long)renderer_present_count());
         }
     }
-    vkCmdBeginRendering(cb, &ri);
+    if (g_vk.legacy_renderpass) {
+        uint8_t clear_mask = 0;
+        VkImageView views[9] = {0};
+        VkClearValue clear_vals[9] = {0};
+        uint32_t natt = 0;
+        for (uint32_t i = 0; i < pass_ncolor; i++) {
+            if (ca[i].imageView == VK_NULL_HANDLE) continue;
+            views[natt] = ca[i].imageView;
+            if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                clear_mask |= (uint8_t)(1u << i);
+                clear_vals[natt] = ca[i].clearValue;
+            }
+            natt++;
+        }
+        if (has_d || has_s) views[natt++] = has_d ? da.imageView : sa.imageView;
+        VkRenderPass rp_compat = rp_get(pass_ncolor, pass_color, pass_depth, pass_stencil, pass_samples, 0);
+        VkRenderPass rp = clear_mask ? rp_get(pass_ncolor, pass_color, pass_depth, pass_stencil, pass_samples, clear_mask) : rp_compat;
+        VkFramebuffer fb = fb_get(rp_compat, minw, minh, natt, views);
+        VkRenderPassBeginInfo rpbi = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
+            .renderArea = {{0, 0}, {minw, minh}},
+            .clearValueCount = clear_mask ? natt : 0, .pClearValues = clear_mask ? clear_vals : NULL};
+        vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    } else {
+        vkCmdBeginRendering(cb, &ri);
+    }
     ss_forget();  // (whatever ran between the passes may have set its own state)
     pass_nlin = 0;
     for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
@@ -3199,9 +3364,21 @@ static void begin_hud_pass(VkCommandBuffer cb) {
     pass_sx = (float)d->width * hud.cw / (float)t->width;
     pass_sy = (float)d->height * hud.ch / (float)t->height;
     pass_w = d->width, pass_h = d->height;
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {d->width, d->height}}, .layerCount = 1,
-                          .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    vkCmdBeginRendering(cb, &ri);
+    if (g_vk.legacy_renderpass) {
+        VkImageView views[9] = {ca.imageView};
+        VkRenderPass rp_compat = rp_get(1, pass_color, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, 1, 0);
+        VkRenderPass rp = clear ? rp_get(1, pass_color, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, 1, 1) : rp_compat;
+        VkFramebuffer fb = fb_get(rp_compat, d->width, d->height, 1, views);
+        VkRenderPassBeginInfo rpbi = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
+            .renderArea = {{0, 0}, {d->width, d->height}},
+            .clearValueCount = clear ? 1 : 0, .pClearValues = clear ? &ca.clearValue : NULL};
+        vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    } else {
+        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {d->width, d->height}}, .layerCount = 1,
+                              .colorAttachmentCount = 1, .pColorAttachments = &ca};
+        vkCmdBeginRendering(cb, &ri);
+    }
     ss_forget();
     pass_nlin = 0;
     if (g_debug_frame) dbg_ncolor = 0, dbg_depth = NULL, dbg_draws = 0;
@@ -3507,6 +3684,10 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = pc_layout()};
+    if (g_vk.legacy_renderpass) {
+        pi.pNext = NULL;
+        pi.renderPass = rp_get(pass_ncolor, pass_color, pass_depth, pass_stencil, pass_samples, 0);
+    }
     VkPipeline p = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) LOG("[vk] clear pipeline failed\n");
     if (!clear_tab[slot].key) {
@@ -5294,6 +5475,10 @@ static void build_pipeline(void *arg) {
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = k->prog->layout};
+    if (g_vk.legacy_renderpass) {
+        pi.pNext = NULL;
+        pi.renderPass = rp_get(k->ncolor, k->color, k->depth, k->stencil, k->samples, 0);
+    }
     if (k->prog->huge) pi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     PCACHE_FEEDBACK(fb);
     fb_ci.pNext = pi.pNext;
@@ -9615,6 +9800,7 @@ static int g_cs_n;  // (compute program table below)
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap import: its pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
+    fb_cache_clear();
     memset(prog_tab, 0, sizeof prog_tab);
     memset(rt_prog_cache, 0, sizeof rt_prog_cache);
     memset(pipe_tab, 0, sizeof pipe_tab);
@@ -11795,7 +11981,10 @@ static PaintCopy *paint_copy_of(uint64_t id, bool make) {
         for (int k = 0; k < 3; k++) if (paint_copy[idx].slot[k].seq >= pend) in_pending = true;
         if (!in_pending) { pick = idx; paint_copy_next = (unsigned)(idx + 1); break; }
     }
-    if (pick < 0) { renderer_flush(); done = vk_completed_seq(); pick = paint_copy_next++ % 8; }
+    // None free: every slot has a copy in the submission being closed - more than 8 maps written in it. This runs inside
+    // vk_submit_extra (paint_copy_at_submit), so flushing here submitted again, which copied again: the recursion ran
+    // the stack out after 96 minutes of play (#259). That map is copied at its read instead, as before this copy.
+    if (pick < 0) return NULL;
     PaintCopy *pc = &paint_copy[pick];
     uint64_t max_seq = 0;
     for (int i = 0; i < 3; i++) if (pc->slot[i].seq > max_seq) max_seq = pc->slot[i].seq;
@@ -11811,6 +12000,7 @@ void paint_copy_at_submit(void) {
         TexBackend *b = t->backend;
         if (!b || t->live <= 0 || t->debug_id != paint_shared[i].id || !paint_copy_ok(t, b)) continue;
         PaintCopy *pc = paint_copy_of(t->debug_id, true);
+        if (!pc) continue;                                    // (no slot free in this submission: copied at its read)
         if (pc->copied_wgen == b->gpu_wgen) continue;         // (not written since its last copy)
         if (b->cq_wgen == b->gpu_wgen) continue;              // (last written on the compute queue)
         uint64_t size = (uint64_t)b->width * b->height * 4, done = vk_completed_seq();
@@ -13405,6 +13595,7 @@ static void exec_list(uint64_t handle, int depth) {
             static int n;
             if (r->x[0] && n++ < 3) LOG("[vk] depth clamp on (the game's nvnCommandBufferSetDepthClamp)\n");
             st.depth_clamp = r->x[0] != 0;
+            if (r->x[0]) depth_clamp_seen = true;
             break;
         }
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;

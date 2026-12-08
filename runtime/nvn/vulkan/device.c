@@ -435,11 +435,34 @@ static bool dyn_state_wanted(uint32_t vendor, uint32_t api_version) {
     // VK_EXT_vertex_input_dynamic_state but drop multi-attribute 3D geometry while drawing 2D HUD.
     // Keep dynamic vertex input / EDS3 off on pre-1.3.250 Intel Windows drivers unless forced.
     if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250)) return false;
+    // AMD's older Windows driver line for RX 400/500 and Vega (Vulkan 1.3.260 in 26.11.2, #260 / #257 RX 570): 1.3.0
+    // drew the world broken there and 1.3.2 lost the device right after Play; 1.2.5, which had none of these states,
+    // ran. The current line (RDNA, Vulkan 1.4) runs them (Radeon 780M, validation layer clean).
+    if (vendor == 0x1002 && api_version < VK_MAKE_API_VERSION(0, 1, 4, 0)) return false;
 #else
     (void)vendor;
     (void)api_version;
 #endif
     return true;
+}
+
+static bool legacy_renderpass_wanted(uint32_t vendor, uint32_t api_version, uint32_t driver) {
+    const char *e = getenv("ODYSSEY_VK_RENDERPASS");
+    if (e && *e) return atoi(e) != 0;
+#ifdef _WIN32
+    // Intel's older Windows drivers for 6th-10th gen graphics (31.0.101.2115-2135, Vulkan 1.3.215; #128 #163 #199 #220
+    // #234) crash in igvk64.dll (+0x5cfab2 reading 0x298) inside vkCmdBeginRendering in game 1.0.0's opening, in a pass
+    // begun after the first depth clamp and before its SNORM target (1.3.2's report). Every Intel player who gets into
+    // the game is on 31.0.101.2145 (and game 1.4.1), so which of the two matters isn't known: classic VkRenderPass +
+    // VkFramebuffer only below 2145, so the drivers that work keep the tested path. Intel's Windows driverVersion is
+    // (101 << 14) | build: 2145 = 0x194861.
+    if (vendor == 0x8086 && api_version < VK_MAKE_API_VERSION(0, 1, 3, 250) && driver < ((101u << 14) | 2145u)) return true;
+#else
+    (void)vendor;
+    (void)api_version;
+    (void)driver;
+#endif
+    return false;
 }
 
 static void create_device(void) {
@@ -484,6 +507,12 @@ static void create_device(void) {
     g_vk.checkpoints = getenv("ODYSSEY_VK_CHECKPOINTS") && has_ext(ep, ne, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (g_vk.checkpoints) ext[n_ext++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
     else if (getenv("ODYSSEY_VK_CHECKPOINTS")) LOG("[vk] no VK_NV_device_diagnostic_checkpoints\n");
+    g_vk.legacy_renderpass = legacy_renderpass_wanted(g_vk.props.vendorID, g_vk.props.apiVersion, g_vk.props.driverVersion);
+    if (g_vk.legacy_renderpass) {
+        const char *e = getenv("ODYSSEY_VK_RENDERPASS");
+        LOG("[vk] render passes: classic VkRenderPass (%s)\n",
+            e && *e ? "ODYSSEY_VK_RENDERPASS" : "Intel Windows driver older than 31.0.101.2145");
+    }
     // Pipeline libraries: the driver compiles a program's shaders once, a new combination of vertex layout, targets and
     // blending only links them (well under a millisecond instead of the 20-200 ms of a whole pipeline: the hitches when
     // something new shows up). Only with fast linking. ODYSSEY_NO_GPL=1: whole pipelines as before.
@@ -491,8 +520,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplf = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
-    if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
-        !getenv("ODYSSEY_NO_GPL")) {
+    if (!g_vk.legacy_renderpass && has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && !getenv("ODYSSEY_NO_GPL")) {
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &gplp};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
         VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &gplf};
@@ -503,7 +532,8 @@ static void create_device(void) {
         ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
         ext[n_ext++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
     }
-    LOG("[vk] pipeline libraries: %s\n", g_vk.gpl ? "on" : getenv("ODYSSEY_NO_GPL") ? "off (ODYSSEY_NO_GPL)" : "not supported");
+    LOG("[vk] pipeline libraries: %s\n", g_vk.gpl ? "on" : g_vk.legacy_renderpass ? "off (classic VkRenderPass)" :
+        getenv("ODYSSEY_NO_GPL") ? "off (ODYSSEY_NO_GPL)" : "not supported");
     // maintenance5: a point drawn by a vertex shader that writes no point size is one pixel (undefined without it; Odyssey
     // draws a few point lists that way - the validation layer flagged them)
     VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
@@ -2930,8 +2960,9 @@ static void prep_identity(char out[128]) {
         done = true;
         VkPhysicalDeviceProperties best = {0};
         if (probe_best_gpu(&best) && best.vendorID)
-            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d", best.vendorID, best.deviceID, best.driverVersion,
-                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted(best.vendorID, best.apiVersion));
+            snprintf(id, sizeof id, "gpu %04x:%04x driver %u shaders %s.%d pbin %d dyn %d%s", best.vendorID, best.deviceID, best.driverVersion,
+                     PREP_ID, PREP_REV, pbin_wanted(best.vendorID), (int)dyn_state_wanted(best.vendorID, best.apiVersion),
+                     legacy_renderpass_wanted(best.vendorID, best.apiVersion, best.driverVersion) ? " rp 1" : "");
     }
     memcpy(out, id, 128);
 }
