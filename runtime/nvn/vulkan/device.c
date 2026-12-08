@@ -600,7 +600,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
     bool has_eds3 = false, has_vids = false, want_dyn_dc = false;
     if (dyn_state_wanted(g_vk.props.vendorID, g_vk.props.apiVersion)) {
-        if (has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        // (ODYSSEY_DYN_EDS3=0 / ODYSSEY_DYN_VI=0: one of the two off, to tell which a driver gets wrong)
+        if (has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) && !(getenv("ODYSSEY_DYN_EDS3") && !atoi(getenv("ODYSSEY_DYN_EDS3")))) {
             VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &eds3_have};
             vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
             g_vk.dyn_poly_mode = eds3_have.extendedDynamicState3PolygonMode != 0;
@@ -614,7 +615,7 @@ static void create_device(void) {
                 ext[n_ext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
             }
         }
-        if (has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+        if (has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME) && !(getenv("ODYSSEY_DYN_VI") && !atoi(getenv("ODYSSEY_DYN_VI")))) {
             VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vids_have};
             vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
             if (vids_have.vertexInputDynamicState) {

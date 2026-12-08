@@ -3780,7 +3780,9 @@ struct Prog {
     _Atomic bool fs_discard, fs_discard_known;  // its fragment shader can discard (gpl_lto; looked up from its SPIR-V once)
     bool mod_busy;  // per-program guard while prog_modules() loads SPIR-V & creates VkShaderModules off prog_mod_lock
     _Atomic int state;  // 0 building, 1 ready, 2 failed
+    uint32_t vs_inputs;  // (warm-up programs) the vertex shader's input locations, from its SPIR-V: warm_graphics_pipeline
 };
+static uint32_t spirv_input_locations(const uint32_t *w, size_t n);
 // translation, then SPIR-V + modules (compile), then (g_vk.gpl) the libraries; programs set up ahead stop before
 // the libraries until a draw needs them (PSTEP_LIBS: see compile_program)
 enum { PSTEP_TRANSLATE, PSTEP_TRANSLATING, PSTEP_COMPILE, PSTEP_COMPILING, PSTEP_LIBS, PSTEP_LIBSING, PSTEP_DONE };
@@ -3873,6 +3875,7 @@ static bool prog_modules(Prog *p) {
         }
         vs_m = vk_module(sv, nv);
         fs_m = vk_module(sf, nf);
+        p->vs_inputs = spirv_input_locations(sv, nv);
     }
     static _Atomic int n;
     if ((remade || !sv || !sf) && atomic_fetch_add(&n, 1) < 20)
@@ -4212,6 +4215,7 @@ static void compile_program(void *arg) {
         p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
         tcache_save(p);
     }
+    if (sv) p->vs_inputs = spirv_input_locations(sv, nv);
     if (!lazy) {
         p->vs = vk_module(sv, nv);
         p->fs = vk_module(sf, nf);
@@ -5418,6 +5422,12 @@ static void build_pipeline(void *arg) {
     VkVertexInputBindingDescription vb[17];
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
     uint32_t na = 0, nb = 0, nd = 0;
+    if (!g_vk.dyn_vertex_input && (k->prog->vs_inputs & ~k->attr_mask)) {  // (ODYSSEY_VK_LOG_INPUTS=1: diagnostics)
+        static int on = -1, nlog;
+        if (on < 0) on = getenv("ODYSSEY_VK_LOG_INPUTS") != NULL;
+        if (on && nlog++ < 20) LOG("[vk] pipeline vs %llx: shader inputs %#x, attributes %#x (recorded %d)\n",
+                                   (unsigned long long)k->prog->code[0], k->prog->vs_inputs, k->attr_mask, (int)pp->recorded);
+    }
     if (!g_vk.dyn_vertex_input) {
         for (int i = 0; i < 32; i++)
             if (k->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, k->attr_bind[i], k->attr_fmt[i], k->attr_off[i]};
@@ -5569,6 +5579,25 @@ static bool spirv_discards(const uint32_t *w, size_t n) {
         i += wc;
     }
     return false;
+}
+// The input locations (0-31) a vertex shader reads: its Input-class variables (OpVariable, storage class 1) decorated
+// with a Location (OpDecorate ... Location n) - the attributes a pipeline without dynamic vertex input must describe
+static uint32_t spirv_input_locations(const uint32_t *w, size_t n) {
+    enum { MAXID = 4096 };
+    static _Thread_local uint8_t loc[MAXID];  // (location + 1 per id; 0 none)
+    static _Thread_local uint8_t input[MAXID];
+    if (!w || n < 5) return 0;
+    memset(loc, 0, sizeof loc), memset(input, 0, sizeof input);
+    for (size_t i = 5; i < n;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (!wc || i + wc > n) break;
+        if (op == 71 && wc >= 4 && w[i + 2] == 30 && w[i + 1] < MAXID && w[i + 3] < 32) loc[w[i + 1]] = (uint8_t)(w[i + 3] + 1);
+        if (op == 59 && wc >= 4 && w[i + 3] == 1 && w[i + 2] < MAXID) input[w[i + 2]] = 1;
+        i += wc;
+    }
+    uint32_t mask = 0;
+    for (uint32_t id = 0; id < MAXID; id++) if (input[id] && loc[id]) mask |= 1u << (loc[id] - 1);
+    return mask;
 }
 static VkPipeline create_lib_in(VkPipelineCache cache, VkGraphicsPipelineCreateInfo *pi, VkGraphicsPipelineLibraryFlagsEXT part) {
     const void *next = pi->pNext;
@@ -7489,6 +7518,7 @@ static bool pipe_recipe_program(const PipeRecipe *r, Prog *p) {
         p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
         atomic_store_explicit(&p->fs_discard, spirv_discards(sf, nf), memory_order_relaxed);
         atomic_store_explicit(&p->fs_discard_known, true, memory_order_release);
+        p->vs_inputs = spirv_input_locations(sv, nv);
         p->vs = vk_module(sv, nv);
         p->fs = vk_module(sf, nf);
     }
@@ -7636,6 +7666,17 @@ static bool warm_graphics_pipeline(const PipeRecipe *r, uint64_t hash, bool use_
     canonicalize_pipe_key(&pp->k);
     bool in_range = r->spv[0] && pp->k.ncolor <= 8 && pp->k.poly_fill <= 3 && pp->k.topo_class <= 2;
     if (in_range) pp->k.prog = prewarm_program(r, use_libraries);
+    // (#260 / #263) a recipe recorded where vertex input was dynamic keeps no attributes (canonicalize_pipe_key); on a
+    // GPU without it - AMD's and Intel's older Windows drivers since 1.3.3, a cache recorded by 1.3.0-1.3.2 on the same
+    // GPU - it was built with none of the inputs its vertex shader reads: outside the rules (VUID 07904), and on the
+    // 780M with that path forced a GPU fault at the title screen, as on the RX 560 / 580. Such a recipe is left out.
+    if (pp->k.prog && !g_vk.dyn_vertex_input && (pp->k.prog->vs_inputs & ~pp->k.attr_mask)) {
+        static _Atomic int told;
+        if (atomic_fetch_add(&told, 1) == 0) LOG("[vk] warm-up: recipes recorded with dynamic vertex input left out (this GPU has none)\n");
+        g_warm_miss[1]++;
+        free(pp);
+        return false;
+    }
     if (pp->k.prog && use_libraries && !pp->k.prog->lib_fs) make_shader_libs(pp->k.prog, false);
     if (pp->k.prog && (!use_libraries || !link_pipeline(pp))) build_pipeline(pp);
     if (atomic_load(&pp->state) != 1) {
@@ -7706,6 +7747,11 @@ static bool warm_graphics_pipeline_mt(const PipeRecipe *r, uint64_t hash, bool u
     canonicalize_pipe_key(&pp->k);
     bool in_range = r->spv[0] && pp->k.ncolor <= 8 && pp->k.poly_fill <= 3 && pp->k.topo_class <= 2;
     if (in_range) pp->k.prog = prewarm_program_mt(r);
+    if (pp->k.prog && !g_vk.dyn_vertex_input && (pp->k.prog->vs_inputs & ~pp->k.attr_mask)) {  // (#260: as above)
+        static _Atomic int told;
+        if (atomic_fetch_add(&told, 1) == 0) LOG("[vk] warm-up: recipes recorded with dynamic vertex input left out (this GPU has none)\n");
+        pp->k.prog = NULL;  // (counted as a miss below, nothing built)
+    }
     // (the program's libraries outside warm_lock: a driver compile, 100 ms and more when the pipeline cache doesn't have
     // it - under the lock it held up the game's own draws, which take that lock to add a pipeline while the warm-up runs
     // in the background: 50 s before the first frame on a 4-thread run. Two threads asking for one library: shader_lib
