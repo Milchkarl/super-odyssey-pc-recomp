@@ -8162,6 +8162,16 @@ static NvnTexture *shader_texture_object(int stage, ShaderTexture *st_) {
     return ((NvnTexEntry *)st.tpool->entries)[tic].tex;
 }
 
+// The depth buffer an HDR (R11G11B10) scene colour was last drawn with, this frame: dlss_probe_scene's fallback
+static NvnTexture *scene_depth_tex, *scene_depth_color;
+static uint64_t scene_depth_frame;
+static inline void scene_depth_note(void) {
+    NvnTexture *c = st.rt.color[0], *d = st.rt.depth;
+    if (!c || !d || c->format != 0x3f || (c == scene_depth_color && d == scene_depth_tex && scene_depth_frame == renderer_present_count())) return;
+    if (d->width != c->width || d->height != c->height) return;
+    scene_depth_color = c, scene_depth_tex = d, scene_depth_frame = renderer_present_count();
+}
+
 // Survey the pre-HUD scene inputs without readback, jitter, or altering the frame.
 static void dlss_probe_scene(ShaderInfo *fs) {
     static int enabled = -1;
@@ -8189,6 +8199,12 @@ static void dlss_probe_scene(ShaderInfo *fs) {
         if (b->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) color = b, color_t = t;
         if (b->format == VK_FORMAT_D32_SFLOAT) depth = b, depth_t = t;
     }
+    // (#264) some places' glow reads the scene's colour alone - the Odyssey's cabin, rooms entered from a kingdom: the
+    // depth the scene was drawn with this frame (scene_depth_note), as the outside glow samples it
+    if (color && !depth && scene_depth_tex && scene_depth_color == color_t && scene_depth_frame == frame) {
+        const TexBackend *b = scene_depth_tex->backend;
+        if (b && b->image && b->format == VK_FORMAT_D32_SFLOAT) depth = b, depth_t = scene_depth_tex;
+    }
     if (!color || !depth || color->width != depth->width || color->height != depth->height) return;
 #ifndef __APPLE__  // (the temporal upscalers: every Vulkan build)
     // (ambient occlusion first: the upscalers' depth copy below is unaffected, their colour input comes later)
@@ -8200,6 +8216,32 @@ static void dlss_probe_scene(ShaderInfo *fs) {
     LOG("[dlss] frame %llu bloom candidate fs %016llx: %ux%u HDR color + D32 depth -> %ux%u guest bloom\n",
         (unsigned long long)frame, (unsigned long long)g_cur_fs_hash, color->width, color->height,
         target->width, target->height);
+}
+
+// ODYSSEY_DLSS_PROBE=2: every full-screen draw that samples an HDR colour (R11G11B10) - where the scene hook could be,
+// in a place where it does not fire (#264: the Odyssey's cabin) - once every 240 frames
+static void dlss_probe_survey(ShaderInfo *fs) {
+    static int on = -1;
+    static uint64_t window, nwin;
+    if (on < 0) on = getenv("ODYSSEY_DLSS_PROBE") && !strcmp(getenv("ODYSSEY_DLSS_PROBE"), "2");
+    if (!on) return;
+    uint64_t frame = renderer_present_count();
+    if (frame / 240 != window) window = frame / 240, nwin = 0;
+    if (frame % 240 != 0 || nwin >= 24) return;
+    char buf[512];
+    int n = 0, hdr = 0;
+    for (int i = 0; i < fs->ntex && n < (int)sizeof buf - 64; i++) {
+        NvnTexture *t = shader_texture_object(1, &fs->tex[i]);
+        const TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image) continue;
+        hdr |= b->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        n += snprintf(buf + n, sizeof buf - n, " %ux%u/%#x", t->width, t->height, t->format);
+    }
+    if (!hdr) return;
+    nwin++;
+    NvnTexture *rt = st.rt.color[0];
+    LOG("[dlss] frame %llu survey fs %016llx -> %ux%u/%#x samples%s\n", (unsigned long long)frame,
+        (unsigned long long)g_cur_fs_hash, rt->width, rt->height, rt->format, buf);
 }
 
 static bool is_attachment(NvnTexture *t) {
@@ -10867,7 +10909,9 @@ static void draw_(CmdRec *r, bool indexed) {
         return;
     }
     debug_raw_before(pr);  // (ODYSSEY_RAW_AT_FS: in any frame, the first draw of that program)
+    if (st.rt.ncolor && st.rt.color[0] && st.rt.depth) scene_depth_note();
     if (g_draw_fullscreen && st.rt.color[0]->format == 0x3f) dlss_probe_scene(pr->fi);
+    if (g_draw_fullscreen && st.rt.color[0]) dlss_probe_survey(pr->fi);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     else {
         static int log_cubes = -1;  // ODYSSEY_LOG_CUBES=2: every draw into a cube map, as in a debug frame
