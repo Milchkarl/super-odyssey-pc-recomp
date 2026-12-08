@@ -9133,9 +9133,13 @@ static bool gslide_on(void) {
         if (!gmem_buf) return false;
         const char *e = getenv("ODYSSEY_VK_GMEM_SLIDE");
         uint64_t cap = g_vk.props.limits.maxStorageBufferRange;
+        // (ODYSSEY_VK_GMEM_SLIDE_MB=128: a smaller limit, so this path can be tested on a desktop GPU as Turnip has it)
+        const char *mb = getenv("ODYSSEY_VK_GMEM_SLIDE_MB");
+        if (mb && atoi(mb) > 0 && ((uint64_t)atoi(mb) << 20) < cap) cap = (uint64_t)atoi(mb) << 20;
         gslide_cap = cap & ~0xFFFFull;
         gslide = e ? atoi(e) != 0 : (cap && cap < gmem_size);
-        if (!gmem_placed || !gslide_cap || gwin_state == 1) gslide = 0;
+        // (the placed heap only, unless forced: =1 also takes the whole-heap import, so Windows can test it)
+        if ((!gmem_placed && !(e && atoi(e) != 0)) || !gslide_cap || gwin_state == 1) gslide = 0;
         LOG("[vk] guest heap %llu MB, largest storage buffer binding %llu MB: %s\n", (unsigned long long)(gmem_size >> 20),
             (unsigned long long)(cap >> 20), gslide ? "bound from each draw's own offset (addresses rebased)" : "bound whole");
     }
