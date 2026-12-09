@@ -3780,7 +3780,9 @@ struct Prog {
     _Atomic bool fs_discard, fs_discard_known;  // its fragment shader can discard (gpl_lto; looked up from its SPIR-V once)
     bool mod_busy;  // per-program guard while prog_modules() loads SPIR-V & creates VkShaderModules off prog_mod_lock
     _Atomic int state;  // 0 building, 1 ready, 2 failed
+    uint32_t vs_inputs;  // (warm-up programs) the vertex shader's input locations, from its SPIR-V: warm_graphics_pipeline
 };
+static uint32_t spirv_input_locations(const uint32_t *w, size_t n);
 // translation, then SPIR-V + modules (compile), then (g_vk.gpl) the libraries; programs set up ahead stop before
 // the libraries until a draw needs them (PSTEP_LIBS: see compile_program)
 enum { PSTEP_TRANSLATE, PSTEP_TRANSLATING, PSTEP_COMPILE, PSTEP_COMPILING, PSTEP_LIBS, PSTEP_LIBSING, PSTEP_DONE };
@@ -3873,6 +3875,7 @@ static bool prog_modules(Prog *p) {
         }
         vs_m = vk_module(sv, nv);
         fs_m = vk_module(sf, nf);
+        p->vs_inputs = spirv_input_locations(sv, nv);
     }
     static _Atomic int n;
     if ((remade || !sv || !sf) && atomic_fetch_add(&n, 1) < 20)
@@ -4212,6 +4215,7 @@ static void compile_program(void *arg) {
         p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
         tcache_save(p);
     }
+    if (sv) p->vs_inputs = spirv_input_locations(sv, nv);
     if (!lazy) {
         p->vs = vk_module(sv, nv);
         p->fs = vk_module(sf, nf);
@@ -5418,6 +5422,12 @@ static void build_pipeline(void *arg) {
     VkVertexInputBindingDescription vb[17];
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
     uint32_t na = 0, nb = 0, nd = 0;
+    if (!g_vk.dyn_vertex_input && (k->prog->vs_inputs & ~k->attr_mask)) {  // (ODYSSEY_VK_LOG_INPUTS=1: diagnostics)
+        static int on = -1, nlog;
+        if (on < 0) on = getenv("ODYSSEY_VK_LOG_INPUTS") != NULL;
+        if (on && nlog++ < 20) LOG("[vk] pipeline vs %llx: shader inputs %#x, attributes %#x (recorded %d)\n",
+                                   (unsigned long long)k->prog->code[0], k->prog->vs_inputs, k->attr_mask, (int)pp->recorded);
+    }
     if (!g_vk.dyn_vertex_input) {
         for (int i = 0; i < 32; i++)
             if (k->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, k->attr_bind[i], k->attr_fmt[i], k->attr_off[i]};
@@ -5569,6 +5579,25 @@ static bool spirv_discards(const uint32_t *w, size_t n) {
         i += wc;
     }
     return false;
+}
+// The input locations (0-31) a vertex shader reads: its Input-class variables (OpVariable, storage class 1) decorated
+// with a Location (OpDecorate ... Location n) - the attributes a pipeline without dynamic vertex input must describe
+static uint32_t spirv_input_locations(const uint32_t *w, size_t n) {
+    enum { MAXID = 4096 };
+    static _Thread_local uint8_t loc[MAXID];  // (location + 1 per id; 0 none)
+    static _Thread_local uint8_t input[MAXID];
+    if (!w || n < 5) return 0;
+    memset(loc, 0, sizeof loc), memset(input, 0, sizeof input);
+    for (size_t i = 5; i < n;) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+        if (!wc || i + wc > n) break;
+        if (op == 71 && wc >= 4 && w[i + 2] == 30 && w[i + 1] < MAXID && w[i + 3] < 32) loc[w[i + 1]] = (uint8_t)(w[i + 3] + 1);
+        if (op == 59 && wc >= 4 && w[i + 3] == 1 && w[i + 2] < MAXID) input[w[i + 2]] = 1;
+        i += wc;
+    }
+    uint32_t mask = 0;
+    for (uint32_t id = 0; id < MAXID; id++) if (input[id] && loc[id]) mask |= 1u << (loc[id] - 1);
+    return mask;
 }
 static VkPipeline create_lib_in(VkPipelineCache cache, VkGraphicsPipelineCreateInfo *pi, VkGraphicsPipelineLibraryFlagsEXT part) {
     const void *next = pi->pNext;
@@ -7489,6 +7518,7 @@ static bool pipe_recipe_program(const PipeRecipe *r, Prog *p) {
         p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
         atomic_store_explicit(&p->fs_discard, spirv_discards(sf, nf), memory_order_relaxed);
         atomic_store_explicit(&p->fs_discard_known, true, memory_order_release);
+        p->vs_inputs = spirv_input_locations(sv, nv);
         p->vs = vk_module(sv, nv);
         p->fs = vk_module(sf, nf);
     }
@@ -7636,6 +7666,17 @@ static bool warm_graphics_pipeline(const PipeRecipe *r, uint64_t hash, bool use_
     canonicalize_pipe_key(&pp->k);
     bool in_range = r->spv[0] && pp->k.ncolor <= 8 && pp->k.poly_fill <= 3 && pp->k.topo_class <= 2;
     if (in_range) pp->k.prog = prewarm_program(r, use_libraries);
+    // (#260 / #263) a recipe recorded where vertex input was dynamic keeps no attributes (canonicalize_pipe_key); on a
+    // GPU without it - AMD's and Intel's older Windows drivers since 1.3.3, a cache recorded by 1.3.0-1.3.2 on the same
+    // GPU - it was built with none of the inputs its vertex shader reads: outside the rules (VUID 07904), and on the
+    // 780M with that path forced a GPU fault at the title screen, as on the RX 560 / 580. Such a recipe is left out.
+    if (pp->k.prog && !g_vk.dyn_vertex_input && (pp->k.prog->vs_inputs & ~pp->k.attr_mask)) {
+        static _Atomic int told;
+        if (atomic_fetch_add(&told, 1) == 0) LOG("[vk] warm-up: recipes recorded with dynamic vertex input left out (this GPU has none)\n");
+        g_warm_miss[1]++;
+        free(pp);
+        return false;
+    }
     if (pp->k.prog && use_libraries && !pp->k.prog->lib_fs) make_shader_libs(pp->k.prog, false);
     if (pp->k.prog && (!use_libraries || !link_pipeline(pp))) build_pipeline(pp);
     if (atomic_load(&pp->state) != 1) {
@@ -7706,6 +7747,11 @@ static bool warm_graphics_pipeline_mt(const PipeRecipe *r, uint64_t hash, bool u
     canonicalize_pipe_key(&pp->k);
     bool in_range = r->spv[0] && pp->k.ncolor <= 8 && pp->k.poly_fill <= 3 && pp->k.topo_class <= 2;
     if (in_range) pp->k.prog = prewarm_program_mt(r);
+    if (pp->k.prog && !g_vk.dyn_vertex_input && (pp->k.prog->vs_inputs & ~pp->k.attr_mask)) {  // (#260: as above)
+        static _Atomic int told;
+        if (atomic_fetch_add(&told, 1) == 0) LOG("[vk] warm-up: recipes recorded with dynamic vertex input left out (this GPU has none)\n");
+        pp->k.prog = NULL;  // (counted as a miss below, nothing built)
+    }
     // (the program's libraries outside warm_lock: a driver compile, 100 ms and more when the pipeline cache doesn't have
     // it - under the lock it held up the game's own draws, which take that lock to add a pipeline while the warm-up runs
     // in the background: 50 s before the first frame on a 4-thread run. Two threads asking for one library: shader_lib
@@ -8162,6 +8208,16 @@ static NvnTexture *shader_texture_object(int stage, ShaderTexture *st_) {
     return ((NvnTexEntry *)st.tpool->entries)[tic].tex;
 }
 
+// The depth buffer an HDR (R11G11B10) scene colour was last drawn with, this frame: dlss_probe_scene's fallback
+static NvnTexture *scene_depth_tex, *scene_depth_color;
+static uint64_t scene_depth_frame;
+static inline void scene_depth_note(void) {
+    NvnTexture *c = st.rt.color[0], *d = st.rt.depth;
+    if (!c || !d || c->format != 0x3f || (c == scene_depth_color && d == scene_depth_tex && scene_depth_frame == renderer_present_count())) return;
+    if (d->width != c->width || d->height != c->height) return;
+    scene_depth_color = c, scene_depth_tex = d, scene_depth_frame = renderer_present_count();
+}
+
 // Survey the pre-HUD scene inputs without readback, jitter, or altering the frame.
 static void dlss_probe_scene(ShaderInfo *fs) {
     static int enabled = -1;
@@ -8189,6 +8245,12 @@ static void dlss_probe_scene(ShaderInfo *fs) {
         if (b->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) color = b, color_t = t;
         if (b->format == VK_FORMAT_D32_SFLOAT) depth = b, depth_t = t;
     }
+    // (#264) some places' glow reads the scene's colour alone - the Odyssey's cabin, rooms entered from a kingdom: the
+    // depth the scene was drawn with this frame (scene_depth_note), as the outside glow samples it
+    if (color && !depth && scene_depth_tex && scene_depth_color == color_t && scene_depth_frame == frame) {
+        const TexBackend *b = scene_depth_tex->backend;
+        if (b && b->image && b->format == VK_FORMAT_D32_SFLOAT) depth = b, depth_t = scene_depth_tex;
+    }
     if (!color || !depth || color->width != depth->width || color->height != depth->height) return;
 #ifndef __APPLE__  // (the temporal upscalers: every Vulkan build)
     // (ambient occlusion first: the upscalers' depth copy below is unaffected, their colour input comes later)
@@ -8200,6 +8262,32 @@ static void dlss_probe_scene(ShaderInfo *fs) {
     LOG("[dlss] frame %llu bloom candidate fs %016llx: %ux%u HDR color + D32 depth -> %ux%u guest bloom\n",
         (unsigned long long)frame, (unsigned long long)g_cur_fs_hash, color->width, color->height,
         target->width, target->height);
+}
+
+// ODYSSEY_DLSS_PROBE=2: every full-screen draw that samples an HDR colour (R11G11B10) - where the scene hook could be,
+// in a place where it does not fire (#264: the Odyssey's cabin) - once every 240 frames
+static void dlss_probe_survey(ShaderInfo *fs) {
+    static int on = -1;
+    static uint64_t window, nwin;
+    if (on < 0) on = getenv("ODYSSEY_DLSS_PROBE") && !strcmp(getenv("ODYSSEY_DLSS_PROBE"), "2");
+    if (!on) return;
+    uint64_t frame = renderer_present_count();
+    if (frame / 240 != window) window = frame / 240, nwin = 0;
+    if (frame % 240 != 0 || nwin >= 24) return;
+    char buf[512];
+    int n = 0, hdr = 0;
+    for (int i = 0; i < fs->ntex && n < (int)sizeof buf - 64; i++) {
+        NvnTexture *t = shader_texture_object(1, &fs->tex[i]);
+        const TexBackend *b = t ? t->backend : NULL;
+        if (!b || !b->image) continue;
+        hdr |= b->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        n += snprintf(buf + n, sizeof buf - n, " %ux%u/%#x", t->width, t->height, t->format);
+    }
+    if (!hdr) return;
+    nwin++;
+    NvnTexture *rt = st.rt.color[0];
+    LOG("[dlss] frame %llu survey fs %016llx -> %ux%u/%#x samples%s\n", (unsigned long long)frame,
+        (unsigned long long)g_cur_fs_hash, rt->width, rt->height, rt->format, buf);
 }
 
 static bool is_attachment(NvnTexture *t) {
@@ -8737,6 +8825,9 @@ uint64_t vk_cq_last(void);
 static int gwin_state;  // (the windowed heap import: below, gmem_info)
 static VkBuffer gwin_buf[6];
 static uint64_t gwin_base[6], gwin_size[6];
+// (#193) the placed heap bound from a per-draw offset, where it is over the GPU's maxStorageBufferRange: gslide_on
+static int gslide = -1;
+static uint64_t gslide_cap;
 
 // Constant buffer k of a stage (renderer.m bind_cbufs), copied into transient memory.
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -8767,7 +8858,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             float maxpt = g_vk.props.limits.pointSizeRange[1] > 0 ? g_vk.props.limits.pointSizeRange[1] : 2048.0f;
             memcpy(&drv[0x610 / 4], &maxpt, 4);
         }
-        if (gwin_state == 1 && si->uses_gmem && gwin_buf[stage]) {  // (windowed import: addresses within the stage's window)
+        if ((gwin_state == 1 || gslide == 1) && si->uses_gmem && gwin_buf[stage]) {  // (windowed import / slid binding: addresses within the stage's window)
             uint32_t base = stage == 5 ? 0x310 : 0x110 + 0x100 * (stage == 1 ? 4 : 0);
             for (int i = 0; i < 16; i++) {
                 uint64_t a = st.sbuf[stage][i].addr;
@@ -9120,8 +9211,54 @@ static int gwin_span(uint64_t lo, uint64_t hi) {
     return gwin_n++;
 }
 
+// (#193) Turnip on Adreno: maxStorageBufferRange is 128 MB, the placed heap one buffer of ~3.3 GB - a shader's
+// read past the first 128 MB of gmem_ returned nothing (nn::font's per-character storage buffer: no game text at all).
+// There each draw binds the heap's buffer from an offset just below its stage's storage buffers, the range the GPU's
+// limit, and cbuf 0's addresses are rebased by it (cbuf_info), as the windowed import does. Decided once the heap is
+// placed. ODYSSEY_VK_GMEM_SLIDE=1 / 0 forces it on / off.
+static bool gslide_on(void) {
+    if (gslide < 0) {
+        if (!gmem_buf) return false;
+        const char *e = getenv("ODYSSEY_VK_GMEM_SLIDE");
+        uint64_t cap = g_vk.props.limits.maxStorageBufferRange;
+        // (ODYSSEY_VK_GMEM_SLIDE_MB=128: a smaller limit, so this path can be tested on a desktop GPU as Turnip has it)
+        const char *mb = getenv("ODYSSEY_VK_GMEM_SLIDE_MB");
+        if (mb && atoi(mb) > 0 && ((uint64_t)atoi(mb) << 20) < cap) cap = (uint64_t)atoi(mb) << 20;
+        gslide_cap = cap & ~0xFFFFull;
+        gslide = e ? atoi(e) != 0 : (cap && cap < gmem_size);
+        // (the placed heap only, unless forced: =1 also takes the whole-heap import, so Windows can test it)
+        if ((!gmem_placed && !(e && atoi(e) != 0)) || !gslide_cap || gwin_state == 1) gslide = 0;
+        LOG("[vk] guest heap %llu MB, largest storage buffer binding %llu MB: %s\n", (unsigned long long)(gmem_size >> 20),
+            (unsigned long long)(cap >> 20), gslide ? "bound from each draw's own offset (addresses rebased)" : "bound whole");
+    }
+    return gslide == 1;
+}
+
 // This stage's draw / dispatch: the window holding all its storage buffers (gwin_buf / gwin_base / gwin_size)
 static void gwin_select(int stage) {
+    if (gslide == 1) {
+        gwin_buf[stage] = VK_NULL_HANDLE; gwin_base[stage] = 0; gwin_size[stage] = 0;
+        if (stage == 5 || !gmem_buf) return;  // (compute: its device-local copy, gfast_prepare; the heap whole as before)
+        uint64_t l0 = ~0ull, h0 = 0;
+        for (int i = 0; i < 16; i++) {
+            uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
+            if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE >= gmem_size) continue;
+            uint64_t l = a - HEAP_BASE, h = l + sz > gmem_size ? gmem_size : l + sz;
+            if (l < l0) l0 = l;
+            if (h > h0) h0 = h;
+        }
+        if (!h0) l0 = 0;  // (no storage buffer: nothing reads it)
+        l0 &= ~0xFFFFull;
+        if (h0 > l0 + gslide_cap) {
+            static int told;
+            if (told++ < 8) LOG("[vk] a stage's storage buffers span %llu MB, over the %llu MB this GPU binds: the far ones read 0\n",
+                                (unsigned long long)((h0 - l0) >> 20), (unsigned long long)(gslide_cap >> 20));
+        }
+        gwin_buf[stage] = gmem_buf;
+        gwin_base[stage] = l0;
+        gwin_size[stage] = gmem_size - l0 < gslide_cap ? gmem_size - l0 : gslide_cap;
+        return;
+    }
     uint64_t lo = ~0ull, hi = 0;
     for (int i = 0; i < 16; i++) {
         uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
@@ -9168,6 +9305,7 @@ static VkDescriptorBufferInfo gmem_info(void) {
 static VkDescriptorBufferInfo gmem_info_stage(int stage) {
     VkDescriptorBufferInfo r = gmem_info();
     if (gwin_state == 1 && gwin_buf[stage]) return (VkDescriptorBufferInfo){gwin_buf[stage], 0, gwin_size[stage]};
+    if (gslide == 1 && gwin_buf[stage] && gmem_buf) return (VkDescriptorBufferInfo){gmem_buf, gwin_base[stage], gwin_size[stage]};
     return r;  // (the whole heap; with windows and none for this stage, the zeros)
 }
 
@@ -9998,7 +10136,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     VkDescriptorImageInfo ii[MAX_BIND];
     int n = 0;
     int sg = stage == 1 ? 1 : 0;
-    if (si->uses_gmem) { gmem_ready(); if (gwin_state == 1) gwin_select(stage); }  // (before cbuf 0: its addresses)
+    if (si->uses_gmem) { gmem_ready(); if (gwin_state == 1 || gslide_on()) gwin_select(stage); }  // (before cbuf 0: its addresses)
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set) continue;
@@ -10817,7 +10955,9 @@ static void draw_(CmdRec *r, bool indexed) {
         return;
     }
     debug_raw_before(pr);  // (ODYSSEY_RAW_AT_FS: in any frame, the first draw of that program)
+    if (st.rt.ncolor && st.rt.color[0] && st.rt.depth) scene_depth_note();
     if (g_draw_fullscreen && st.rt.color[0]->format == 0x3f) dlss_probe_scene(pr->fi);
+    if (g_draw_fullscreen && st.rt.color[0]) dlss_probe_survey(pr->fi);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     else {
         static int log_cubes = -1;  // ODYSSEY_LOG_CUBES=2: every draw into a cube map, as in a debug frame

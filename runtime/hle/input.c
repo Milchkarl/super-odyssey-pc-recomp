@@ -317,7 +317,10 @@ void input_set_picture(double vx, double vy, double vw, double vh, double dw, do
     atomic_store(&pic[0], vx), atomic_store(&pic[1], vy), atomic_store(&pic[2], vw), atomic_store(&pic[3], vh);
     atomic_store(&pic[4], dw), atomic_store(&pic[5], dh);
 }
-static void pointer_motion(SDL_Window *w, float x, float y) {
+// real: a move of the hand (not a 1-2 px jitter, nor SDL putting the pointer back when it was freed): only that
+// counts as the pointer having moved. (#252: a resting mouse's jitter, or the pointer put back as the map frees it,
+// kept it "moving" - over "No" in the map's travel question it took the selection, and A did nothing.)
+static void pointer_motion(SDL_Window *w, float x, float y, bool real) {
     int ww = 0, wh = 0, pw = 0, ph = 0;
     if (!w || !SDL_GetWindowSize(w, &ww, &wh) || !SDL_GetWindowSizeInPixels(w, &pw, &ph) || ww <= 0 || wh <= 0) return;
     double px = x * pw / ww, py = y * ph / wh, vw = atomic_load(&pic[2]), vh = atomic_load(&pic[3]);
@@ -326,12 +329,15 @@ static void pointer_motion(SDL_Window *w, float x, float y) {
     if (u < 0 || u > 1 || v < 0 || v > 1) return;
     atomic_store(&pointer_lx, (float)(u * 1280 - 640));
     atomic_store(&pointer_ly, (float)(360 - v * 720));
-    atomic_store(&pointer_moved_ns, plat_now_ns());
+    if (real) atomic_store(&pointer_moved_ns, plat_now_ns());
 }
+static _Atomic bool pointer_pad_last;  // (below)
 // Where the pointer is in the game's layout space, if it moved lately in a menu (a still pointer doesn't take the
-// selection back from the keys / controller)
+// selection back from the keys / controller), and the mouse is the device in use (a controller or key press since
+// hands the menus back to them until the mouse moves again)
 bool input_pointer_layout(float *x, float *y) {
-    if (!in_game_menu() || plat_now_ns() - atomic_load(&pointer_moved_ns) > 400000000ull) return false;
+    if (!in_game_menu() || atomic_load(&pointer_pad_last) || plat_now_ns() - atomic_load(&pointer_moved_ns) > 400000000ull)
+        return false;
     *x = atomic_load(&pointer_lx), *y = atomic_load(&pointer_ly);
     return true;
 }
@@ -1392,11 +1398,11 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_MOUSE_MOTION:
         if (!mouse_held) {
-            pointer_motion(SDL_GetWindowFromID(e->motion.windowID), e->motion.x, e->motion.y);
             // a real move (not a jitter, nor SDL putting the pointer back when it was freed): the mouse is in use
-            if (fabsf(e->motion.xrel) + fabsf(e->motion.yrel) > 2 &&
-                plat_now_ns() - atomic_load(&pointer_mode_ns) > 150000000ull)
-                pointer_note_device(false);
+            bool real = fabsf(e->motion.xrel) + fabsf(e->motion.yrel) > 2 &&
+                        plat_now_ns() - atomic_load(&pointer_mode_ns) > 150000000ull;
+            if (real) pointer_note_device(false);  // (first: the pointer is then the device in use as it moves)
+            pointer_motion(SDL_GetWindowFromID(e->motion.windowID), e->motion.x, e->motion.y, real);
         }
         if (mouse_held) {
             mouse_add(e->motion.xrel, e->motion.yrel);
@@ -1562,6 +1568,7 @@ static void host_test_frame(uint64_t frame) {
             else if (!strcmp(dev, "pointer")) {  // the pointer at <x>/<y> in layout coordinates (the menus' pointer)
                 float px, py;
                 if (sscanf(name, "%f/%f", &px, &py) == 2) {
+                    pointer_note_device(false);  // (a mouse use, as a real move is)
                     atomic_store(&pointer_lx, px), atomic_store(&pointer_ly, py);
                     atomic_store(&pointer_moved_ns, plat_now_ns());
                 }

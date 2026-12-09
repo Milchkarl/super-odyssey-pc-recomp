@@ -19,6 +19,7 @@ enum {
     HAPTICS_DLL_MISSING = 2,
     HAPTICS_AUDIO_FAIL = 3,
     HAPTICS_ACTIVE = 4,
+    HAPTICS_ACTIVE_STEAM = 5,  // (#262: the Steam Controller (2026)'s grips)
 };
 static _Atomic int haptics_state = HAPTICS_NO_PAD;
 
@@ -50,9 +51,13 @@ void dualsense_haptics_set_pad(SDL_Gamepad *pad) {
     SDL_Gamepad *previous = atomic_exchange(&active_pad, NULL);
     if (previous) rh_detach(previous);
     atomic_store(&haptics_state, HAPTICS_NO_PAD);
-    if (!pad || SDL_GetGamepadVendor(pad) != 0x054c || SDL_IsJoystickVirtual(SDL_GetGamepadID(pad))) return;
-    Uint16 product = SDL_GetGamepadProduct(pad);
-    if (product != 0x0ce6 && product != 0x0df2) return;
+    if (!pad || SDL_IsJoystickVirtual(SDL_GetGamepadID(pad))) return;
+    Uint16 vendor = SDL_GetGamepadVendor(pad), product = SDL_GetGamepadProduct(pad);
+    // (#262) the Steam Controller (2026): RenHDrum plays its grips over HID (bridge part 3: 1302 wired, 1303 Bluetooth,
+    // 1304 dongle) - no SDL audio. Only when the game has the controller itself: with Steam Input on, the game's pad is
+    // Steam's virtual one (other ids, a Steam handle) and the grips stay Steam's.
+    bool steam_ctl = vendor == 0x28de && (product == 0x1302 || product == 0x1303 || product == 0x1304);
+    if (!steam_ctl && (vendor != 0x054c || (product != 0x0ce6 && product != 0x0df2))) return;
     if (SDL_GetGamepadSteamHandle(pad)) {
         atomic_store(&haptics_state, HAPTICS_STEAM_INPUT);
         return;
@@ -69,7 +74,7 @@ void dualsense_haptics_set_pad(SDL_Gamepad *pad) {
         return;
     }
     // O SDL exige que o subsistema seja iniciado na thread principal, antes das tentativas do worker.
-    if (SDL_GetGamepadConnectionState(pad) != SDL_JOYSTICK_CONNECTION_WIRELESS &&
+    if (!steam_ctl && SDL_GetGamepadConnectionState(pad) != SDL_JOYSTICK_CONNECTION_WIRELESS &&
         !SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         LOG("[haptics] SDL audio initialization failed: %s\n", SDL_GetError());
         atomic_store(&haptics_state, HAPTICS_AUDIO_FAIL);
@@ -77,7 +82,7 @@ void dualsense_haptics_set_pad(SDL_Gamepad *pad) {
     }
     rh_attach(pad);
     atomic_store(&active_pad, pad);
-    atomic_store(&haptics_state, HAPTICS_ACTIVE);
+    atomic_store(&haptics_state, steam_ctl ? HAPTICS_ACTIVE_STEAM : HAPTICS_ACTIVE);
 }
 
 bool dualsense_haptics_has_pad(void) {
@@ -95,6 +100,11 @@ const char *dualsense_haptics_status(void) {
         const char *line = rh_status_line();
         if (line && !strncmp(line, "Connected:", 10)) return line;
         return "DualSense connected - HD haptics active via RenHDrum.";
+    }
+    if (st == HAPTICS_ACTIVE_STEAM && dualsense_haptics_has_pad()) {
+        const char *line = rh_status_line();
+        if (line && !strncmp(line, "Connected:", 10)) return line;
+        return "Steam Controller connected - grip haptics via RenHDrum (experimental).";
     }
     if (st == HAPTICS_DLL_MISSING)
         return "renhdrum.dll not found next to SuperOdysseyRecomp.exe (using standard rumble).";
