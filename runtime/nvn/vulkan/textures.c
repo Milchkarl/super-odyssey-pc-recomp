@@ -689,11 +689,16 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
         VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         vkCmdPipelineBarrier2(cb, &di);
-    } else if (b->scalable && t->format == 0x3f && t->width <= 400 && t->height <= 228 && (b->sx > 1.01f || b->sy > 1.01f)) {
-        // The glow chain drawn larger (Bloom quality High) starts black too: enlarged by a scale that isn't a power of
-        // two, its mip levels and the game's per-level blur targets no longer match texel for texel, so a row or
-        // column at their edges is never drawn - and kept whatever the memory held (at 4K, a value that turned the whole
-        // picture pure blue in the Sand Kingdom).
+    } else if (b->color_attach && !getenv("ODYSSEY_NO_RT_CLEAR") &&
+               (b->scalable || (t->flags & 0x8) || (t->format == 0x3f && t->width <= 400 && t->height <= 228))) {
+        // Render targets start black too. First the glow chain drawn larger (Bloom quality High): enlarged by a scale
+        // that isn't a power of two, its mip levels and the game's per-level blur targets no longer match texel for
+        // texel, so a row or column at their edges is never drawn - and kept whatever the memory held (at 4K, a value
+        // that turned the whole picture pure blue in the Sand Kingdom). Now every screen-sized target, every one NVN
+        // calls compressible (its render targets) and the small glow / glare ones: black boxes in the top corners and
+        // coloured blocks on an 80-pixel grid at the edges in the first frog capture's flash (RX 7700 XT, #273) were
+        // such never-drawn texels. (Made at area loads only: a clear each, no cost in play. ODYSSEY_NO_RT_CLEAR=1: as
+        // before, for comparisons.)
         VkCommandBuffer cb = vk_upload_cmd();
         VkClearColorValue zero = {{0, 0, 0, 0}};
         VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};

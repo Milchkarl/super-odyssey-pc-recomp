@@ -262,13 +262,17 @@ static void recompute_pad(void) {
 // camera: the speed of the movement, sampled every ~12 ms (the game reads it several times a frame), is a stick's
 // tilt. MOUSE_FULL counts a second make a full tilt at 100% sensitivity; any movement tilts at least MOUSE_MIN, past
 // the camera's own threshold, so a slow movement still turns it.
-// The game's camera takes it straight (hle__ZNK18ProjectCameraInput14calcInputStick below), with no stick's limit:
-// a quick movement turns the camera as far as the mouse went, up to MOUSE_OVER times a full tilt. Elsewhere (no camera
-// asking: the map, menus) it is the right stick, up to full tilt.
-// ODYSSEY_MOUSE_FULL / ODYSSEY_MOUSE_MIN (0..0.9) / ODYSSEY_MOUSE_OVER (1..40) override them (tuning).
+// Mario's follow camera takes it as degrees (input_mouse_direct, odyssey_120.c follow_update). Every other camera that
+// asks (hle__ZNK18ProjectCameraInput14calcInputStick below: captures, races, fixed cameras) gets it as a stick tilt of
+// at most MOUSE_OVER (full tilt: that camera's own top speed); what a quick movement had beyond that is carried into
+// the next updates (up to MOUSE_CARRY full tilts), so the camera still turns as far, at the speed a stick could. (Up
+// to 1.3.4 it was up to 10 full tilts at once: in the Bound Bowl race, whose camera turns faster than Mario's, a normal
+// hand movement spun it round, #283.) Elsewhere (no camera asking: the map, menus) it is the right stick, up to full tilt.
+// ODYSSEY_MOUSE_FULL / ODYSSEY_MOUSE_OVER (1..40) override them (tuning).
 #define MOUSE_FULL 400.0f
 #define MOUSE_MIN 0.25f
-#define MOUSE_OVER 10.0f
+#define MOUSE_OVER 1.0f
+#define MOUSE_CARRY 2.0f
 static _Atomic uint64_t g_camera_asked_ns;  // the game's camera last read its stick (the mouse goes there, not the pad)
 static _Atomic int32_t mouse_acc_x, mouse_acc_y;  // movement since the last sample, in 1/16 counts
 static _Atomic bool mouse_held;                   // the pointer is held: its movement goes to the camera
@@ -541,9 +545,15 @@ static void mouse_camera_frame(float *ox, float *oy) {
         float vx = cx * k * g_settings.mouse_sensitivity * (g_settings.mouse_invert_x ? -1 : 1);
         float vy = -cy * k * g_settings.mouse_sensitivity_y * (g_settings.mouse_invert_y ? -1 : 1);
         float r = sqrtf(vx * vx + vy * vy);
+        static float over = 0;
+        if (!over) { const char *o = getenv("ODYSSEY_MOUSE_OVER"); over = o && atof(o) >= 1 && atof(o) <= 40 ? (float)atof(o) : MOUSE_OVER; }
         if (r >= CAMERA_THRESHOLD) {
-            if (r > MOUSE_OVER) vx *= MOUSE_OVER / r, vy *= MOUSE_OVER / r;
-            fx = vx, fy = vy, cx = cy = 0;
+            if (r > over) {
+                float rest = r - over < MOUSE_CARRY ? r - over : MOUSE_CARRY;  // (tilts carried to the next updates)
+                cx *= rest / r, cy *= rest / r;
+                vx *= over / r, vy *= over / r;
+            } else cx = cy = 0;
+            fx = vx, fy = vy;
         } else fx = fy = 0;  // (kept for the next update)
     }
     *ox = fx, *oy = fy;

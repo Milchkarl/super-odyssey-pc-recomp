@@ -900,6 +900,7 @@ extern "C" bool vk_prepare_requested(void);       // runtime/nvn/vulkan/device.c
 extern "C" void vk_prepare_request(bool on);
 #ifndef __APPLE__
 extern "C" bool vk_gpu_is_nvidia(void);     // runtime/nvn/vulkan/device.c
+extern "C" bool vk_gpu_is_amd(void);
 extern "C" bool vk_temporal_enabled(void);  // runtime/nvn/vulkan/dlss_probe.c
 extern "C" double vk_temporal_scale(void);
 extern "C" void vk_temporal_render_size(double vw, double vh, double scale, double *rw, double *rh);
@@ -1988,6 +1989,14 @@ static void tab_performance(void) {
         static const int rv[] = {1, 0};
         static const char *const rt[] = {"On", "Off"};
         char d[1100];
+        if (vk_gpu_is_amd()) {  // (always off there: nvn/vulkan/exec.c dq_enabled, #260 / #282)
+            static int off;
+            off = 0;
+            opt_disable_next();
+            opt_choice_resolved("Multithreaded rendering", &off, -1, rv, rt, 2, 0,
+                                tr("Off on AMD graphics cards: with it on, they lose the graphics card and the game closes."));
+            goto rt_done;
+        }
         if (rt_pend) opt_next_restart();
         snprintf(d, sizeof d, "%s%s", tr("A second CPU thread hands the drawing commands to the graphics driver while the first "
                                          "prepares the next ones: more FPS in busy places (148 -> 179 at 240 FPS on a fast PC). "
@@ -1995,6 +2004,7 @@ static void tab_performance(void) {
                                          "If you see flickering, missing objects, a frozen picture or crashes, set it to Off."),
                  rt_pend ? tr("\n\nApplies when the game starts again.") : "");
         opt_choice_resolved("Multithreaded rendering", &g_settings.record_thread, -1, rv, rt, 2, 0, d);
+    rt_done:;
     }
     opt_toggle("Faster kingdom arrival", &g_settings.fast_arrival, true,
                "On: the lighting the game sets up on the first frame of a kingdom is built with less GPU work, for a "
@@ -2102,6 +2112,29 @@ static void online_server_rows(void) {
             snprintf(g_settings.smoo_server, sizeof g_settings.smoo_server, "%s:%d", s->host, s->port);
         }
         settings_save();
+    }
+    {   // One's own server, not in smoo.it's list (#266): "host:port" (the mod's port 1027 when none is given). Only
+        // something shaped like an address is kept: a stray word ended up as the mod's server name and crashed it (#270).
+        static char typed[96];
+        if (!opt_text_editing("Custom server")) snprintf(typed, sizeof typed, "%s", sel == 0 ? cur : "");
+        if (opt_text("Custom server", typed, sizeof typed, "host:port",
+                     "Your own server, or one that isn't in the list: its address and port, e.g. 192.168.1.20:1027 "
+                     "(1027 when no port is given). Then, as with a picked server, the mod's keyboard comes filled in "
+                     "with it. Empty: ask in the game.")) {
+            char host[96];
+            int port = 1027;
+            const char *colon = strrchr(typed, ':');
+            size_t hl = colon ? (size_t)(colon - typed) : strlen(typed);
+            snprintf(host, sizeof host, "%.*s", (int)(hl < sizeof host ? hl : sizeof host - 1), typed);
+            if (colon) port = atoi(colon + 1);
+            bool ok = host[0] && strlen(host) < SMOOIT_HOST_MAX && port > 0 && port < 65536 && !strchr(host, ' ') &&
+                      (strchr(host, '.') || !strcmp(host, "localhost"));
+            if (!typed[0]) g_settings.smoo_server[0] = 0, settings_save();
+            else if (ok) {
+                snprintf(g_settings.smoo_server, sizeof g_settings.smoo_server, "%s:%d", host, port);
+                settings_save();
+            }  // (not an address: the saved one stays, and the row shows it again)
+        }
     }
     if (smooit_refresh_busy()) {
         opt_disable_next();
@@ -2983,7 +3016,9 @@ static void tab_about(void) {
                "Open or close this menu with the controller's Home / Guide / Steam / PlayStation / Xbox button. "
                "Turn off on Steam Deck so pressing the Steam button only opens SteamOS (Back + Start still opens this menu).");
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start"));
+    ImGui::TextDisabled("%s", g_settings.menu_guide_button
+                                  ? tr("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start")
+                                  : tr("Open / close this menu:  F1, Esc, or Back + Start"));
     ImGui::TextDisabled("%s", tr("Select:  A / Cross  (Enter)        Back:  B / Circle  (Esc)        Switch tabs:  L / R  (Q / E)"));
     ImGui::TextDisabled("%s", tr("Fullscreen:  F11 / Alt+Enter"));
     ImGui::PopTextWrapPos();

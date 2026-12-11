@@ -1410,6 +1410,15 @@ static bool dq_enabled(void) {
         // "recorded while draws were queued" warnings - another thread syncing while the recording thread still filled
         // the command buffer. On stays for whoever picks it: an experimental setting.)
         on = e && *e ? atoi(e) != 0 : g_settings.record_thread > 0;
+        // (AMD: never from the setting. With it on the 780M lost the graphics card 3 runs of 3 within 12-48 s, with the
+        // RX 560 / RX 580 players' exact lines - "sr failed: -4" with no fault, or a blocked acquire then device lost -
+        // and both had it on (#260, #268); the RX 9070 XT on RADV too (#282), the Deck's GPU reset, #21. Not found yet:
+        // ODYSSEY_VK_RECORD_THREAD=1 still forces it, to look for it.)
+        if (on && !(e && *e) && g_vk.props.vendorID == 0x1002) {
+            LOG("[vk] recording thread off: AMD graphics lose the graphics card with it (#260, #282); "
+                "ODYSSEY_VK_RECORD_THREAD=1 forces it\n");
+            on = 0;
+        }
         if (on) {
             dq_ring = malloc(DQ_RING);
             VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -3126,6 +3135,8 @@ static void vk_end_pass_at(int line) {
         char path[256];
         static uint64_t debug_pass_frame = ~0ull;
         static int multi = -1;
+        static bool made;  // (nothing else makes build/ on a player's PC: #258's F9 pictures all failed, "path not found")
+        if (!made) { made = true; mkdir("build", 0755); }
         if (multi < 0) multi = getenv("ODYSSEY_DEBUG_FRAMES") != NULL;
         if (multi && renderer_present_count() != debug_pass_frame) { debug_pass_frame = renderer_present_count(); debug_pass_no = 0; }
         if (multi) snprintf(path, sizeof path, "build/pass_%llu_%03d.png", (unsigned long long)debug_pass_frame, debug_pass_no);
@@ -8219,7 +8230,13 @@ static inline void scene_depth_note(void) {
 }
 
 // Survey the pre-HUD scene inputs without readback, jitter, or altering the frame.
-static void dlss_probe_scene(ShaderInfo *fs) {
+// final: a full-screen draw into an ordinary (not HDR) target - the game's last composite, which reads the scene at its
+// own size. Most places shrink the scene for the glow first (a draw into a quarter- or eighth-size HDR target: the hook
+// fires there, and the composite's call finds this frame done). The Lake Kingdom has no such draw: its glow is made
+// otherwise, and the composite (fs f4a193f6c61bd4a5: the scene, the glow and an 8x8 HDR texture) was the first and only
+// full-screen draw to read the scene - DLSS / DLAA / frame generation / AO had no scene there at all (#264, 2026-12-11:
+// a run warped to LakeWorldHomeStage, the camera received every frame, the scene never).
+static void dlss_probe_scene(ShaderInfo *fs, bool final) {
     static int enabled = -1;
     static uint64_t next_frame;
     if (enabled < 0) {
@@ -8235,13 +8252,15 @@ static void dlss_probe_scene(ShaderInfo *fs) {
     uint64_t frame = renderer_present_count();
     if (!upscale && !occlusion && frame < next_frame) return;
     NvnTexture *target = st.rt.color[0];
+    if (final && (target->width < 640 || target->height < 360)) return;
+    unsigned k = final ? 1 : 3;  // (the scene: 3x the glow target's size, or the composite's own)
     const TexBackend *color = NULL, *depth = NULL;
     NvnTexture *color_t = NULL, *depth_t = NULL;
     for (int i = 0; i < fs->ntex; i++) {
         NvnTexture *t = shader_texture_object(1, &fs->tex[i]);
         const TexBackend *b = t ? t->backend : NULL;
         if (!b || !b->image) continue;
-        if (t->width < target->width * 3u || t->height < target->height * 3u) continue;
+        if (t->width < target->width * k || t->height < target->height * k) continue;
         if (b->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) color = b, color_t = t;
         if (b->format == VK_FORMAT_D32_SFLOAT) depth = b, depth_t = t;
     }
@@ -10956,7 +10975,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     debug_raw_before(pr);  // (ODYSSEY_RAW_AT_FS: in any frame, the first draw of that program)
     if (st.rt.ncolor && st.rt.color[0] && st.rt.depth) scene_depth_note();
-    if (g_draw_fullscreen && st.rt.color[0]->format == 0x3f) dlss_probe_scene(pr->fi);
+    if (g_draw_fullscreen) dlss_probe_scene(pr->fi, st.rt.color[0]->format != 0x3f);
     if (g_draw_fullscreen && st.rt.color[0]) dlss_probe_survey(pr->fi);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     else {
