@@ -128,8 +128,41 @@ static Region regions[1024];
 static int nregions;
 static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t heap_size;
+static uint64_t heap_at;  // the heap's offset from HEAP_BASE: 0, but for ODYSSEY_TEST_HEAP_AT_MB (SetHeapSize)
 static uint64_t tls_next = TLS_BASE;
-uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE set by SetHeapSize
+uint64_t kernel_heap_size(void) { return heap_size ? heap_at + heap_size : 0; }  // bytes from HEAP_BASE to the heap's end
+
+// ---- Extended memory (rt.h HEAP_MAX; #279): the game's heap may grow to 8 GB instead of 3.25 GB. HD texture packs
+// made for the Switch emulators' 8 GB memory option patch the game so its root heap is ~6 GB; with the usual limit
+// SetHeapSize refuses and the game halts (WorldHeapResource). Settings > Mods & Online > Extended memory
+// (settings.ini extended_memory, off by default); ODYSSEY_EXTENDED_MEMORY=1 / 0 overrides it. Decided once, before the
+// first boot: the guest window grows by the heap's extra 4.75 GB of address space (only address space: the heap the
+// game asks for is committed as before - the unmodded game asks for the same 3120 / 3200 MB either way), the renderer
+// imports the heap in windows (nvn/vulkan/exec.c gwin_decide) and leaves out the Linux placed heap.
+// Off: every limit, address and the renderer's path are exactly as before. macOS: not available (platform/macos.c).
+bool rt_extended_memory(void) { return g_heap_max > HEAP_MAX_DEFAULT; }
+void kernel_memory_layout_init(bool setting) {
+    static bool done;
+    if (done) return;
+    done = true;
+    const char *e = getenv("ODYSSEY_EXTENDED_MEMORY");
+    bool want = e && *e ? atoi(e) != 0 : setting;
+    if (!want) return;
+    if (!plat_extend_guest(GUEST_RESERVE_LO, GUEST_HI, GUEST_HI_EXTENDED)) {
+#ifdef __APPLE__
+        LOG("[kernel] Extended memory isn't available on macOS: the game's heap stays at most %llu MB\n",
+            (unsigned long long)(HEAP_MAX >> 20));
+#else
+        LOG("[kernel] Extended memory: the guest window couldn't grow this start - the game's heap stays at most %llu MB\n",
+            (unsigned long long)(HEAP_MAX >> 20));
+#endif
+        return;
+    }
+    g_guest_hi = GUEST_HI_EXTENDED;
+    g_heap_max = HEAP_MAX_EXTENDED;
+    LOG("[kernel] Extended memory on: the game's heap may grow to %llu MB (guest window %llx-%llx)\n",
+        (unsigned long long)(HEAP_MAX >> 20), (unsigned long long)GUEST_LO, (unsigned long long)GUEST_HI);
+}
 // Writable guest data regions (heap, mapped/physical memory, module .data): for debug/runtime memory scans.
 int kernel_data_regions(uint64_t *addr, uint64_t *size, int max) {
     int n = 0;
@@ -895,7 +928,35 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     switch (imm) {
     case 0x01: {  // SetHeapSize
         uint64_t size = x[1];
-        if (size > HEAP_MAX) { x[0] = R_OUT_OF_RESOURCE; break; }
+        // (ODYSSEY_TEST_HEAP_MB=<MB> - a test: a heap that big instead of a smaller one the game asks for, as a texture
+        // pack's patched game would ask; the game itself still uses only what it asked for. Off: refused, as such a game's)
+        if (size) {
+            const char *e = getenv("ODYSSEY_TEST_HEAP_MB");
+            uint64_t want = e ? strtoull(e, NULL, 10) << 20 : 0;
+            if (want > size) size = want;
+        }
+        // (ODYSSEY_TEST_HEAP_AT_MB=<MB>, Extended memory only - a test: the heap starts that far above HEAP_BASE, so
+        // everything the game keeps in it - its textures, buffers, shader programs - is past the usual 3.25 GB limit,
+        // as a texture pack's would be. The gap below it is listed inaccessible: nothing else is mapped there.)
+        if (!heap_size && !heap_at && size && rt_extended_memory()) {
+            const char *e = getenv("ODYSSEY_TEST_HEAP_AT_MB");
+            uint64_t at = e ? (strtoull(e, NULL, 10) << 20) & ~((2ull << 20) - 1) : 0;
+            if (at && at + size <= HEAP_MAX) {
+                heap_at = at;
+                region_insert(HEAP_BASE, at, 0x10, 0, false);
+                LOG("[kernel] test: the game's heap starts %llu MB above its usual place (ODYSSEY_TEST_HEAP_AT_MB)\n",
+                    (unsigned long long)(at >> 20));
+            }
+        }
+        if (heap_at + size > HEAP_MAX) {
+            LOG("[kernel] SetHeapSize %llu MB refused: over the %llu MB the game's heap can have%s\n",
+                (unsigned long long)(size >> 20), (unsigned long long)((HEAP_MAX - heap_at) >> 20),
+                rt_extended_memory() ? "" : " (a texture pack's code patch? Settings > Mods & Online > Extended memory)");
+            x[0] = R_OUT_OF_RESOURCE;
+            break;
+        }
+        LOG("[kernel] SetHeapSize %llu MB (at most %llu MB)\n", (unsigned long long)(size >> 20),
+            (unsigned long long)((HEAP_MAX - heap_at) >> 20));
 #ifdef __linux__
         if (!heap_size && size) {
             extern void backend_prepare_guest_heap(uint64_t);
@@ -903,10 +964,10 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         }
 #endif
         heap_size = size;
-        region_remove(HEAP_BASE);
-        if (size) region_add(HEAP_BASE, size, 5, 3);
+        region_remove(HEAP_BASE + heap_at);
+        if (size) region_add(HEAP_BASE + heap_at, size, 5, 3);
         x[0] = R_OK;
-        x[1] = HEAP_BASE;
+        x[1] = HEAP_BASE + heap_at;
         break;
     }
     case 0x02: case 0x03: x[0] = R_OK; break;  // SetMemoryPermission / SetMemoryAttribute
@@ -1103,7 +1164,9 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         case 3: v = ALIAS_SIZE; break;
         case 4: v = HEAP_BASE; break;
         case 5: v = HEAP_MAX; break;
-        case 6: case 21: v = 0xCD500000ull; break;  // application memory (3.2 GB, as on hardware)
+        // application memory (3.2 GB, as on hardware; Extended memory: plus the heap's extra, as the emulators' 8 GB
+        // memory option reports more)
+        case 6: case 21: v = 0xCD500000ull + (HEAP_MAX - HEAP_MAX_DEFAULT); break;
         case 7: case 22: v = heap_size + 0x4000000; break;
         case 8: v = 0; break;
         case 9: v = 0; break;
@@ -1258,6 +1321,7 @@ void kernel_reset(void) {
     memset(handles, 0, sizeof handles);
     nregions = 0;
     heap_size = 0;
+    heap_at = 0;
     tls_next = TLS_BASE;
     next_thread_id = 0x50;
     g_rt_unwind = 0;
@@ -1307,7 +1371,7 @@ void kernel_init(void) {
         region_insert(HLE_HEAP, HLE_HEAP_SIZE, 0x10, 0, false);
     }
     if (ENV("ODYSSEY_LOG_MAPS")) {  // (what the game is told about the crash's address, the HLE heap, and past the window)
-        static const uint64_t probe[] = {0x7094004000ull, HLE_BASE, 0x7085000000ull, GUEST_HI + 0x1000};
+        const uint64_t probe[] = {0x7094004000ull, HLE_BASE, 0x7085000000ull, GUEST_HI + 0x1000};
         for (int i = 0; i < 4; i++) {
             uint64_t info[5];
             query_memory(probe[i], (uint64_t)(uintptr_t)info);

@@ -99,6 +99,24 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
 // (Linux: one reservation from the code mod's rtld slot to the window's end, as it always was: nothing extra here)
 bool plat_reserve_guest_space(uint64_t lo, uint64_t hi) { return plat_reserve_guest(lo, hi); }
 
+// The window's end and the heap's limit (rt.h): Extended memory changes them, once, before the game boots.
+uint64_t g_guest_hi = GUEST_HI_DEFAULT, g_heap_max = HEAP_MAX_DEFAULT;
+
+// Extended memory: the pages above the window mapped as the window's own are (anonymous, readable/writable, untouched
+// pages cost nothing), right after it; the heap's part of them in huge pages as the rest of the heap (heap_huge_pages).
+bool plat_extend_guest(uint64_t lo, uint64_t hi, uint64_t new_hi) {
+    (void)lo;
+    if (new_hi <= hi) return true;
+    void *p = mmap((void *)(uintptr_t)hi, new_hi - hi, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED) return false;
+    if (p != (void *)(uintptr_t)hi) { munmap(p, new_hi - hi); return false; }
+    const char *e = getenv("ODYSSEY_THP");
+    uint64_t b = HEAP_BASE + HEAP_MAX_EXTENDED < new_hi ? HEAP_BASE + HEAP_MAX_EXTENDED : new_hi;
+    if (!(e && !atoi(e)) && hi < b) madvise((void *)(uintptr_t)hi, b - hi, MADV_HUGEPAGE);
+    return true;
+}
+
 // Fresh zero pages over the whole window (the old ones are released at once).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
     bool ok = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,

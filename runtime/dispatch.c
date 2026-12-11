@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "codemod_sites.h"  // codemod_site_original (a code mod's trampolines)
+#include "diagnostics.h"    // diagnostics_reason (the fatal line again, last)
 #include "gamelib.h"
 #include "hle.h"
 
@@ -432,6 +433,12 @@ void rt_fatal_trace(void) {
                     c->x[i + 1], i + 2, c->x[i + 2], i + 3, c->x[i + 3]);
         fprintf(stderr, "guest call chain:\n");
         rt_print_guest_chain(c);
+    }
+    {   // the reason once more, as the log's last line: a launcher's crash note quotes only the log's last 2 KB, which
+        // the backtraces fill (#270, #281: the reason was cut off)
+        char head[256], advice[512], detail[480];
+        diagnostics_reason(head, sizeof head, advice, sizeof advice, detail, sizeof detail);
+        fprintf(stderr, "[fatal] %s: %s\n", head, detail);
     }
     plat_fatal_notice();
     // our crash handler also catches SIGABRT: without this abort() re-entered it forever (a 5 GB log)

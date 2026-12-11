@@ -92,6 +92,7 @@ Settings g_settings = {
     .res_mode = RES_DISPLAY,  // (100%: the display's resolution - owner 2026-11-20)
     .memory = MEMORY_NORMAL,  // (owner 2026-11-20; Auto picked Low under 12 GB of RAM)
     .low_gpu_memory = false,  // (owner 2026-11-20: opt-in, not chosen by the GPU memory's size)
+    .extended_memory = false,  // (#279: opt-in, for HD texture packs)
     .hdr_peak = 1000,
     .hdr_game_white = 203,
     .hdr_ui_white = 203,
@@ -107,6 +108,7 @@ Settings g_settings = {
     .mouse_sensitivity = 100,
     .mouse_sensitivity_y = 100,
     .stick_camera_x = 100, .stick_camera_y = 100,
+    .sherm_aim_x = 100, .sherm_aim_y = 100,
     .aniso = ANISO_GAME,  // (the game's own level, as on the Switch - owner 2026-11-16: the defaults look as the original)
     .frame_rate = FPS_60,
     .shader_preload = false,  // (it costs a lot of memory: nvn/vulkan/exec.c preload_room)
@@ -147,8 +149,8 @@ static void settings_steam_deck(void) {
 
 // A low-end PC's first start (owner 2026-12-04): the open crash and slowness reports come from integrated graphics
 // (Intel HD / UHD) and 8 GB of RAM on the full defaults, so there the menu's low-end choices are made from the start
-// instead of after a crash - integrated graphics: internal resolution 75%, the game's dynamic resolution and its
-// Handheld rendering (the "Apply low-end PC preset" button's picture part); under 12 GB of RAM: Memory use Low; both:
+// instead of after a crash - integrated graphics: internal resolution 50% of Docked rendering with the game's dynamic
+// resolution (the "Apply low-end PC preset" button's picture part); under 12 GB of RAM: Memory use Low; both:
 // Low GPU memory mode too (#99, #120: "Out of graphics memory" a few seconds in). Not the Steam Deck (its own, above)
 // nor a Mac. The start page says what was chosen (settings_low_end_note). ODYSSEY_LOW_END=igpu / ram / both / 0
 // stands in for the PC's own for tests.
@@ -174,9 +176,13 @@ static void settings_low_end(bool note) {
     }
     if (!igpu && !low_ram) return;
     char what[200] = "";
+    // (Docked at 50% rather than Handheld at 75%, 2026-12-11: Handheld's scene is 640x720 whatever the resolution
+    // setting - smeared sideways in a wide window - and its 16:9 targets at 75% cost more. Radeon 780M, GPU busy:
+    // Metro 10.6 vs 12.6 ms, Sand 9.9 vs 12.8 at 1080p; 60 FPS in every kingdom at 1080p, Metro's lowest 2 s 58.5 vs
+    // 55.0 at 1440p. FSR 1 instead of bilinear cost too much there: Sand 1440p 60 -> 48.5.)
     if (igpu) {
-        g_settings.res_mode = RES_Q75, g_settings.game_dynres = true, g_settings.console_mode = CONSOLE_HANDHELD;
-        snprintf(what, sizeof what, "internal resolution 75%%, dynamic resolution, Handheld console mode");
+        g_settings.res_mode = RES_Q50, g_settings.game_dynres = true, g_settings.console_mode = CONSOLE_DOCKED;
+        snprintf(what, sizeof what, "internal resolution 50%%, dynamic resolution");
     }
     if (low_ram) {
         g_settings.memory = MEMORY_LOW;
@@ -368,6 +374,7 @@ int settings_pending_restarts(char *summary, size_t cap) {
     CHECK_PEND(b->game_dynres != c->game_dynres, "Dynamic resolution");
     CHECK_PEND(b->memory != c->memory, "Memory use");
     CHECK_PEND(b->low_gpu_memory != c->low_gpu_memory, "Low GPU memory mode");
+    CHECK_PEND(b->extended_memory != c->extended_memory, "Extended memory");
     CHECK_PEND(b->record_thread != c->record_thread, "Multithreaded rendering");
     CHECK_PEND(b->low_latency != c->low_latency, "Low latency");
     CHECK_PEND((b->frame_gen == FG_DLSS) != (c->frame_gen == FG_DLSS), "DLSS frame generation");
@@ -661,6 +668,7 @@ void settings_load(void) {
         else if (!strcmp(key, "record_thread")) g_settings.record_thread = !strcmp(val, "on") ? 1 : !strcmp(val, "off") ? 0 : -1;
         else if (!strcmp(key, "texture_detail")) g_settings.texture_detail = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
         else if (!strcmp(key, "low_gpu_memory")) g_settings.low_gpu_memory = atoi(val) != 0;
+        else if (!strcmp(key, "extended_memory")) g_settings.extended_memory = atoi(val) != 0;
         else if (!strcmp(key, "gpu")) snprintf(g_settings.gpu, sizeof g_settings.gpu, "%s", strcmp(val, "auto") ? val : "");
         // (the nickname as typed: spaces inside it stay, only the line's ending was trimmed. 32 bytes at most - a
         // character cut there is dropped where it is used, settings_player_name)
@@ -722,6 +730,10 @@ void settings_load(void) {
             g_settings.stick_camera_x = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
         else if (!strcmp(key, "stick_camera_y"))
             g_settings.stick_camera_y = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
+        else if (!strcmp(key, "sherm_aim_x"))
+            g_settings.sherm_aim_x = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
+        else if (!strcmp(key, "sherm_aim_y"))
+            g_settings.sherm_aim_y = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
         else if (!strcmp(key, "stick_camera_invert_x")) g_settings.stick_camera_invert_x = atoi(val) != 0;
         else if (!strcmp(key, "stick_camera_invert_y")) g_settings.stick_camera_invert_y = atoi(val) != 0;
         else if (!strcmp(key, "button_prompts"))
@@ -757,7 +769,7 @@ void settings_load(void) {
 void settings_save(void) {
     FILE *f = fopen(SETTINGS_FILE, "w");
     if (!f) { LOG("[settings] cannot write %s\n", SETTINGS_FILE); return; }
-    fprintf(f, "# Super Odyssey PC Recomp settings (edited from the in-game menu: F1, Esc, or the controller's Home button)\n");
+    fprintf(f, "# Super Odyssey PC Recomp settings (edited from the in-game menu: F1, F8, the game's Options > PC Settings, or the controller's Home button)\n");
     fprintf(f, "window_mode = %s\n", window_modes[g_settings.window_mode]);
     fprintf(f, "display_resolution = %s\n", display_modes[g_settings.display_resolution]);
     if (g_settings.display_w) fprintf(f, "display_size = %dx%d\n", g_settings.display_w, g_settings.display_h);
@@ -861,6 +873,7 @@ void settings_save(void) {
     fprintf(f, "record_thread = %s\n", g_settings.record_thread > 0 ? "on" : g_settings.record_thread == 0 ? "off" : "auto");
     fprintf(f, "memory = %s\n", g_settings.memory == MEMORY_NORMAL ? "normal" : g_settings.memory == MEMORY_LOW ? "low" : "auto");
     fprintf(f, "low_gpu_memory = %d\n", g_settings.low_gpu_memory);
+    fprintf(f, "extended_memory = %d\n", g_settings.extended_memory);
     fprintf(f, "gpu = %s\n", g_settings.gpu[0] ? g_settings.gpu : "auto");
     fprintf(f, "player_name = %s\n", g_settings.player_name);
     fprintf(f, "smoo_server = %s\n", g_settings.smoo_server);
@@ -903,6 +916,8 @@ void settings_save(void) {
     fprintf(f, "stick_camera_x = %d\n", g_settings.stick_camera_x);
     fprintf(f, "stick_camera_y = %d\n", g_settings.stick_camera_y);
     fprintf(f, "stick_camera_invert_x = %d\n", g_settings.stick_camera_invert_x);
+    fprintf(f, "sherm_aim_x = %d\n", g_settings.sherm_aim_x);
+    fprintf(f, "sherm_aim_y = %d\n", g_settings.sherm_aim_y);
     fprintf(f, "stick_camera_invert_y = %d\n", g_settings.stick_camera_invert_y);
     fprintf(f, "button_prompts = %s\n", g_settings.prompts == PROMPTS_CONTROLLER ? "controller" :
                                         g_settings.prompts == PROMPTS_KEYBOARD ? "keyboard" :
@@ -1020,6 +1035,7 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     memcpy(g_settings.dsu_host, keep.dsu_host, sizeof keep.dsu_host);
     KEEP(motion_shake_threshold); KEEP(mouse_camera); KEEP(mouse_menus); KEEP(mouse_sensitivity);
     KEEP(mouse_sensitivity_y); KEEP(mouse_invert_x); KEEP(mouse_invert_y); KEEP(stick_camera_x); KEEP(stick_camera_y);
+    KEEP(sherm_aim_x); KEEP(sherm_aim_y);
     KEEP(stick_camera_invert_x); KEEP(stick_camera_invert_y); KEEP(prompts); KEEP(language); KEEP(menu_language);
     KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(menu_guide_button); KEEP(check_updates); KEEP(discord_presence);
     KEEP(online);

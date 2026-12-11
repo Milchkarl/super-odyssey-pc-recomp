@@ -482,7 +482,9 @@ static void create_device(void) {
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
 #ifdef __linux__
     const char *placed_env = getenv("ODYSSEY_VK_PLACED_HEAP");
-    if ((!placed_env || atoi(placed_env)) && has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+    // (Extended memory: not the placed heap - one GPU allocation of the heap's whole 8 GB, zeroed, as a single buffer
+    // bound whole; the heap is imported in windows instead: exec.c gwin_decide)
+    if ((!placed_env || atoi(placed_env)) && !rt_extended_memory() && has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
         has_ext(ep, ne, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &placed};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &f);
@@ -822,9 +824,13 @@ static void create_device(void) {
                                  .vulkanApiVersion = VK_API_VERSION_1_3};
     // Low memory: 64 MB blocks instead of VMA's 256 MB - less of them left empty (Wooded Kingdom, 1.4.1, an integrated
     // GPU at 1280x720: 1760 MB of blocks for 1483 MB of images and buffers). ODYSSEY_VK_BLOCK_MB=<n> for tests.
+    // Integrated graphics too: a new 256 MB block took 28 ms there, on the render thread at a texture's creation - a
+    // stutter in the Metro Kingdom a few seconds after arriving, at every visit (Radeon 780M, 2026-12-11); a 64 MB one
+    // goes unnoticed in the frame.
     {
         const char *e = getenv("ODYSSEY_VK_BLOCK_MB");
-        uint64_t mb = e && *e ? (uint64_t)atoi(e) : settings_low_memory() ? 64 : 0;
+        bool igpu = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        uint64_t mb = e && *e ? (uint64_t)atoi(e) : settings_low_memory() || igpu ? 64 : 0;
         if (mb) ai.preferredLargeHeapBlockSize = mb << 20;
     }
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
@@ -3082,6 +3088,7 @@ static bool prepare_due(bool log, char key[64]) {
     return true;
 }
 bool vk_gpu_is_nvidia(void) { return g_vk.props.vendorID == 0x10de; }  // (the menu: Reflex, Multithreaded rendering Auto)
+bool vk_gpu_is_amd(void) { return g_vk.props.vendorID == 0x1002; }     // (the menu: Multithreaded rendering, exec.c dq_enabled)
 bool vk_prepare_due(void) { char key[64]; return prepare_due(false, key); }
 void vk_prepare_skip_this_start(void) { g_prepare_skipped = true; LOG("[prep] shader preparation put off (Later)\n"); }
 

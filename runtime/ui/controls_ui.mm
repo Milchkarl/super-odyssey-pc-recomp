@@ -88,6 +88,16 @@ extern "C" void controls_actions_draw(void) {
         }
     }
     ImGui::EndTable();
+    // An action's controller button stops pressing the game button it is bound to (input.c: bind_action_owns_pad), but
+    // the game's prompts still show that button: say so here (#276: the prompt said Circle, Circle did nothing)
+    for (int act = 0; act < BIND_ACT_COUNT; act++) {
+        int pv = *bind_action_pad(act);
+        if (pv < 0) continue;
+        for (int slot = 0; slot < BIND_PAD_COUNT; slot++)
+            if (g_bind_pad[slot] == pv)
+                ImGui::TextColored(kAccentSoftV, tr_fmt("%s uses %s: on the controller, the game's %s no longer reaches the game."),
+                                   tr(bind_action_name(act)), bind_pad_label(pv, fam), tr(bind_input_name(slot)));
+    }
 }
 
 extern "C" void controls_bindings_draw(float scale) {
@@ -189,7 +199,7 @@ extern "C" void controls_bindings_draw(float scale) {
     ImGui::EndDisabled();
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Bindings apply to the game only. Menus keep a fixed layout (A / Cross or Enter selects, "
-                                 "B / Circle or Esc goes back), and the in-game menu always opens with F1 or Esc, or "
+                                 "B / Circle or Esc goes back), and the in-game menu always opens with F1 or F8, or "
                                  "the controller's Back + Start held together, or its Home / Guide button - so this page "
                                  "can't be locked out. The game's button icons follow the controller bindings."));
     ImGui::PopTextWrapPos();

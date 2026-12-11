@@ -1410,6 +1410,15 @@ static bool dq_enabled(void) {
         // "recorded while draws were queued" warnings - another thread syncing while the recording thread still filled
         // the command buffer. On stays for whoever picks it: an experimental setting.)
         on = e && *e ? atoi(e) != 0 : g_settings.record_thread > 0;
+        // (AMD: never from the setting. With it on the 780M lost the graphics card 3 runs of 3 within 12-48 s, with the
+        // RX 560 / RX 580 players' exact lines - "sr failed: -4" with no fault, or a blocked acquire then device lost -
+        // and both had it on (#260, #268); the RX 9070 XT on RADV too (#282), the Deck's GPU reset, #21. Not found yet:
+        // ODYSSEY_VK_RECORD_THREAD=1 still forces it, to look for it.)
+        if (on && !(e && *e) && g_vk.props.vendorID == 0x1002) {
+            LOG("[vk] recording thread off: AMD graphics lose the graphics card with it (#260, #282); "
+                "ODYSSEY_VK_RECORD_THREAD=1 forces it\n");
+            on = 0;
+        }
         if (on) {
             dq_ring = malloc(DQ_RING);
             VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -3126,6 +3135,8 @@ static void vk_end_pass_at(int line) {
         char path[256];
         static uint64_t debug_pass_frame = ~0ull;
         static int multi = -1;
+        static bool made;  // (nothing else makes build/ on a player's PC: #258's F9 pictures all failed, "path not found")
+        if (!made) { made = true; mkdir("build", 0755); }
         if (multi < 0) multi = getenv("ODYSSEY_DEBUG_FRAMES") != NULL;
         if (multi && renderer_present_count() != debug_pass_frame) { debug_pass_frame = renderer_present_count(); debug_pass_no = 0; }
         if (multi) snprintf(path, sizeof path, "build/pass_%llu_%03d.png", (unsigned long long)debug_pass_frame, debug_pass_no);
@@ -4624,7 +4635,7 @@ static void translate_program(void *arg) {
                           (unsigned long long)p->code[0], (unsigned long long)p->code[1]);
     }
     maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
+    maxwell_gmem_size = HEAP_MAX_DEFAULT;  // (not HEAP_MAX: rt.h - Extended memory leaves shaders as they are)
     uint64_t t0 = plat_now_ns();
     if (tcache_enabled()) {
         p->tkey = tcache_key(p);
@@ -6976,7 +6987,7 @@ static bool precompile_collect(const char *out, int nt) {
     const char *huge = getenv("ODYSSEY_HUGE_SHADER");
     pc_huge_limit = huge ? atol(huge) : 1536 * 1024;
     maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
+    maxwell_gmem_size = HEAP_MAX_DEFAULT;  // (not HEAP_MAX: rt.h - Extended memory leaves shaders as they are)
     pthread_t th[NT_MAX];
     int workers = 0;
     while (workers < nt && !pthread_create(&th[workers], NULL, pc_worker, NULL)) workers++;
@@ -7235,6 +7246,11 @@ static VkPipeline fragment_output_lib(const PipeKey *k) {
 
 // The draw's pipeline from the four parts (render thread). false: no libraries for it - build it whole (build_pipeline).
 static bool link_pipeline(Pipe *pp);
+// (draw_, while playing) a link-time-optimized link only from the pipeline cache: it is a real compile, 20-250 ms on a
+// Radeon 780M - on the render thread that froze the picture as a new alpha-tested shadow caster came into view (Luncheon,
+// Metro and Cap Kingdoms: 115-250 ms, 2026-12-11). Not in the cache: false with t_link_compile_due set, and the draw's
+// pipeline is linked on a worker, its draws skipped meanwhile - as links over the frame's budget are.
+static __thread bool t_link_cached_only, t_link_compile_due;
 // (a worker's job: a pipeline from its program's libraries, else built whole - the huge shader's, off the render thread)
 static void link_or_build_pipeline(void *arg) {
     Pipe *pp = arg;
@@ -7278,7 +7294,17 @@ static bool link_pipeline(Pipe *pp) {
     static int link_pcache = -1;
     if (link_pcache < 0) link_pcache = getenv("ODYSSEY_LINK_PCACHE") && atoi(getenv("ODYSSEY_LINK_PCACHE"));
     VkPipelineCache lcache = (link_pcache || (pi.flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT)) ? huge_cache(p) : VK_NULL_HANDLE;
+    bool cached_only = t_link_cached_only && lcache && (pi.flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT);
+    if (cached_only) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, lcache, 1, &pi, NULL, &pp->pipe);
+    if (cached_only && r == VK_PIPELINE_COMPILE_REQUIRED) {  // (t_link_cached_only: on a worker instead)
+        pp->pipe = VK_NULL_HANDLE;
+        t_link_compile_due = true;
+        static int n;
+        if (n++ < 8) LOG("[shader] program fs=%llx: its link-time-optimized pipeline is made on a worker (its draws skipped until then)\n",
+                         (unsigned long long)p->code[1]);
+        return false;
+    }
     shader_time_log("link", p->code[1], t0);
     if (r != VK_SUCCESS) {
         static int n;
@@ -8219,7 +8245,13 @@ static inline void scene_depth_note(void) {
 }
 
 // Survey the pre-HUD scene inputs without readback, jitter, or altering the frame.
-static void dlss_probe_scene(ShaderInfo *fs) {
+// final: a full-screen draw into an ordinary (not HDR) target - the game's last composite, which reads the scene at its
+// own size. Most places shrink the scene for the glow first (a draw into a quarter- or eighth-size HDR target: the hook
+// fires there, and the composite's call finds this frame done). The Lake Kingdom has no such draw: its glow is made
+// otherwise, and the composite (fs f4a193f6c61bd4a5: the scene, the glow and an 8x8 HDR texture) was the first and only
+// full-screen draw to read the scene - DLSS / DLAA / frame generation / AO had no scene there at all (#264, 2026-12-11:
+// a run warped to LakeWorldHomeStage, the camera received every frame, the scene never).
+static void dlss_probe_scene(ShaderInfo *fs, bool final) {
     static int enabled = -1;
     static uint64_t next_frame;
     if (enabled < 0) {
@@ -8235,13 +8267,15 @@ static void dlss_probe_scene(ShaderInfo *fs) {
     uint64_t frame = renderer_present_count();
     if (!upscale && !occlusion && frame < next_frame) return;
     NvnTexture *target = st.rt.color[0];
+    if (final && (target->width < 640 || target->height < 360)) return;
+    unsigned k = final ? 1 : 3;  // (the scene: 3x the glow target's size, or the composite's own)
     const TexBackend *color = NULL, *depth = NULL;
     NvnTexture *color_t = NULL, *depth_t = NULL;
     for (int i = 0; i < fs->ntex; i++) {
         NvnTexture *t = shader_texture_object(1, &fs->tex[i]);
         const TexBackend *b = t ? t->backend : NULL;
         if (!b || !b->image) continue;
-        if (t->width < target->width * 3u || t->height < target->height * 3u) continue;
+        if (t->width < target->width * k || t->height < target->height * k) continue;
         if (b->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) color = b, color_t = t;
         if (b->format == VK_FORMAT_D32_SFLOAT) depth = b, depth_t = t;
     }
@@ -8965,7 +8999,7 @@ static void placed_heap_check(VkBuffer buf, void *mapped) {
 // preserving CPU/GPU shared memory, including shader stores and fog readback.
 bool vk_prepare_placed_heap(void) {
     if (gmem_buf) return gmem_placed;
-    if (!g_vk.placed_heap) return false;
+    if (!g_vk.placed_heap || rt_extended_memory()) return false;  // (Extended memory: windows - gwin_decide)
     PFN_vkMapMemory2KHR map = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(g_vk.dev,"vkMapMemory2KHR");
     PFN_vkUnmapMemory2KHR unmap = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(g_vk.dev,"vkUnmapMemory2KHR");
     if (!map || !unmap) return false;
@@ -9109,6 +9143,10 @@ static void gwin_decide(uint64_t want) {
     vmaGetHeapBudgets(g_vk.vma, bud);
     uint64_t budget = eb ? strtoull(eb, NULL, 10) << 20 : bud[heap].budget;
     gwin_state = e ? atoi(e) != 0 : g_settings.low_gpu_memory;  // (opt-in: the menu's Low GPU memory mode)
+    // Extended memory (rt.h HEAP_MAX): always windows. A heap over 4 GB can't be one storage buffer binding
+    // (maxStorageBufferRange), and the shaders' bound (maxwell_gmem_size) stays HEAP_MAX_DEFAULT - window offsets are
+    // under it, whatever the window's place in the heap.
+    if (rt_extended_memory()) gwin_state = 1;
     // A GPU whose buffers can't be that big (maxBufferSize: 2 GB on AMD, under the ~3.2 GB heap; the validation layer's
     // error) gets the windows too: one buffer over that limit is outside the rules, whatever the driver did with it
     VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
@@ -9124,7 +9162,9 @@ static void gwin_decide(uint64_t want) {
     LOG("[vk] guest heap %llu MB; import heap %u: size %llu MB, budget %llu MB%s, used %llu MB -> %s%s\n",
         (unsigned long long)(want >> 20), heap, (unsigned long long)(pm.memoryHeaps[heap].size >> 20),
         (unsigned long long)(budget >> 20), eb ? " (ODYSSEY_VK_GMEM_BUDGET_MB)" : "", (unsigned long long)(bud[heap].usage >> 20),
-        gwin_state ? "imports of the windows shaders use (Low GPU memory mode)" : "one import of the whole heap",
+        gwin_state ? (rt_extended_memory() ? "imports of the windows shaders use (Extended memory)"
+                                           : "imports of the windows shaders use (Low GPU memory mode)")
+                   : "one import of the whole heap",
         !gwin_state && want > budget / 2 ? " - over half of that heap: Settings > Performance > Low GPU memory mode may help" : "");
 }
 
@@ -10296,7 +10336,7 @@ static CsProg *compute_program(NvnProgram *np) {
     CsProg *cp = calloc(1, sizeof *cp);
     if (n < CS_TAB) { tab[n].addr = ss->code_addr; tab[n].cp = cp; g_cs_n = n + 1; }
     maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
+    maxwell_gmem_size = HEAP_MAX_DEFAULT;  // (not HEAP_MAX: rt.h - Extended memory leaves shaders as they are)
     for (int i = 0; i < 3; i++) {
         cp->local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
         if (!cp->local[i]) cp->local[i] = 1;
@@ -10310,7 +10350,7 @@ static CsProg *compute_program(NvnProgram *np) {
     uint64_t cmax = ss->const_offset ? ss->const_offset : 0x10000, tkey = 0;
     if (pipe_prewarm_enabled && tcache_enabled()) {
         size_t n = maxwell_code_extent((const uint8_t *)(uintptr_t)ss->code_addr, cmax, STAGE_COMPUTE);
-        uint64_t extra[6] = {n, cp->local[0], cp->local[1], cp->local[2], HEAP_BASE, HEAP_MAX};
+        uint64_t extra[6] = {n, cp->local[0], cp->local[1], cp->local[2], HEAP_BASE, HEAP_MAX_DEFAULT};
         tkey = hash_words(hash_words(maxwell_translator_stamp() ^ 0xC0C0, &k, sizeof k), extra, sizeof extra);
         tkey = hash_words(tkey, (const void *)(uintptr_t)ss->code_addr, n) | 1;
         if (smem) tkey = hash_words(tkey, &smem, sizeof smem) | 1;  // (saved before the size was fitted: not reused)
@@ -10956,7 +10996,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     debug_raw_before(pr);  // (ODYSSEY_RAW_AT_FS: in any frame, the first draw of that program)
     if (st.rt.ncolor && st.rt.color[0] && st.rt.depth) scene_depth_note();
-    if (g_draw_fullscreen && st.rt.color[0]->format == 0x3f) dlss_probe_scene(pr->fi);
+    if (g_draw_fullscreen) dlss_probe_scene(pr->fi, st.rt.color[0]->format != 0x3f);
     if (g_draw_fullscreen && st.rt.color[0]) dlss_probe_survey(pr->fi);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     else {
@@ -11151,9 +11191,13 @@ static void draw_(CmdRec *r, bool indexed) {
         if (pr->huge || fill_lib_due || defer_link) { pp->async_link = true; queue_job(link_or_build_pipeline, pp, 0); }
         else if (g_vk.gpl) {
             uint64_t lt0 = plat_now_ns();
+            t_link_cached_only = !sync_shaders() && !g_draw_must_wait && g_vk.cache_control;
+            t_link_compile_due = false;
             bool ok_link = link_pipeline(pp);
+            t_link_cached_only = false;
             link_budget_ns += plat_now_ns() - lt0;
-            if (!ok_link) {
+            if (!ok_link && t_link_compile_due) { pp->async_link = true; queue_job(link_or_build_pipeline, pp, 0); }
+            else if (!ok_link) {
                 if (!sync_shaders()) queue_job(build_pipeline, pp, 0);
                 else run_job(build_pipeline, pp);
             }

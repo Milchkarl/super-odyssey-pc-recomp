@@ -190,10 +190,18 @@ static int bound_key(int sc) { return held_key(sc) && !menu_mouse_owns(sc); }
 static int game_key(int sc) { return bound_key(sc) && !bind_action_owns_key(sc); }
 
 // Through the bindings (runtime/hle/bindings.c: g_bind_key), read on every key event, so a rebind applies at once.
+static bool game_not_playing(void);
 static void recompute_keyboard(void) {
     uint64_t b = menu_mouse_bits();
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (game_key(g_bind_key[i])) b |= 1ull << i;
+    // Esc, as in a native PC game (it can't be bound): in play it pauses (+); in the game's menus it goes back (B) - out
+    // of Options, a shop or the map, and on the pause menu's first page back to the game. Which one is chosen as it goes
+    // down.
+    static int esc_bit = -1;
+    if (!held_key(SDL_SCANCODE_ESCAPE)) esc_bit = -1;
+    else if (esc_bit < 0) esc_bit = game_not_playing() ? BIND_B : BIND_PLUS;
+    if (esc_bit >= 0) b |= 1ull << esc_bit;
     latch_presses(b & ~atomic_exchange(&key_buttons, b));
     key_lx = (game_key(g_bind_key[BIND_LS_RIGHT]) - game_key(g_bind_key[BIND_LS_LEFT])) * 32767;
     key_ly = (game_key(g_bind_key[BIND_LS_UP]) - game_key(g_bind_key[BIND_LS_DOWN])) * 32767;
@@ -262,13 +270,17 @@ static void recompute_pad(void) {
 // camera: the speed of the movement, sampled every ~12 ms (the game reads it several times a frame), is a stick's
 // tilt. MOUSE_FULL counts a second make a full tilt at 100% sensitivity; any movement tilts at least MOUSE_MIN, past
 // the camera's own threshold, so a slow movement still turns it.
-// The game's camera takes it straight (hle__ZNK18ProjectCameraInput14calcInputStick below), with no stick's limit:
-// a quick movement turns the camera as far as the mouse went, up to MOUSE_OVER times a full tilt. Elsewhere (no camera
-// asking: the map, menus) it is the right stick, up to full tilt.
-// ODYSSEY_MOUSE_FULL / ODYSSEY_MOUSE_MIN (0..0.9) / ODYSSEY_MOUSE_OVER (1..40) override them (tuning).
+// Mario's follow camera takes it as degrees (input_mouse_direct, odyssey_120.c follow_update). Every other camera that
+// asks (hle__ZNK18ProjectCameraInput14calcInputStick below: captures, races, fixed cameras) gets it as a stick tilt of
+// at most MOUSE_OVER (full tilt: that camera's own top speed); what a quick movement had beyond that is carried into
+// the next updates (up to MOUSE_CARRY full tilts), so the camera still turns as far, at the speed a stick could. (Up
+// to 1.3.4 it was up to 10 full tilts at once: in the Bound Bowl race, whose camera turns faster than Mario's, a normal
+// hand movement spun it round, #283.) Elsewhere (no camera asking: the map, menus) it is the right stick, up to full tilt.
+// ODYSSEY_MOUSE_FULL / ODYSSEY_MOUSE_OVER (1..40) override them (tuning).
 #define MOUSE_FULL 400.0f
 #define MOUSE_MIN 0.25f
-#define MOUSE_OVER 10.0f
+#define MOUSE_OVER 1.0f
+#define MOUSE_CARRY 2.0f
 static _Atomic uint64_t g_camera_asked_ns;  // the game's camera last read its stick (the mouse goes there, not the pad)
 static _Atomic int32_t mouse_acc_x, mouse_acc_y;  // movement since the last sample, in 1/16 counts
 static _Atomic bool mouse_held;                   // the pointer is held: its movement goes to the camera
@@ -302,6 +314,8 @@ static bool mouse_code_bound(int code) {
         if (g_bind_key[i] == code) return true;
     return bind_action_owns_key(code);
 }
+// In play the game reads its camera every update; in its menus it doesn't
+static bool game_not_playing(void) { return plat_now_ns() - atomic_load(&g_camera_asked_ns) > MENU_MOUSE_CAMERA_NS; }
 static bool in_game_menu(void) {
     extern bool menu_input_captured(void);
     if (!g_settings.mouse_menus || menu_input_captured()) return false;
@@ -541,12 +555,25 @@ static void mouse_camera_frame(float *ox, float *oy) {
         float vx = cx * k * g_settings.mouse_sensitivity * (g_settings.mouse_invert_x ? -1 : 1);
         float vy = -cy * k * g_settings.mouse_sensitivity_y * (g_settings.mouse_invert_y ? -1 : 1);
         float r = sqrtf(vx * vx + vy * vy);
+        static float over = 0;
+        if (!over) { const char *o = getenv("ODYSSEY_MOUSE_OVER"); over = o && atof(o) >= 1 && atof(o) <= 40 ? (float)atof(o) : MOUSE_OVER; }
         if (r >= CAMERA_THRESHOLD) {
-            if (r > MOUSE_OVER) vx *= MOUSE_OVER / r, vy *= MOUSE_OVER / r;
-            fx = vx, fy = vy, cx = cy = 0;
+            if (r > over) {
+                float rest = r - over < MOUSE_CARRY ? r - over : MOUSE_CARRY;  // (tilts carried to the next updates)
+                cx *= rest / r, cy *= rest / r;
+                vx *= over / r, vy *= over / r;
+            } else cx = cy = 0;
+            fx = vx, fy = vy;
         } else fx = fy = 0;  // (kept for the next update)
     }
     *ox = fx, *oy = fy;
+}
+
+// Sherm's aim speed per axis (#165): tools/odyssey_patches.py _sherm_aim calls it from TankStateHack::updateCamera with
+// axis 0 (horizontal) or 1 (vertical); the factor scales the aim's velocity before it is added to the aim's angles.
+float odyssey_sherm_aim(int axis) {
+    int p = axis ? g_settings.sherm_aim_y : g_settings.sherm_aim_x;
+    return (p < 25 ? 25 : p > 400 ? 400 : p) / 100.0f;
 }
 
 // ProjectCameraInput::calcInputStick(this, sead::Vector2f *out) (Odyssey; runtime/hle/hle_symbols.txt): the game's

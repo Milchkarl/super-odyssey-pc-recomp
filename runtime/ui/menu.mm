@@ -28,6 +28,7 @@ extern "C" const char *dualsense_haptics_status(void); // (hle/dualsense_haptics
 #include "steam_shortcut.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
+#include "../game_font.h"
 #include "theme.h"
 #include "ui_anim.h"
 #include "i18n.h"
@@ -279,10 +280,20 @@ extern "C" void menu_test_open(void) {
     if (getenv("ODYSSEY_MENU_TAB")) { extern int g_tab_request_ext; g_tab_request_ext = atoi(getenv("ODYSSEY_MENU_TAB")); }
 }
 
+// Opened from the game's own Options (#130): first a page as the game's own (native_page), with the game's sounds
+// until the menu closes; F1 or its All settings row there opens the whole menu. (The menu has the game's look always.)
+static std::atomic<bool> g_game_look{false}, g_native_page{false};
+static std::atomic<int> g_native_cat{-1};  // (native_page: the category open, -1 the list)
+
+enum { SOUND_CURSOR = 1, SOUND_DECIDE = 2, SOUND_CANCEL = 4 };
+extern "C" void odyssey_options_sound(int which);  // hle/odyssey_options.c
+
 void menu_tabs_focus(bool first_tab);
 static void set_open(bool open) {
     if (open == g_open.load()) return;
     g_open.store(open);
+    if (!open && g_game_look.exchange(false)) odyssey_options_sound(SOUND_CANCEL);
+    if (!open) g_native_page = false;
     menu_rec("menu %s", open ? "OPENED" : "CLOSED");
     reset_menu_events();
     input_reset();  // nothing held while the menu had focus leaks into the game
@@ -460,9 +471,18 @@ bool menu_handle_event(const SDL_Event *e) {
     bool typing = g_kbd.load() == 1 || (g_open.load() && g_text_busy.load());
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
-        if (!e->key.repeat && !g_setup.load() && (e->key.scancode == SDL_SCANCODE_F1 ||
-                                                  (e->key.scancode == SDL_SCANCODE_ESCAPE && !g_open.load()))) {
-            if (!typing && !g_quit_prompt.load()) set_open(!g_open.load());
+        // F1, F8 or Ctrl+Esc (Windows keeps Ctrl+Esc for its Start menu); Esc alone pauses the game like a native PC
+        // game - it is the game's + (hle/input.c) - and its Options > PC Settings opens this menu in the game's look
+        if (!e->key.repeat && !g_setup.load() && (e->key.scancode == SDL_SCANCODE_F1 || e->key.scancode == SDL_SCANCODE_F8 ||
+                                                  (e->key.scancode == SDL_SCANCODE_ESCAPE && (e->key.mod & SDL_KMOD_CTRL) &&
+                                                   !g_open.load()))) {
+            if (typing || g_quit_prompt.load()) return true;
+            if (g_open.load() && g_native_page.load() && e->key.scancode != SDL_SCANCODE_ESCAPE) {  // (the game's page: all)
+                extern int g_tab_request_ext;
+                if (int c = g_native_cat.load(); c >= 0) g_tab_request_ext = c == 4 ? 8 : c == 5 ? 2 : c == 6 ? 9 : c == 1 ? 3 : c == 2 ? 4 : c == 3 ? 1 : 0;
+                g_native_page = false;
+                menu_tabs_focus(false);
+            } else set_open(!g_open.load());
             return true;
         }
         if (!e->key.repeat && (e->key.scancode == SDL_SCANCODE_F11 ||
@@ -565,6 +585,8 @@ bool menu_handle_event(const SDL_Event *e) {
 }
 
 void menu_request_window_apply(void) { g_want_window_apply.store(true); }
+static std::atomic<bool> g_want_open{false};
+void menu_request_open(void) { g_want_open.store(true); }
 
 // The window's display's own modes (event thread; the Display tab lists them): sizes (largest first) and refresh rates
 struct ModeSize { int w, h; };
@@ -645,6 +667,8 @@ extern "C" void menu_sync_configure_window(void *win) {
 void menu_apply_window_requests(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     sync_window_inputs_and_displays(w);
+    if (g_want_open.exchange(false) && !g_open.load() && !g_setup.load() && !g_quit_prompt.load())
+        g_game_look = true, g_native_page = true, set_open(true);
     static bool first = true;
     bool apply = g_want_window_apply.exchange(false) ||
                  (first && !getenv("ODYSSEY_WINDOW") && !getenv("ODYSSEY_HIDDEN"));
@@ -719,6 +743,7 @@ int g_tab_request_ext = -1;
 
 // The look (theme.h): deep sky blue, white text, pipe green as the accent, gold for changed values; rounded corners as
 // the installer's card; tabs are plain words with a green line under the selected one (tabs_body draws it).
+static void style_colors(ImGuiStyle &s);
 static void style_init(void) {
     ImGuiStyle &s = ImGui::GetStyle();
     ImGui::StyleColorsDark();
@@ -726,6 +751,11 @@ static void style_init(void) {
     s.PopupRounding = 12; s.ScrollbarRounding = 8;
     s.WindowPadding = ImVec2(28, 24); s.FramePadding = ImVec2(16, 9); s.ItemSpacing = ImVec2(14, 12);
     s.WindowBorderSize = 1; s.ScrollbarSize = 12; s.TabBarBorderSize = 0;
+    style_colors(s);
+    s.FrameRounding *= kRound, s.GrabRounding *= kRound, s.PopupRounding *= kRound, s.ChildRounding *= kRound;
+}
+static ImVec4 glass(float a) { ImVec4 c = g_theme->glass; c.w = a; return c; }
+static void style_colors(ImGuiStyle &s) {  // (again when the look changes: theme.h)
     ImVec4 *c = s.Colors, none(0, 0, 0, 0);
     // (the menu window: nearly opaque charcoal - see-through, the game's own menu showed through behind the rows, its
     // white plates reading as text running into them)
@@ -741,20 +771,82 @@ static void style_init(void) {
     c[ImGuiCol_PlotHistogram] = kAccentV;  // (progress bars)
     c[ImGuiCol_Tab] = c[ImGuiCol_TabSelected] = c[ImGuiCol_TabSelectedOverline] = none;
     c[ImGuiCol_TabDimmed] = c[ImGuiCol_TabDimmedSelected] = c[ImGuiCol_TabDimmedSelectedOverline] = none;
-    c[ImGuiCol_TabHovered] = ImVec4(1, 1, 1, 0.06f);
+    c[ImGuiCol_TabHovered] = glass(0.06f);
     c[ImGuiCol_CheckMark] = c[ImGuiCol_SliderGrabActive] = c[ImGuiCol_ScrollbarGrabActive] = kTextV;
     c[ImGuiCol_NavCursor] = kGoldV;  // (the controller / keyboard cursor: a coin-gold outline)
-    c[ImGuiCol_SliderGrab] = ImVec4(1, 1, 1, 0.75f);
+    c[ImGuiCol_SliderGrab] = glass(0.75f);
     c[ImGuiCol_Separator] = kLineV;
     c[ImGuiCol_TableRowBg] = none;
-    c[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.03f);
+    c[ImGuiCol_TableRowBgAlt] = glass(0.03f);
     c[ImGuiCol_ScrollbarBg] = none;
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(1, 1, 1, 0.14f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1, 1, 1, 0.22f);
+    c[ImGuiCol_ScrollbarGrab] = glass(0.14f);
+    c[ImGuiCol_ScrollbarGrabHovered] = glass(0.22f);
     c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = c[ImGuiCol_WindowBg];
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
 }
 
+// The game's message font for the game's look (game_font.h): the menu's own faces again, with every character the game's
+// font has drawn over theirs - at the same cap height, so rows and boxes keep their fit; what it lacks stays Roboto's.
+static ImFont *g_game_font, *g_game_font_big;
+template <class Merge>
+static void game_font_init(ImGuiIO &io, const char *face, const ImFontConfig &cfg, const ImWchar *more, Merge merge) {
+    uint64_t t0 = SDL_GetTicksNS();
+    GameFont gf;
+    if (!g_menu_font || !g_menu_font_big || !game_font_load(&gf, i18n_lang())) return;
+    // (of the language's own characters only those the game's font lacks: all of them again doubled the atlas)
+    static ImVector<ImWchar> lacks;
+    GameGlyph have;
+    ImFontGlyphRangesBuilder b;
+    for (const ImWchar *r = more; r && r[0]; r += 2)
+        for (unsigned ch = r[0]; ch <= r[1]; ch++)
+            if (!game_font_glyph(&gf, ch, &have)) b.AddChar((ImWchar)ch);
+    lacks.clear();
+    b.BuildRanges(&lacks);
+    g_game_font = io.Fonts->AddFontFromFileTTF(face, 36, &cfg);
+    if (g_game_font && lacks[0]) merge(36, lacks.Data);
+    g_game_font_big = io.Fonts->AddFontFromFileTTF(face, 58, &cfg);
+    if (g_game_font_big && lacks[0]) merge(58, lacks.Data);
+    struct Placed { ImWchar ch; GameGlyph g; int rect; };
+    std::vector<Placed> placed;
+    for (const ImWchar *r : {more ? more : io.Fonts->GetGlyphRangesDefault()})
+        for (; r[0]; r += 2)
+            for (unsigned ch = r[0]; ch <= r[1]; ch++) {
+                Placed p = {(ImWchar)ch, {}, -1};
+                if (!game_font_glyph(&gf, ch, &p.g)) continue;
+                if (p.g.w > 0) p.rect = io.Fonts->AddCustomRectRegular(p.g.w, p.g.h);
+                placed.push_back(p);
+            }
+    GameGlyph cap;
+    int top = 0;  // (the first row of 'H' with ink: its cap height)
+    if (g_game_font && g_game_font_big && io.Fonts->Build() && io.Fonts->TexPixelsAlpha8 && game_font_glyph(&gf, 'H', &cap)) {
+        auto pixel = [&](const GameGlyph &g, int x, int y) {
+            return gf.pixels[((size_t)g.sheet * gf.sheet_h + g.y + y) * gf.sheet_w + g.x + x];
+        };
+        for (bool ink = false; top < gf.baseline && !ink; top += !ink)
+            for (int x = 0; x < cap.w; x++) ink |= pixel(cap, x, top) > 127;
+        for (const Placed &p : placed) {
+            if (p.rect < 0) continue;
+            const ImFontAtlasCustomRect *r = io.Fonts->GetCustomRectByIndex(p.rect);
+            for (int y = 0; y < p.g.h; y++)
+                for (int x = 0; x < p.g.w; x++)
+                    io.Fonts->TexPixelsAlpha8[(r->Y + y) * io.Fonts->TexWidth + r->X + x] = pixel(p.g, x, y);
+        }
+        for (ImFont *f : {g_game_font, g_game_font_big}) {
+            const ImFontGlyph *h = f->FindGlyph('H');
+            float k = top < gf.baseline ? (h->Y1 - h->Y0) / (gf.baseline - top) : f->FontSize / 47, base = h->Y1;
+            for (const Placed &p : placed) {
+                ImVec2 a(0, 0), z(0, 0);
+                if (p.rect >= 0) io.Fonts->CalcCustomRectUV(io.Fonts->GetCustomRectByIndex(p.rect), &a, &z);
+                float x0 = p.g.left * k, y0 = base - gf.baseline * k;
+                f->AddGlyph(NULL, p.ch, x0, y0, x0 + p.g.w * k, y0 + p.g.h * k, a.x, a.y, z.x, z.y, p.g.advance * k);
+            }
+            f->BuildLookupTable();
+        }
+        LOG("[menu] the game's font: %d characters, %d x %d atlas, %.0f ms\n", (int)placed.size(), io.Fonts->TexWidth,
+            io.Fonts->TexHeight, (SDL_GetTicksNS() - t0) / 1e6);
+    } else g_game_font = g_game_font_big = NULL;
+    game_font_free(&gf);
+}
 
 #ifdef __APPLE__
 static void init(id<MTLDevice> dev) {
@@ -813,12 +905,12 @@ static void init(void) {
         }
         if (xfont[0]) LOG("[i18n] menu font for %s: %s\n", i18n_lang(), xfont);
     }
-    auto merge = [&](float px) {
+    auto merge = [&](float px, const ImWchar *only = NULL) {  // (only: just these of them)
         if (!xfont[0]) return;
         ImFontConfig m = cfg;
         m.MergeMode = true;
         m.OversampleH = 1;
-        io.Fonts->AddFontFromFileTTF(xfont, px, &m, xranges.Data);
+        io.Fonts->AddFontFromFileTTF(xfont, px, &m, only ? only : xranges.Data);
     };
     const char *paths[] = {"/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Helvetica.ttc",
                            "C:/Windows/Fonts/segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -844,6 +936,7 @@ static void init(void) {
         g_menu_font_big = io.Fonts->AddFontFromFileTTF(menu_font, 58, &cfg);
         if (g_menu_font_big) merge(58);
     }
+    game_font_init(io, menu_font, cfg, xranges.Data, merge);
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
     if (!g_menu_font || !g_menu_font_big) g_menu_font = g_font, g_menu_font_big = g_font_big;
@@ -900,6 +993,7 @@ extern "C" bool vk_prepare_requested(void);       // runtime/nvn/vulkan/device.c
 extern "C" void vk_prepare_request(bool on);
 #ifndef __APPLE__
 extern "C" bool vk_gpu_is_nvidia(void);     // runtime/nvn/vulkan/device.c
+extern "C" bool vk_gpu_is_amd(void);
 extern "C" bool vk_temporal_enabled(void);  // runtime/nvn/vulkan/dlss_probe.c
 extern "C" double vk_temporal_scale(void);
 extern "C" void vk_temporal_render_size(double vw, double vh, double scale, double *rw, double *rh);
@@ -928,6 +1022,7 @@ extern "C" void vk_tex_memory(uint64_t out[3]);  // (textures.c: the game's text
 static void memory_bars(float scale) {
     VulkanOverlayStats s = vk_overlay_stats();
     if (!s.vram_budget_mib && !s.ram_total_mib) return;
+    if (g_native_page.load()) return;  // (not on the game's page: rows only)
     ImDrawList *dl = ImGui::GetWindowDrawList();
     // (laid out as the rows under them - owner 2026-11-23: the label on its band, the bar in the value boxes' column,
     // a row's height and gap - green, red near the limit)
@@ -959,8 +1054,8 @@ static void memory_bars(float scale) {
             dl->AddRectFilled(b0, ImVec2(b0.x + (b1.x - b0.x) * fminf(bars[i].part / bars[i].total, f), b1.y),
                               IM_COL32(0, 0, 0, 70), 4 * scale);
         ImVec2 ts = ImGui::CalcTextSize(txt), tp((b0.x + b1.x - ts.x) * 0.5f, p.y + (h - fs) * 0.5f);
-        dl->AddText(ImVec2(tp.x + 1.5f * scale, tp.y + 1.5f * scale), IM_COL32(0, 0, 0, 220), txt);  // (readable on any fill)
-        dl->AddText(tp, IM_COL32(255, 255, 255, 255), txt);
+        if (!g_theme->game) dl->AddText(ImVec2(tp.x + 1.5f * scale, tp.y + 1.5f * scale), IM_COL32(0, 0, 0, 220), txt);  // (readable on any fill)
+        dl->AddText(tp, g_theme->game ? kText : IM_COL32(255, 255, 255, 255), txt);
         ImGui::Dummy(ImVec2(w, h));
         ImGui::Dummy(ImVec2(w, 4 * scale));  // (the rows' gap)
     }
@@ -1824,7 +1919,8 @@ static void draw_preset_strip(float scale) {
                 g_settings.record_thread = 0; g_settings.early_fences = 1; g_settings.fast_arrival = true;
                 g_settings.deband = true;
             } else if (i == 3) {  // Low-End PC
-                g_settings.res_mode = RES_Q75; g_settings.game_dynres = true; g_settings.console_mode = CONSOLE_HANDHELD;
+                // (Docked at 50%: sharper than Handheld's 640x720 scene and lighter - settings.c settings_low_end)
+                g_settings.res_mode = RES_Q50; g_settings.game_dynres = true; g_settings.console_mode = CONSOLE_DOCKED;
                 g_settings.memory = MEMORY_LOW; g_settings.frame_rate = FPS_60; g_settings.antialias = AA_OFF;
                 g_settings.temporal_off = true; g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
                 g_settings.shadow_quality = 0; g_settings.texture_detail = 0; g_settings.draw_distance = 0;
@@ -1988,6 +2084,14 @@ static void tab_performance(void) {
         static const int rv[] = {1, 0};
         static const char *const rt[] = {"On", "Off"};
         char d[1100];
+        if (vk_gpu_is_amd()) {  // (always off there: nvn/vulkan/exec.c dq_enabled, #260 / #282)
+            static int off;
+            off = 0;
+            opt_disable_next();
+            opt_choice_resolved("Multithreaded rendering", &off, -1, rv, rt, 2, 0,
+                                tr("Off on AMD graphics cards: with it on, they lose the graphics card and the game closes."));
+            goto rt_done;
+        }
         if (rt_pend) opt_next_restart();
         snprintf(d, sizeof d, "%s%s", tr("A second CPU thread hands the drawing commands to the graphics driver while the first "
                                          "prepares the next ones: more FPS in busy places (148 -> 179 at 240 FPS on a fast PC). "
@@ -1995,6 +2099,7 @@ static void tab_performance(void) {
                                          "If you see flickering, missing objects, a frozen picture or crashes, set it to Off."),
                  rt_pend ? tr("\n\nApplies when the game starts again.") : "");
         opt_choice_resolved("Multithreaded rendering", &g_settings.record_thread, -1, rv, rt, 2, 0, d);
+    rt_done:;
     }
     opt_toggle("Faster kingdom arrival", &g_settings.fast_arrival, true,
                "On: the lighting the game sets up on the first frame of a kingdom is built with less GPU work, for a "
@@ -2102,6 +2207,29 @@ static void online_server_rows(void) {
             snprintf(g_settings.smoo_server, sizeof g_settings.smoo_server, "%s:%d", s->host, s->port);
         }
         settings_save();
+    }
+    {   // One's own server, not in smoo.it's list (#266): "host:port" (the mod's port 1027 when none is given). Only
+        // something shaped like an address is kept: a stray word ended up as the mod's server name and crashed it (#270).
+        static char typed[96];
+        if (!opt_text_editing("Custom server")) snprintf(typed, sizeof typed, "%s", sel == 0 ? cur : "");
+        if (opt_text("Custom server", typed, sizeof typed, "host:port",
+                     "Your own server, or one that isn't in the list: its address and port, e.g. 192.168.1.20:1027 "
+                     "(1027 when no port is given). Then, as with a picked server, the mod's keyboard comes filled in "
+                     "with it. Empty: ask in the game.")) {
+            char host[96];
+            int port = 1027;
+            const char *colon = strrchr(typed, ':');
+            size_t hl = colon ? (size_t)(colon - typed) : strlen(typed);
+            snprintf(host, sizeof host, "%.*s", (int)(hl < sizeof host ? hl : sizeof host - 1), typed);
+            if (colon) port = atoi(colon + 1);
+            bool ok = host[0] && strlen(host) < SMOOIT_HOST_MAX && port > 0 && port < 65536 && !strchr(host, ' ') &&
+                      (strchr(host, '.') || !strcmp(host, "localhost"));
+            if (!typed[0]) g_settings.smoo_server[0] = 0, settings_save();
+            else if (ok) {
+                snprintf(g_settings.smoo_server, sizeof g_settings.smoo_server, "%s:%d", host, port);
+                settings_save();
+            }  // (not an address: the saved one stays, and the row shows it again)
+        }
     }
     if (smooit_refresh_busy()) {
         opt_disable_next();
@@ -2334,6 +2462,15 @@ static void tab_mods(float scale) {
         if (opt_toggle(m->name, &on, true, d)) mods_set_on(i, on);
         ImGui::PopID();
     }
+#ifndef __APPLE__  // (macOS: its renderer keeps the game's memory to the Switch's size - platform/macos.c)
+    // #279: HD texture packs' code patches give the game's heap ~6 GB (runtime/rt.h HEAP_MAX, kernel.c)
+    opt_section("Texture packs");
+    opt_toggle("Extended memory", &g_settings.extended_memory, false,
+               "For HD texture packs made for the emulators' 8 GB memory option: their code patch gives the game more "
+               "memory than the Switch has, and without this the game stops with a memory error when it starts. On: the "
+               "game may use up to 8 GB of memory instead of 3.25 GB - a pack that uses it needs that much free RAM "
+               "on this PC. Off (the default): the Switch's 3.25 GB, as before. Applies at the next start.");
+#endif
     online_section();
     opt_section("Folder");
     char url[1600];
@@ -2343,6 +2480,47 @@ static void tab_mods(float scale) {
 
 static void ptbr_request(void);
 static bool g_ptbr_saved;
+
+// The Action Guide alone, from a game file (#157; runtime/ui/setup.mm setup_manual_add): a file dialog for the game
+// file, then one for the keys when none are near it. SDL's dialogs are started on the main thread (macOS wants that);
+// they answer on any thread.
+static std::string g_man_pick;
+static void SDLCALL man_picked_keys(void *, const char *const *files, int) {
+    if (files && files[0]) setup_manual_add(g_man_pick.c_str(), files[0]);
+}
+static void SDLCALL man_ask_keys(void *) {
+    static const SDL_DialogFileFilter f[] = {{"prod.keys", "keys"}};
+    SDL_ShowOpenFileDialog(man_picked_keys, NULL, SDL_GetKeyboardFocus(), f, 1, NULL, false);
+}
+static void SDLCALL man_picked_game(void *, const char *const *files, int) {
+    if (!files || !files[0]) return;
+    g_man_pick = files[0];
+    if (*setup_manual_find_keys(files[0])) setup_manual_add(files[0], NULL);
+    else SDL_RunOnMainThread(man_ask_keys, NULL, false);
+}
+static void SDLCALL man_ask_game(void *) {
+#ifdef __APPLE__
+    static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI)", "nsp;xci"}};
+#else
+    static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI, NSZ, XCZ)", "nsp;xci;nsz;xcz"}};
+#endif
+    SDL_ShowOpenFileDialog(man_picked_game, NULL, SDL_GetKeyboardFocus(), f, 1, NULL, false);
+}
+static void action_guide_section(void) {
+    char why[400];
+    int st = setup_manual_status(why, sizeof why);
+    bool have = setup_manual_installed();
+    opt_section("Action Guide");
+    const char *value = st == 1 ? "Adding..." : st == 2 ? "Added" : st == -1 ? "Failed" : have ? "Installed" : "Not installed";
+    char desc[700];
+    snprintf(desc, sizeof desc, "%s%s%s",
+             tr("The game's Action Guide (pause menu) opens in your web browser. It comes out of your game file: if it's "
+                "missing, choose the game file here (the base game's or the update's) and only the guide is added - "
+                "no setup, nothing else changes. Some copies of the game leave the guide out."),
+             st == -1 ? "\n\n" : "", st == -1 ? why : "");
+    if (opt_action(have ? "Add the Action Guide again" : "Add the Action Guide", value, desc) && st != 1)
+        SDL_RunOnMainThread(man_ask_game, NULL, false);
+}
 
 // System tab: consolidates Language, Interface, Updates, Diagnostics, Restore defaults, and Quit (7-tab layout).
 static void tab_system(float scale) {
@@ -2399,6 +2577,8 @@ static void tab_system(float scale) {
                                      "show in English. Applies the next time the game starts."))
             settings_save();
     }
+
+    if (!g_setup.load()) action_guide_section();
 
     opt_section("Interface");
     if (opt_toggle("Reduce menu animations", &g_settings.reduce_motion, false,
@@ -2925,6 +3105,14 @@ static void tab_about(void) {
                "The main gameplay camera only. The game's own camera inversion options also apply.");
     opt_toggle("Invert stick vertical", &g_settings.stick_camera_invert_y, false,
                "The main gameplay camera only. The game's own camera inversion options also apply.");
+
+    opt_section("Sherm aim");
+    opt_int_slider("Sherm aim horizontal", &g_settings.sherm_aim_x, 25, 400, 5, 100, "%d%%",
+                   "How fast a captured Sherm (the tank) aims left and right, and how quickly it gets up to speed. "
+                   "100% is the game's own. Any stick tilt aims at full speed: only the direction counts.");
+    opt_int_slider("Sherm aim vertical", &g_settings.sherm_aim_y, 25, 400, 5, 100, "%d%%",
+                   "How fast a captured Sherm aims up and down, and how quickly it gets up to speed. 100% is the "
+                   "game's own.");
     opt_toggle("First-person view faces Mario's way", &g_settings.first_person_mario, false,
                "The first-person view (press the right stick) starts looking the way Mario faces. Off: the way the "
                "camera was looking, as on the Switch.");
@@ -2932,7 +3120,7 @@ static void tab_about(void) {
     opt_section("Mouse");
     opt_toggle("Mouse camera", &g_settings.mouse_camera, true,
                "Moving the mouse turns the camera. While you play, the pointer stays in the window; it is free again in "
-               "this menu (Esc) or when you switch to another window.");
+               "this menu (F1) or when you switch to another window.");
     opt_int_slider("Mouse horizontal speed", &g_settings.mouse_sensitivity, 25, 400, 5, 100, "%d%%",
                    "How far the camera turns left and right for a mouse movement. The camera turns as far as the mouse "
                    "moves, at once - no easing as with a stick.");
@@ -2983,7 +3171,9 @@ static void tab_about(void) {
                "Open or close this menu with the controller's Home / Guide / Steam / PlayStation / Xbox button. "
                "Turn off on Steam Deck so pressing the Steam button only opens SteamOS (Back + Start still opens this menu).");
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start"));
+    ImGui::TextDisabled("%s", g_settings.menu_guide_button
+                                  ? tr("Open / close this menu:  F1, F8, the controller's Home / Xbox / PlayStation button, or Back + Start")
+                                  : tr("Open / close this menu:  F1, F8, or Back + Start"));
     ImGui::TextDisabled("%s", tr("Select:  A / Cross  (Enter)        Back:  B / Circle  (Esc)        Switch tabs:  L / R  (Q / E)"));
     ImGui::TextDisabled("%s", tr("Fullscreen:  F11 / Alt+Enter"));
     ImGui::PopTextWrapPos();
@@ -3371,7 +3561,10 @@ static int hint_force(void) {
 }
 static float hint_icon(ImDrawList *dl, ImVec2 at, float h, const char *tok, bool pad, int fam, float scale) {
     ImFont *f = ImGui::GetFont();
-    const ImU32 dark = IM_COL32(22, 22, 26, 255), light = IM_COL32(236, 236, 240, 255), rim = IM_COL32(236, 236, 240, 90);
+    ImU32 dark = IM_COL32(22, 22, 26, 255), light = IM_COL32(236, 236, 240, 255), rim = IM_COL32(236, 236, 240, 90);
+    const bool game = g_theme->game;  // (the game's look: its icons, gold with the letter in white, for any controller)
+    if (game) dark = fam == 0 ? theme_u32(g_theme->footer) : theme_u32(g_theme->footer_ink),
+              light = fam == 0 ? theme_u32(g_theme->footer_ink) : theme_u32(g_theme->footer), rim = 0;
     float r = h * 0.5f, th = fmaxf(1.5f, h * 0.085f);
     ImVec2 c(at.x + r, at.y + r);
     auto letter = [&](const char *t, ImVec2 mid, float size, ImU32 col) {
@@ -3382,7 +3575,7 @@ static float hint_icon(ImDrawList *dl, ImVec2 at, float h, const char *tok, bool
         bool a = !strcmp(tok, "A") || !strcmp(tok, "Cross"), b = !strcmp(tok, "B") || !strcmp(tok, "Circle");
         if (a || b) {  // a face button
             if (fam == 2) {  // PlayStation: the shape, in its colour
-                ImU32 col = a ? IM_COL32(124, 178, 232, 255) : IM_COL32(255, 102, 102, 255);
+                ImU32 col = game ? light : a ? IM_COL32(124, 178, 232, 255) : IM_COL32(255, 102, 102, 255);
                 dl->AddCircleFilled(c, r, dark, 32);
                 dl->AddCircle(c, r - th * 0.3f, rim, 32, fmaxf(1, th * 0.6f));
                 float q = r * 0.42f;
@@ -3393,7 +3586,7 @@ static float hint_icon(ImDrawList *dl, ImVec2 at, float h, const char *tok, bool
                     dl->AddCircle(c, r * 0.5f, col, 24, th);
                 }
             } else if (fam == 1) {  // Xbox: a dark disc, the letter in the button's colour
-                ImU32 col = a ? IM_COL32(120, 200, 80, 255) : IM_COL32(236, 80, 70, 255);
+                ImU32 col = game ? light : a ? IM_COL32(120, 200, 80, 255) : IM_COL32(236, 80, 70, 255);
                 dl->AddCircleFilled(c, r, dark, 32);
                 dl->AddCircle(c, r - th * 0.3f, col, 32, fmaxf(1, th * 0.6f));
                 letter(a ? "A" : "B", c, h * 0.68f, col);
@@ -3481,10 +3674,11 @@ static void key_cap(ImDrawList *dl, ImVec2 &at, const char *key, const char *wha
         t = sep ? sep + 3 : NULL;
     }
     ImVec2 ws = f->CalcTextSizeA(fs, FLT_MAX, 0, tr(what));
-    dl->AddText(f, fs, ImVec2(at.x + 8 * scale, at.y + (h - fs) * 0.5f), kTextDim, tr(what));
+    dl->AddText(f, fs, ImVec2(at.x + 8 * scale, at.y + (h - fs) * 0.5f), g_theme->game ? theme_u32(g_theme->footer_ink) : kTextDim, tr(what));
     at.x += 8 * scale + ws.x + 26 * scale;
 }
 // mode: 0 the menu in game, 1 the start page's settings, 2 the start page's home (Play / Settings / Exit)
+static float g_hint_start, *g_hint_width;
 void menu_hint_bar(float scale, int mode);
 static void hint_bar(float scale, bool in_game) { menu_hint_bar(scale, in_game ? 0 : 1); }
 void menu_hint_bar(float scale, int mode) {
@@ -3493,7 +3687,16 @@ void menu_hint_bar(float scale, int mode) {
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 at = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
-    dl->AddLine(ImVec2(at.x, at.y + 4 * scale), ImVec2(at.x + w, at.y + 4 * scale), theme_u32(kLineV), fmaxf(1, scale));
+    if (g_theme->game) {  // the game's footer: white to the screen's edges under a gold line, its hints on the right
+        ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        dl->AddRectFilled(ImVec2(wp.x, at.y + 2 * scale), ImVec2(wp.x + ws.x, wp.y + ws.y), theme_u32(g_theme->footer));
+        dl->AddRectFilled(ImVec2(wp.x, at.y), ImVec2(wp.x + ws.x, at.y + fmaxf(2, 4 * scale)), theme_u32(g_theme->footer_ink));
+        static float last_w;  // (how wide they were the frame before)
+        at.x += fmaxf(0, w - last_w);
+        g_hint_start = at.x;
+        g_hint_width = &last_w;
+    } else
+        dl->AddLine(ImVec2(at.x, at.y + 4 * scale), ImVec2(at.x + w, at.y + 4 * scale), theme_u32(kLineV), fmaxf(1, scale));
     at.y += 14 * scale;
     const char *back = g_sidebar_focused || !g->NavCursorVisible ? (mode == 0 ? "Close" : "Back") : "Back";
     if (mode == 2) {  // (home: the buttons only)
@@ -3513,6 +3716,7 @@ void menu_hint_bar(float scale, int mode) {
         key_cap(dl, at, "Left / Right", "Change", scale);
         key_cap(dl, at, "Esc", back, scale);
     }
+    if (g_hint_width) *g_hint_width = at.x - g_hint_start - 14 * scale, g_hint_width = NULL;
     ImGui::Dummy(ImVec2(w, hint_bar_height(scale)));
 }
 
@@ -3664,6 +3868,145 @@ static void draw_performance(void) {
         ImGui::Text("X %.1f  Y %.1f  Z %.1f", pos[0] / 100.0f, pos[1] / 100.0f, pos[2] / 100.0f);
 #endif
 }
+// (the game's look) the game's own sounds for what this frame did: the cursor moved, something was pressed, or a
+// setting changed under left / right
+static void game_look_sounds(void) {
+    ImGuiContext *g = ImGui::GetCurrentContext();
+    static ImGuiID nav;
+    static int tab, frame;
+    static Settings was;
+    int now = ImGui::GetFrameCount(), which = 0;
+    if (frame == now - 1) {  // (not the first frame it's open)
+        if (g->ActiveIdIsJustActivated || (g->NavActivateId && g->NavActivateId == g->NavId && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)))
+            which = SOUND_DECIDE;
+        else if ((g->NavCursorVisible && g->NavId != nav) || g_tab != tab || memcmp(&was, &g_settings, sizeof was)) which = SOUND_CURSOR;
+    }
+    static int quiet;  // (no second sound for the same press: as it opens, on its release, or as the cursor settles)
+    if (frame != now - 1) quiet = now + 12;
+    nav = g->NavId, tab = g_tab, frame = now;
+    memcpy(&was, &g_settings, sizeof was);
+    if (!which || now < quiet) return;
+    quiet = now + (which == SOUND_DECIDE ? 12 : 3);
+    odyssey_options_sound(which);
+}
+
+// Opened from the game's Options (#130), drawn as the game's own pages: first its list of categories - the menu's tabs,
+// in the same order - as the Options list; each opens a page as the game's Controls page with every setting of that
+// tab: its title and hairline, the rows in the game's font under grey section bars, the selected row's description
+// under them, the white footer. The rows are the menu's own (opt_native: the same code, applied and saved the same
+// way). B goes back a page; F1 opens the whole menu (on that tab).
+static const struct NativeCat { const char *name; int tab; void (*page)(float); } k_native_cats[] = {
+    {"Display", 0, [](float) { tab_display(); }}, {"Graphics", 3, [](float) { tab_graphics(); }},
+    {"Performance", 4, [](float) { tab_performance(); }}, {"Audio", 1, [](float) { tab_audio(); }},
+    {"Controls", 8, [](float) { tab_about(); }}, {"Mods & Online", 2, tab_mods}, {"System", 9, tab_system}};
+static void native_page(float scale) {
+    ImGuiIO &io = ImGui::GetIO();
+    ImGuiContext *g = ImGui::GetCurrentContext();
+    float W = io.DisplaySize.x, H = io.DisplaySize.y, u = H / 720.0f;
+    static int last_frame = -10, shown = -2, came_from = -1;
+    bool opened = ImGui::GetFrameCount() - last_frame > 1;
+    last_frame = ImGui::GetFrameCount();
+    if (opened) g_native_cat = -1, shown = -2, came_from = -1;
+    int cat = g_native_cat.load();
+    bool first = cat != shown;  // (this page's first frame: the cursor on its first row, or back on its category)
+    shown = cat;
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, theme_u32(kPanelV));  // (the Options list under it hidden)
+    ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
+    if (opened) ImGui::SetNextWindowFocus();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+    ImGui::Begin("##native", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                       ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar(3);
+    ImFont *font = g_game_font ? g_game_font : g_menu_font, *big = g_game_font_big ? g_game_font_big : g_menu_font_big;
+    ImGui::PushFont(font);
+    float base = ImGui::GetFontSize();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    // the title, its hairline and the game's gear
+    dl->AddText(big, 40 * u, ImVec2(60 * u, 22 * u), kText, cat < 0 ? tr("PC Settings") : tr(k_native_cats[cat].name));
+    dl->AddLine(ImVec2(0, 86 * u), ImVec2(W, 86 * u), theme_u32(kLineV), fmaxf(1, u));
+    {
+        ImVec2 c(W - 80 * u, 54 * u);
+        ImU32 col = theme_u32(kTextV, 0.2f);
+        for (int k = 0; k < 8; k++) {
+            float a = k * 3.14159265f / 4;
+            dl->AddLine(ImVec2(c.x + cosf(a) * 10 * u, c.y + sinf(a) * 10 * u), ImVec2(c.x + cosf(a) * 16 * u, c.y + sinf(a) * 16 * u), col, 5 * u);
+        }
+        dl->AddCircle(c, 11 * u, col, 0, 4 * u);
+    }
+    // the rows: a column in the middle, as wide as the game's (narrower on a narrow window); the list of categories
+    // narrower and to the right, as the game's Options list
+    float foot = 58 * u, desc_h = 68 * u, lw = fminf(820 * u, W - 140 * u), lx = (W - lw) * 0.5f, ly = 100 * u, margin = 50 * u;
+    if (cat < 0) lw = fminf(420 * u, W - 140 * u), lx = W * 0.62f - lw * 0.3f, lx = fminf(lx, W - lw - 40 * u), ly = 120 * u;
+    ImGui::SetCursorScreenPos(ImVec2(lx - margin, ly));
+    ImGui::BeginChild(cat < 0 ? "##nlist" : "##npage", ImVec2(lw + margin, H - foot - desc_h - ly), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NavFlattened);
+    if (first) ImGui::SetScrollY(0);
+    ImGui::SetWindowFontScale(27 * u / base);
+    ImGui::Indent(margin);
+    opt_native(true);
+    int pick = -1;
+    if (cat < 0) {
+        opt_begin("##native_list", ImGui::GetFontSize() / 34);
+        for (int i = 0; i < (int)(sizeof k_native_cats / sizeof *k_native_cats); i++) {
+            if (first && i == (came_from >= 0 ? came_from : 0)) opt_focus_next();
+            if (opt_action(k_native_cats[i].name, "", "")) pick = i;
+        }
+        opt_end();
+    } else {
+        if (first) opt_focus_first(true);
+        k_native_cats[cat].page(ImGui::GetFontSize() / 34);
+    }
+    opt_native(false);
+    ImGui::Dummy(ImVec2(0, 10 * u));
+    ImGui::EndChild();
+    // the selected row's description (its first paragraph) - or the settings waiting for a restart
+    {
+        std::string d = cat < 0 ? std::string() : opt_native_desc();
+        size_t cut = d.find("\n\n");
+        if (cut != std::string::npos) d.resize(cut);
+        char pend_summary[256] = "";
+        int pend = settings_pending_restarts(pend_summary, sizeof pend_summary);
+        char msg[360] = "";
+        if (pend > 0)
+            snprintf(msg, sizeof msg, pend == 1 ? tr_fmt("%d setting needs a restart to apply (%s)")
+                                                : tr_fmt("%d settings need a restart to apply (%s)"), pend, pend_summary);
+        float y = H - foot - desc_h + 6 * u, dw = fminf(820 * u, W - 140 * u);
+        dl->AddText(font, 19 * u, ImVec2((W - dw) * 0.5f, y), pend > 0 ? theme_u32(kWarnV) : kTextDim, pend > 0 ? msg : d.c_str(), NULL, dw);
+    }
+    // the footer: white under a gold line, its hints on the right
+    dl->AddRectFilled(ImVec2(0, H - foot), ImVec2(W, H), theme_u32(g_theme->footer));
+    dl->AddRectFilled(ImVec2(0, H - foot), ImVec2(W, H - foot + 3 * u), theme_u32(g_theme->footer_ink));
+    {
+        ImGui::SetWindowFontScale(28 * u / base);
+        bool pad = hint_force() >= 0 ? hint_force() < 3 : g->NavInputSource == ImGuiInputSource_Gamepad;
+        int fam = hint_force() >= 0 && hint_force() < 3 ? hint_force() : input_pad_family();
+        static float last_w;
+        float hh = ImGui::GetFontSize() * 0.8f + 10 * scale;
+        ImVec2 at(W - 40 * u - last_w, H - foot + (foot - hh) * 0.5f + 1 * u);
+        float x0 = at.x;
+        const char *act = cat < 0 ? "Select" : "Change";
+        if (pad) key_cap(dl, at, fam == 2 ? "Cross" : "A", act, scale), key_cap(dl, at, fam == 2 ? "Circle" : "B", "Back", scale);
+        else key_cap(dl, at, cat < 0 ? "Enter" : "Left / Right", act, scale), key_cap(dl, at, "F1", "All settings", scale),
+             key_cap(dl, at, "Esc", "Back", scale);
+        last_w = at.x - x0 - 26 * scale;
+        ImGui::SetWindowFontScale(1);
+    }
+    quit_dialog(scale);
+    ptbr_dialog(scale);
+    if (pick >= 0) g_native_cat = pick;  // (its page from the next frame)
+    else if (!opened && !first && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && !ui_text_busy() && !g_quit_prompt.load() &&
+             (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+        if (cat < 0) set_open(false);
+        else came_from = cat, g_native_cat = -1, odyssey_options_sound(SOUND_CANCEL);  // (back to the list, on that category)
+    }
+    game_look_sounds();
+    ImGui::PopFont();
+    ImGui::End();
+}
+
 #ifdef __APPLE__
 void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> target) {
     const double tw = target.width, th = target.height;
@@ -3786,7 +4129,10 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         menu_anim = 0.0f;
         if (search_buf[0]) { search_buf[0] = 0; opt_set_filter(""); }
     }
-    if (open) {
+    if (open && g_native_page.load()) {
+        settings_capture_boot_state();
+        native_page(scale);
+    } else if (open) {
         settings_capture_boot_state();
         menu_anim = ui_damp(menu_anim, 1.0f, 18.0f);
         float slide_y = g_settings.reduce_motion ? 0.0f : (1.0f - menu_anim) * 14.0f * scale;
@@ -3819,10 +4165,14 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             around(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), theme_u32(kPanelV, 0.96f * menu_anim), 0);
         }
         ImFont *keep_big = g_font_big;
-        g_font_big = g_menu_font_big;
-        ImGui::PushFont(g_menu_font);
+        bool game = g_theme->game;
+        g_font_big = game && g_game_font ? g_game_font_big : g_menu_font_big;
+        ImGui::PushFont(game && g_game_font ? g_game_font : g_menu_font);
         ImGui::PushFont(g_font_big);
-        {
+        if (game) {  // (the name of the row it was opened from)
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10 * scale);
+            ImGui::TextUnformatted(tr("PC Settings"));
+        } else {
             float lh = ImGui::GetFontSize(), sz = lh * 1.35f;
             ImVec2 lp = ImGui::GetCursorScreenPos();
             theme_logo(ImGui::GetWindowDrawList(), ImVec2(lp.x, lp.y + lh * 0.5f - sz * 0.5f), sz, IM_COL32(59, 196, 90, 255), 0);
@@ -3884,6 +4234,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             else if (!g_sidebar_was && ImGui::GetCurrentContext()->NavCursorVisible) g_focus_tab = -100, g_focus_frames = 0;
             else set_open(false);
         }
+        if (g_game_look.load()) game_look_sounds();
         ImGui::PopFont();
         g_font_big = keep_big;
         ImGui::End();

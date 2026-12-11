@@ -20,6 +20,9 @@
 // The window's reservation, its commits and a code mod's shared pages and RW aliases are runtime/platform/windows_mem.c
 // (its own file: tests/win_alias_test.c compiles that on a Linux host). These are what is left of the window here.
 extern uint64_t g_lo, g_hi;   // the window's bounds (windows_mem.c)
+// The window's end and the heap's limit (rt.h): Extended memory changes them, once, before the game boots (here, not
+// in windows_mem.c: that file is compiled on its own for tests/win_alias_test.c, without rt.h).
+uint64_t g_guest_hi = GUEST_HI_DEFAULT, g_heap_max = HEAP_MAX_DEFAULT;
 extern bool g_report_crashes;  // the crash handler is installed (windows_mem.c's vectored handler asks)
 
 // ---- time

@@ -18,10 +18,52 @@
 #include "ui_anim.h"
 extern "C" void menu_rec(const char *fmt, ...);  // (menu.mm: the menu recorder)
 
+// The look (theme.h): the game's Options screen's
+const Theme k_theme_game = {
+    .game = true, .round = 0,
+    .panel = THEME_RGB(216, 215, 211, 1.0f), .sidebar = THEME_RGB(228, 227, 224, 1.0f),
+    .surface = THEME_RGB(216, 215, 211, 1.0f), .surface_hover = THEME_RGB(255, 255, 255, 1.0f),
+    .box = THEME_RGB(204, 203, 198, 1.0f), .box_hot = THEME_RGB(236, 235, 231, 1.0f),
+    .accent = THEME_RGB(230, 0, 18, 1.0f), .accent_hot = THEME_RGB(255, 45, 60, 1.0f),
+    .accent_deep = THEME_RGB(176, 0, 14, 1.0f), .accent_rest = THEME_RGB(200, 20, 36, 0.9f),
+    .accent_tint = THEME_RGB(230, 0, 18, 0.12f), .accent_soft = THEME_RGB(140, 106, 0, 1.0f),
+    .gold = THEME_RGB(230, 0, 18, 1.0f), .coin = THEME_RGB(176, 138, 0, 1.0f),
+    .restart_bg = THEME_RGB(255, 214, 110, 0.55f),
+    .text = THEME_RGB(44, 44, 44, 1.0f), .text_dim = THEME_RGB(92, 91, 88, 1.0f), .text_off = THEME_RGB(158, 157, 152, 1.0f),
+    .line = THEME_RGB(0, 0, 0, 0.20f), .rim = THEME_RGB(0, 0, 0, 0.14f),
+    .warn = THEME_RGB(140, 84, 0, 1.0f),
+    .footer = THEME_RGB(255, 255, 255, 1.0f), .footer_ink = THEME_RGB(184, 151, 0, 1.0f),
+    .glass = THEME_RGB(0, 0, 0, 1.0f),
+};
+const Theme *g_theme = &k_theme_game;
+
+static bool g_only;  // (opt_native: the game's page)
+void opt_native(bool on) { g_only = on; }
+bool opt_native_on(void) { return g_only; }
+void opt_native_section(const char *title) {  // (a grey bar across the column, the title in white - as the game's)
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x, fs = ImGui::GetFontSize(), h = fs * 1.35f;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(112, 112, 110, 230));
+    dl->AddText(ImVec2(p.x + fs * 0.3f, p.y + (h - fs) * 0.5f), IM_COL32(255, 255, 255, 255), tr(title));
+    ImGui::Dummy(ImVec2(w, h));
+}
+
+// (the game's look) the selected row's cursor, where the game has its cap: a small red cap in a box `h` high at p
+static void cap_cursor(ImDrawList *dl, ImVec2 c, float h) {
+    ImU32 red = theme_u32(kAccentV), deep = theme_u32(kAccentDeepV);
+    float u = h * 0.5f;
+    dl->PathArcTo(ImVec2(c.x - 0.1f * u, c.y + 0.35f * u), u * 0.8f, 3.14159f, 6.28318f, 20);
+    dl->PathFillConvex(red);
+    dl->AddEllipseFilled(ImVec2(c.x + 0.45f * u, c.y + 0.38f * u), ImVec2(u * 0.75f, u * 0.2f), deep, 0, 20);
+    dl->AddEllipseFilled(ImVec2(c.x - 0.1f * u, c.y + 0.34f * u), ImVec2(u * 0.8f, u * 0.17f), red, 0, 20);
+}
+
 extern "C" float renderer_picture_aspect(void);  // (runtime/nvn/vulkan/device.c)
 static float g_scale = 1;
 static std::string g_desc_hover, g_desc_focus, g_desc_shown;  // this frame's hovered / selected row, and the last shown
 static std::string g_desc_first;  // the page's first row (shown until a row is selected or hovered)
+const char *opt_native_desc(void) { return g_desc_shown.c_str(); }
 static std::string g_title_hover, g_title_focus, g_title_shown, g_title_first;  // their rows' labels (the card's title)
 static int g_row_toggle = -1;  // (opt_toggle -> row: the toggle's state)
 static float g_row_slider = -1;  // (opt_int_slider -> row: the value's place on its track, 0..1; -1 not a slider)
@@ -57,6 +99,8 @@ static bool contains_ci(const char *hay, const char *needle) {
 }
 static int g_indent;
 static bool g_focus_req, g_take_first;  // (opt_focus_first: requested / this page's first row takes it)
+static bool g_take_next;  // (opt_focus_next)
+void opt_focus_next(void) { g_take_next = true; }
 void opt_focus_first(bool on) { g_focus_req = on; }
 static bool g_held;  // the last row's left / right has been held a while (steppers go faster)
 void opt_indent(int step) { g_indent = g_indent + step < 0 ? 0 : g_indent + step; }
@@ -93,6 +137,11 @@ void opt_begin(const char *id, float scale) {
     g_indent = 0;
     g_desc_hover.clear(), g_desc_focus.clear(), g_title_hover.clear(), g_title_focus.clear();
     g_page = id;
+    if (g_only) {  // (the native page: its rows in the page's own column)
+        ImGui::PushID(id);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0));
+        return;
+    }
     ImVec2 avail = ImGui::GetContentRegionAvail();
     ImGui::PushID(id);
     // (on an ultrawide screen the rows stop growing - about as wide as the page is tall - and the picture takes the rest)
@@ -103,6 +152,7 @@ void opt_begin(const char *id, float scale) {
 
 void opt_section(const char *title) {
     if (g_filter[0]) return;  // hide section headers during active search filtering
+    if (g_only) { opt_native_section(title); return; }  // (the game's page: its grey bar)
     std::string n = tr(title);  // (as written, centred between two hairlines)
     if (ImGui::GetCursorPosY() > ImGui::GetStyle().WindowPadding.y + 1) ImGui::Dummy(ImVec2(0, 10 * g_scale));
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -163,16 +213,16 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
     if (const OptionNote *n = option_note(label_en); n && n->tagged && value_en == n->tagged) tag = tr("(Recommended)");
     if (g_indent) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + g_indent * 28 * g_scale);  // (an option of the row above)
     ImVec2 p = ImGui::GetCursorScreenPos();
-    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFontSize() * 1.9f;
+    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFontSize() * (g_only ? 1.75f : 1.9f);
     ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));  // (the row's own border shows the selection)
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGuiID row_id = ImGui::GetItemID();
     ImGui::PopStyleColor();
-    if (g_take_first) {  // (opt_focus_first)
-        g_take_first = false;
+    if (g_take_first || g_take_next) {  // (opt_focus_first / opt_focus_next)
         ImGui::SetFocusID(row_id, ImGui::GetCurrentWindow());
         ImGui::SetNavCursorVisible(true);
-        ImGui::SetScrollY(0);  // (the page's top: its first section's heading stays in view)
+        if (g_take_first) ImGui::SetScrollY(0);  // (the page's top: its first section's heading stays in view)
+        g_take_first = g_take_next = false;
     }
     bool off = g_next_disabled;  // (greyed out: still selectable, so its description shows, but it can't change)
     g_next_disabled = false;
@@ -227,16 +277,54 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         g_slider_reset = true;
     }
     bool has_box = tog >= 0 || !value.empty();
-    float r = 6 * g_scale, pad = 18 * g_scale, fs = ImGui::GetFontSize(), gapx = 6 * g_scale;
+    if (g_only) {  // the game's own page: label, then < value >; the selected row a white bar with the cap beside it
+        g_row_seg[0] = g_row_seg[1] = NULL;
+        bool lit = hov || foc;
+        float fs = ImGui::GetFontSize(), lit_t = ui_anim_float(row_id ^ 0x101u, lit ? 1.0f : 0.0f, 18.0f, lit ? 1.0f : 0.0f);
+        if (lit_t > 0.02f) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), theme_u32(kSurfaceHoverV, lit_t));
+        dl->AddLine(ImVec2(p.x, p.y + h - 1), ImVec2(p.x + w, p.y + h - 1), theme_u32(kLineV), fmaxf(1, g_scale));
+        if (foc) cap_cursor(dl, ImVec2(p.x - h * 0.42f, p.y + h * 0.5f), h * 0.6f);
+        float vx0 = p.x + w * 0.62f, vx1 = p.x + w - fs * 0.4f, aw = fs * 0.32f, cy = p.y + h * 0.5f;
+        ImU32 ink = off ? kTextOff : kText;
+        dl->PushClipRect(p, ImVec2(has_box ? vx0 - fs * 0.3f : p.x + w, p.y + h), true);
+        dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + fs * 0.3f, p.y + (h - fs) * 0.5f), ink, label);
+        dl->PopClipRect();
+        bool steps = tog >= 0 || arrows || sl >= 0;  // (a value to step; an action's value - "Check now" - has no arrows)
+        if (has_box) {
+            ImU32 arrow = off ? theme_u32(kTextOffV, 0.4f) : theme_u32(kTextV, foc ? 0.95f : 0.18f);
+            float th = fmaxf(1.5f, fs * 0.11f);
+            ImVec2 l[3] = {{vx0 + aw, cy - aw}, {vx0, cy}, {vx0 + aw, cy + aw}}, r[3] = {{vx1 - aw, cy - aw}, {vx1, cy}, {vx1 - aw, cy + aw}};
+            if (steps) dl->AddPolyline(l, 3, arrow, 0, th), dl->AddPolyline(r, 3, arrow, 0, th);
+            float room = vx1 - vx0 - 2 * aw - fs, vw = ImGui::CalcTextSize(value.c_str()).x, vs = vw > room && vw > 0 ? fmaxf(0.6f, room / vw) : 1;
+            dl->PushClipRect(ImVec2(vx0 + aw, p.y), ImVec2(vx1 - aw, p.y + h), true);
+            dl->AddText(ImGui::GetFont(), fs * vs, ImVec2((vx0 + vx1 - vw * vs) * 0.5f, p.y + (h - fs * vs) * 0.5f), ink, value.c_str());
+            dl->PopClipRect();
+            if (steps && clicked && !off && !blocked && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {  // (a click on an arrow)
+                float mx = ImGui::GetIO().MousePos.x;
+                if (mx >= vx0 - fs * 0.3f && mx < vx0 + (vx1 - vx0) * 0.35f) step = -1;
+                else if (mx > vx1 - (vx1 - vx0) * 0.35f) step = 1;
+            }
+        }
+        (void)tog, (void)sl, (void)chev, (void)restart_badge, (void)tag;
+        ImGui::PopID();
+        if (step) menu_rec("native row \"%s\": %d", label_en, step);
+        return step;
+    }
+    float r = 6 * g_scale * kRound, pad = (g_theme->game ? 46 : 18) * g_scale, fs = ImGui::GetFontSize(), gapx = 6 * g_scale;
     float split = has_box ? floorf(w * 0.54f) : w;  // (the band's width; the box takes the rest)
     bool lit = hov || foc;
     float lit_t = ui_anim_float(row_id ^ 0x101u, lit ? 1.0f : 0.0f, 18.0f, lit ? 1.0f : 0.0f);
     ImVec2 b0(p.x + split + (has_box ? gapx : 0), p.y), b1(p.x + w, p.y + h);  // the value box
     float bw = b1.x - b0.x;
     ImVec4 band_col = ui_lerp_col(kSurfaceV, kSurfaceHoverV, lit_t);
-    dl->AddRectFilled(p, ImVec2(p.x + split, p.y + h), theme_u32(band_col), r);
+    if (g_theme->game) {  // the game's rows: a hairline under each, the selected one a white bar over the whole row
+        if (lit_t > 0.02f) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), theme_u32(kSurfaceHoverV, lit_t));
+        dl->AddLine(ImVec2(p.x, p.y + h + 1), ImVec2(p.x + w, p.y + h + 1), theme_u32(kLineV), fmaxf(1, g_scale));
+        if (foc) cap_cursor(dl, ImVec2(p.x + pad * 0.5f, p.y + h * 0.5f), h * 0.5f);
+    } else
+        dl->AddRectFilled(p, ImVec2(p.x + split, p.y + h), theme_u32(band_col), r);
     // Subtle Mario Red left indicator bar smoothly appearing on hovered/focused rows
-    if (lit_t > 0.02f && !off) {
+    if (lit_t > 0.02f && !off && !g_theme->game) {
         float bar_h = (h - 10 * g_scale) * (0.4f + 0.6f * lit_t);
         float by0 = p.y + (h - bar_h) * 0.5f;
         dl->AddRectFilled(ImVec2(p.x + 2 * g_scale, by0), ImVec2(p.x + 5.5f * g_scale, by0 + bar_h),
@@ -272,7 +360,7 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
             LOG("[menu] fitted: \"%s\" (%.0f%%)%s\n", t.c_str(), ls * 100, lw * ls > lroom + 0.5f ? " - STILL OVERLAPS" : "");
     }
     dl->PushClipRect(p, ImVec2(p.x + split - pad * 0.5f - badge_w, p.y + h), true);
-    dl->AddText(font, fs * ls, ImVec2(p.x + pad, p.y + (h - fs * ls) * 0.5f), label_col, t.c_str());
+    dl->AddText(font, fs * ls, ImVec2(p.x + pad * (g_theme->game ? 1.1f : 1), p.y + (h - fs * ls) * 0.5f), label_col, t.c_str());
     dl->PopClipRect();
     ImVec4 box_col = ui_lerp_col(kBoxV, kBoxHotV, lit_t);
     if (tog >= 0) {  // Animated gliding segmented switch: pill slides smoothly between On and Off
@@ -280,12 +368,12 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         const char *names[2] = {tr("On"), tr("Off")};
         if (g_row_seg[0]) names[0] = tr(g_row_seg[0]), names[1] = tr(g_row_seg[1]);
         g_row_seg[0] = g_row_seg[1] = NULL;
-        dl->AddRectFilled(b0, b1, theme_u32(kSidebarV), r);
+        dl->AddRectFilled(b0, b1, theme_u32(g_theme->game ? kBoxV : kSidebarV), r);
         dl->AddRect(b0, b1, theme_u32(kRimV), r, 0, fmaxf(1.0f, g_scale));
         float slide = ui_anim_float(row_id ^ 0x202u, tog == 1 ? 0.0f : 1.0f, 20.0f, tog == 1 ? 0.0f : 1.0f);
         float px0 = b0.x + slide * hw, px1 = px0 + hw;
         dl->AddRectFilled(ImVec2(px0 + 2 * g_scale, b0.y + 2 * g_scale), ImVec2(px1 - 2 * g_scale, b1.y - 2 * g_scale),
-                          theme_u32(off ? kSurfaceV : box_col), r - 1 * g_scale);
+                          theme_u32(off ? kSurfaceV : g_theme->game ? kSurfaceHoverV : box_col), fmaxf(0, r - 1 * g_scale));
         if (!off) {
             float uw = hw * 0.52f, ly = b1.y - fmaxf(3, 4.5f * g_scale);
             float lx0 = (px0 + px1 - uw) * 0.5f;
@@ -361,7 +449,7 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         }
         dl->PopClipRect();
     }
-    if (foc) {  // Pulsing Switch-style Mario Red focus outline around the control
+    if (foc && !g_theme->game) {  // Pulsing Switch-style Mario Red focus outline around the control
         float pulse = ui_focus_pulse();
         float th = fmaxf(1.5f, 2.0f * g_scale);
         ImVec2 f0 = has_box ? ImVec2(b0.x - 1, b0.y - 1) : ImVec2(p.x - 1, p.y - 1);
@@ -410,7 +498,7 @@ static int dropdown_list(const char *label, int cur, const char *const *names, i
     ImGui::SetNextWindowPos(above ? ImVec2(bx, fmaxf(8 * g_scale, r0.y - list_h - gap)) : ImVec2(bx, r1.y + gap));
     ImGui::SetNextWindowSize(ImVec2(bw, list_h));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, theme_u32(kBoxV));
-    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 40));
+    ImGui::PushStyleColor(ImGuiCol_Border, g_theme->game ? theme_u32(kLineV) : IM_COL32(255, 255, 255, 40));
     ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(0, 0, 0, 0));  // (the choices' boxes are drawn below, rounded)
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));
@@ -471,7 +559,7 @@ bool opt_choice(const char *label, int *v, const char *const *names, int n, int 
         *v = 1 - cur;
         return true;
     }
-    bool dd = n >= 2;  // (two only when it isn't a switch: above)
+    bool dd = n >= 2 && !g_only;  // (two only when it isn't a switch: above; the game's page steps, A the next one)
     g_row_chevron = dd;
     int step = row(label, names[cur], cur != def, desc, false, !dd);
     if (dd) {
@@ -510,7 +598,7 @@ bool opt_choice_avail(const char *label, int *v, const char *const *names, int n
         *v = 1 - cur;
         return true;
     }
-    bool dd = n >= 2;  // (two only when it isn't a switch: above)
+    bool dd = n >= 2 && !g_only;  // (two only when it isn't a switch: above; not on the game's page)
     g_row_chevron = dd;
     int step = row(label, names[cur], cur != def, d.c_str(), false, !dd);
     if (dd) {
@@ -650,6 +738,12 @@ void opt_end(void) {
     }
     g_last_row_focused = false;
     ImGui::PopStyleVar();
+    if (g_only) {  // (the native page: the description is the page's to show)
+        if (!g_desc_hover.empty()) g_desc_shown = g_desc_hover;
+        else if (!g_desc_focus.empty()) g_desc_shown = g_desc_focus;
+        ImGui::PopID();
+        return;
+    }
     if (const char *t = getenv("ODYSSEY_OPT_SCROLL")) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(t));  // (test)
     ImGui::EndChild();
     // the description: the hovered row (mouse) wins, else the selected one (controller), else the last shown on this

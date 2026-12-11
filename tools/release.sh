@@ -170,6 +170,14 @@ else
 say "3b-3c/7  skipped: no change to the shader translator, the seed or the shader lists since the last release (FULL=1 runs them)"
 fi
 
+# Discord activity: a stand-in for the Discord app's pipe answers the handshake with a plain and a long profile (up to
+# 1.3.4 a long one - an avatar decoration, a nameplate - failed without a word). Seconds; skipped while Discord runs.
+if [ -n "${GATE_141:-}" ] && [ -n "${GATE_SAVES:-}" ] && ! tasklist //FI "IMAGENAME eq Discord.exe" | grep -qi "discord.exe"; then
+    say "3e/7  Discord activity (tools/test_discord.py)"
+    python tools/test_discord.py --exe "$WORK/win/Super Odyssey PC Recomp/SuperOdysseyRecomp.exe" --data-root "$GATE_141" \
+        --save "$GATE_SAVES/cap" --sizes 380,9000 || { echo "Discord activity test failed - not releasing"; exit 1; }
+fi
+
 # Shaders that fail (1.0.3 shipped 20 its own logs showed), every kingdom's picture against the last release's, a 90 s
 # ride on 8 threads (#177's stutter), Continue on a set of saves, the AMD dust (#103). Test copies only: GATE_* in
 # tools/release.local.sh. The results become the next release's baseline after publishing (step 6). FULL=1 only.
@@ -215,7 +223,10 @@ echo ok
 
 say "6/7  publishing v$VERSION"
 git push -q origin "$SHA:refs/heads/main"
-gh release create "v$VERSION" "$ZIP" "$APP" --repo "$REPO" --target "$SHA" \
+# The ARM Linux AppImage (#158) goes with it when GitHub built one: untested by us (no ARM Linux device), so it is
+# only attached, not checked - its name says aarch64, docs/linux.md says it is untested.
+ARM_APP=$(ls "$WORK"/linux-arm64-appimage/*-"$VERSION"-linux-aarch64.AppImage 2>/dev/null || true)
+gh release create "v$VERSION" "$ZIP" "$APP" ${ARM_APP:+"$ARM_APP"} --repo "$REPO" --target "$SHA" \
     --title "$VERSION" --notes-file "$NOTES"
 # The published binaries kept (release-binaries/<version>/, git-ignored; KEEP_BINARIES in release.local.sh for another
 # place): a crash report's "SuperOdysseyRecomp+offset" lines are named from exactly that release's file

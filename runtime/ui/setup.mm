@@ -362,6 +362,71 @@ static bool files_from_package(const std::string &root, const std::string &pkg, 
     return true;
 }
 
+// ------------------------------------------------------------------ the Action Guide alone (#157, the menu's System tab)
+static std::atomic<int> g_man_state;  // setup_manual_status's
+static char g_man_why[400];
+static std::string g_man_pkg, g_man_keys;
+
+static void *manual_job(void *) {
+    char why[400] = "";
+    std::string pkg = g_man_pkg, keys = g_man_keys.empty() ? find_keys(g_man_pkg) : g_man_keys;
+    std::string dir = std::string(rt_data_root()) + "/extracted/manual";
+    bool ok = false;
+    if (keys.empty()) snprintf(why, sizeof why, "%s", tr("No prod.keys found next to that game file: choose them too."));
+    else {
+        // The guide is in the base game's package; some come with the update instead: either file works.
+        NxPkg *p = nxpkg_open(pkg.c_str(), keys.c_str(), why, sizeof why);
+        if (!p || !nxpkg_has_manual(p)) {
+            char why2[400] = "";
+            if (NxPkg *u = nxpkg_open_update(pkg.c_str(), keys.c_str(), why2, sizeof why2)) {
+                if (nxpkg_has_manual(u)) nxpkg_close(p), p = u;
+                else nxpkg_close(u);
+            }
+        }
+        if (p && nxpkg_has_manual(p)) {
+            mkdir((std::string(rt_data_root()) + "/extracted").c_str(), 0755);
+            ok = nxpkg_extract_manual(p, dir.c_str(), why, sizeof why);
+        } else if (p) snprintf(why, sizeof why, "%s", tr("That game file has no Action Guide in it. Some copies leave it out: "
+                                                         "try another copy of the game, or the update's file."));
+        nxpkg_close(p);
+    }
+    LOG("[setup] Action Guide from %s: %s\n", pkg.c_str(), ok ? "added" : why);
+    snprintf(g_man_why, sizeof g_man_why, "%s", ok ? "" : why);
+    g_man_state = ok ? 2 : -1;
+    return NULL;
+}
+
+extern "C" bool setup_manual_add(const char *package, const char *keys) {
+    int s = g_man_state.load();
+    if (s == 1 || !package || !*package) return false;
+    g_man_pkg = package, g_man_keys = keys ? keys : "";
+    g_man_state = 1;
+    pthread_t t;
+    if (pthread_create(&t, NULL, manual_job, NULL) != 0) { g_man_state = -1; return false; }
+    pthread_detach(t);
+    return true;
+}
+
+extern "C" int setup_manual_status(char *why, size_t why_size) {
+    int s = g_man_state.load();
+    if (why && why_size) snprintf(why, why_size, "%s", s == -1 ? g_man_why : "");
+    return s;
+}
+
+extern "C" bool setup_manual_installed(void) {
+    std::string m = std::string(rt_data_root()) + "/extracted/manual/";
+    for (const char *f : {"html-document/ActionGuide.htdocs/index.html", "ActionGuide.htdocs/index.html",
+                          "html-document/index.html", "index.html"})
+        if (file_exists(m + f)) return true;
+    return false;
+}
+
+extern "C" const char *setup_manual_find_keys(const char *package) {
+    static std::string k;
+    k = package && *package ? find_keys(package) : "";
+    return k.c_str();
+}
+
 // The game files from an extracted folder (exefs + romfs), as before.
 static bool files_from_folder(const std::string &root, const std::string &src) {
     set_step("Looking for the game files...");
