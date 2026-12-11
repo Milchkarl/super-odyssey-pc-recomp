@@ -37,8 +37,9 @@ const Theme k_theme_game = {
 };
 const Theme *g_theme = &k_theme_game;
 
-static const char *const *g_only;  // (opt_native: the native page's rows)
-void opt_native(const char *const *only) { g_only = only; }
+static bool g_only;  // (opt_native: the game's page)
+void opt_native(bool on) { g_only = on; }
+bool opt_native_on(void) { return g_only; }
 void opt_native_section(const char *title) {  // (a grey bar across the column, the title in white - as the game's)
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x, fs = ImGui::GetFontSize(), h = fs * 1.35f;
@@ -84,11 +85,7 @@ static bool g_next_restart;
 void opt_next_restart(void) { g_next_restart = true; }
 static char g_filter[96];
 void opt_set_filter(const char *query) { snprintf(g_filter, sizeof g_filter, "%s", query ? query : ""); }
-static bool in_only(const char *label) {
-    for (const char *const *p = g_only; p && *p; p++) if (!strcmp(*p, label)) return true;
-    return false;
-}
-bool opt_filter_active(void) { return g_filter[0] != 0 || g_only; }
+bool opt_filter_active(void) { return g_filter[0] != 0; }
 static bool contains_ci(const char *hay, const char *needle) {
     if (!needle || !*needle) return true;
     if (!hay || !*hay) return false;
@@ -102,6 +99,8 @@ static bool contains_ci(const char *hay, const char *needle) {
 }
 static int g_indent;
 static bool g_focus_req, g_take_first;  // (opt_focus_first: requested / this page's first row takes it)
+static bool g_take_next;  // (opt_focus_next)
+void opt_focus_next(void) { g_take_next = true; }
 void opt_focus_first(bool on) { g_focus_req = on; }
 static bool g_held;  // the last row's left / right has been held a while (steppers go faster)
 void opt_indent(int step) { g_indent = g_indent + step < 0 ? 0 : g_indent + step; }
@@ -152,7 +151,8 @@ void opt_begin(const char *id, float scale) {
 }
 
 void opt_section(const char *title) {
-    if (g_filter[0] || g_only) return;  // hide section headers during active search filtering (and on the native page)
+    if (g_filter[0]) return;  // hide section headers during active search filtering
+    if (g_only) { opt_native_section(title); return; }  // (the game's page: its grey bar)
     std::string n = tr(title);  // (as written, centred between two hairlines)
     if (ImGui::GetCursorPosY() > ImGui::GetStyle().WindowPadding.y + 1) ImGui::Dummy(ImVec2(0, 10 * g_scale));
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -170,12 +170,12 @@ void opt_section(const char *title) {
 // Look (theme.h): a flat dark row, the label as written; selected / hovered: lighter, with a red bar on its left.
 static int row(const char *label_en, const std::string &value_en, bool changed, const char *desc_en, bool upper = false,
                bool arrows = false, bool repeat = false) {
-    // Active search filter (or the native page's list): skip non-matching rows cleanly while consuming single-row flags.
-    if (g_filter[0] || g_only) {
+    // Active search filter: skip non-matching rows cleanly while consuming single-row flags.
+    if (g_filter[0]) {
         const char *l_tr = tr(label_en);
         const char *d_tr = desc_en ? tr(desc_en) : "";
-        if (g_only ? !in_only(label_en) : !contains_ci(label_en, g_filter) && !contains_ci(l_tr, g_filter) &&
-                                           !contains_ci(desc_en, g_filter) && !contains_ci(d_tr, g_filter)) {
+        if (!contains_ci(label_en, g_filter) && !contains_ci(l_tr, g_filter) &&
+            !contains_ci(desc_en, g_filter) && !contains_ci(d_tr, g_filter)) {
             g_next_disabled = false;
             g_next_restart = false;
             g_row_toggle = -1;
@@ -218,11 +218,11 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGuiID row_id = ImGui::GetItemID();
     ImGui::PopStyleColor();
-    if (g_take_first) {  // (opt_focus_first)
-        g_take_first = false;
+    if (g_take_first || g_take_next) {  // (opt_focus_first / opt_focus_next)
         ImGui::SetFocusID(row_id, ImGui::GetCurrentWindow());
         ImGui::SetNavCursorVisible(true);
-        ImGui::SetScrollY(0);  // (the page's top: its first section's heading stays in view)
+        if (g_take_first) ImGui::SetScrollY(0);  // (the page's top: its first section's heading stays in view)
+        g_take_first = g_take_next = false;
     }
     bool off = g_next_disabled;  // (greyed out: still selectable, so its description shows, but it can't change)
     g_next_disabled = false;
@@ -289,22 +289,21 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         dl->PushClipRect(p, ImVec2(has_box ? vx0 - fs * 0.3f : p.x + w, p.y + h), true);
         dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + fs * 0.3f, p.y + (h - fs) * 0.5f), ink, label);
         dl->PopClipRect();
+        bool steps = tog >= 0 || arrows || sl >= 0;  // (a value to step; an action's value - "Check now" - has no arrows)
         if (has_box) {
             ImU32 arrow = off ? theme_u32(kTextOffV, 0.4f) : theme_u32(kTextV, foc ? 0.95f : 0.18f);
             float th = fmaxf(1.5f, fs * 0.11f);
             ImVec2 l[3] = {{vx0 + aw, cy - aw}, {vx0, cy}, {vx0 + aw, cy + aw}}, r[3] = {{vx1 - aw, cy - aw}, {vx1, cy}, {vx1 - aw, cy + aw}};
-            dl->AddPolyline(l, 3, arrow, 0, th);
-            dl->AddPolyline(r, 3, arrow, 0, th);
+            if (steps) dl->AddPolyline(l, 3, arrow, 0, th), dl->AddPolyline(r, 3, arrow, 0, th);
             float room = vx1 - vx0 - 2 * aw - fs, vw = ImGui::CalcTextSize(value.c_str()).x, vs = vw > room && vw > 0 ? fmaxf(0.6f, room / vw) : 1;
             dl->PushClipRect(ImVec2(vx0 + aw, p.y), ImVec2(vx1 - aw, p.y + h), true);
             dl->AddText(ImGui::GetFont(), fs * vs, ImVec2((vx0 + vx1 - vw * vs) * 0.5f, p.y + (h - fs * vs) * 0.5f), ink, value.c_str());
             dl->PopClipRect();
-            if (clicked && !off && !blocked && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {  // (a click on an arrow)
+            if (steps && clicked && !off && !blocked && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {  // (a click on an arrow)
                 float mx = ImGui::GetIO().MousePos.x;
                 if (mx >= vx0 - fs * 0.3f && mx < vx0 + (vx1 - vx0) * 0.35f) step = -1;
                 else if (mx > vx1 - (vx1 - vx0) * 0.35f) step = 1;
             }
-            if (step == 2) step = 1;  // (A on a value: the next one, as the game's pages - no lists open here)
         }
         (void)tog, (void)sl, (void)chev, (void)restart_badge, (void)tag;
         ImGui::PopID();
@@ -560,7 +559,7 @@ bool opt_choice(const char *label, int *v, const char *const *names, int n, int 
         *v = 1 - cur;
         return true;
     }
-    bool dd = n >= 2;  // (two only when it isn't a switch: above)
+    bool dd = n >= 2 && !g_only;  // (two only when it isn't a switch: above; the game's page steps, A the next one)
     g_row_chevron = dd;
     int step = row(label, names[cur], cur != def, desc, false, !dd);
     if (dd) {
@@ -599,7 +598,7 @@ bool opt_choice_avail(const char *label, int *v, const char *const *names, int n
         *v = 1 - cur;
         return true;
     }
-    bool dd = n >= 2;  // (two only when it isn't a switch: above)
+    bool dd = n >= 2 && !g_only;  // (two only when it isn't a switch: above; not on the game's page)
     g_row_chevron = dd;
     int step = row(label, names[cur], cur != def, d.c_str(), false, !dd);
     if (dd) {

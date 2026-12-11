@@ -283,6 +283,7 @@ extern "C" void menu_test_open(void) {
 // Opened from the game's own Options (#130): first a page as the game's own (native_page), with the game's sounds
 // until the menu closes; F1 or its All settings row there opens the whole menu. (The menu has the game's look always.)
 static std::atomic<bool> g_game_look{false}, g_native_page{false};
+static std::atomic<int> g_native_cat{-1};  // (native_page: the category open, -1 the list)
 
 enum { SOUND_CURSOR = 1, SOUND_DECIDE = 2, SOUND_CANCEL = 4 };
 extern "C" void odyssey_options_sound(int which);  // hle/odyssey_options.c
@@ -477,6 +478,8 @@ bool menu_handle_event(const SDL_Event *e) {
                                                    !g_open.load()))) {
             if (typing || g_quit_prompt.load()) return true;
             if (g_open.load() && g_native_page.load() && e->key.scancode != SDL_SCANCODE_ESCAPE) {  // (the game's page: all)
+                extern int g_tab_request_ext;
+                if (int c = g_native_cat.load(); c >= 0) g_tab_request_ext = c == 4 ? 8 : c == 5 ? 2 : c == 6 ? 9 : c == 1 ? 3 : c == 2 ? 4 : c == 3 ? 1 : 0;
                 g_native_page = false;
                 menu_tabs_focus(false);
             } else set_open(!g_open.load());
@@ -3887,30 +3890,30 @@ static void game_look_sounds(void) {
     odyssey_options_sound(which);
 }
 
-// Opened from the game's Options (#130): one page as the game's own Controls page - its title and hairline, a column
-// of rows in the game's font under grey section bars, the selected row's description under them, the white footer.
-// The rows are the menu's own (opt_native: the same settings, applied and saved the same way); the rest of the
-// settings are in the whole menu - its All settings row or F1.
-static const char *const k_native_rows[] = {
-    "Display mode", "Display resolution", "Refresh rate", "VSync", "Aspect ratio", "Field of view", "Console mode", "HDR",
-    "Internal resolution", "Upscale method", "Anti-aliasing", "Anisotropic filtering", "Texture detail", "Shadow quality",
-    "Shadow distance", "Ambient occlusion", "Draw distance", "Bloom quality", "Motion blur",
-    "Frame rate", "Show FPS",
-    "Volume", "Audio output", "Movie audio", "Mute in background",
-    "Motion controls", "Vibration", "Mouse camera", "Mouse horizontal speed", "Mouse vertical speed",
-    "Invert mouse up / down", "Invert stick horizontal", "Invert stick vertical",
-    "All settings", NULL};
+// Opened from the game's Options (#130), drawn as the game's own pages: first its list of categories - the menu's tabs,
+// in the same order - as the Options list; each opens a page as the game's Controls page with every setting of that
+// tab: its title and hairline, the rows in the game's font under grey section bars, the selected row's description
+// under them, the white footer. The rows are the menu's own (opt_native: the same code, applied and saved the same
+// way). B goes back a page; F1 opens the whole menu (on that tab).
+static const struct NativeCat { const char *name; int tab; void (*page)(float); } k_native_cats[] = {
+    {"Display", 0, [](float) { tab_display(); }}, {"Graphics", 3, [](float) { tab_graphics(); }},
+    {"Performance", 4, [](float) { tab_performance(); }}, {"Audio", 1, [](float) { tab_audio(); }},
+    {"Controls", 8, [](float) { tab_about(); }}, {"Mods & Online", 2, tab_mods}, {"System", 9, tab_system}};
 static void native_page(float scale) {
     ImGuiIO &io = ImGui::GetIO();
     ImGuiContext *g = ImGui::GetCurrentContext();
     float W = io.DisplaySize.x, H = io.DisplaySize.y, u = H / 720.0f;
-    static int last_frame = -10;
-    bool first = ImGui::GetFrameCount() - last_frame > 1;
+    static int last_frame = -10, shown = -2, came_from = -1;
+    bool opened = ImGui::GetFrameCount() - last_frame > 1;
     last_frame = ImGui::GetFrameCount();
+    if (opened) g_native_cat = -1, shown = -2, came_from = -1;
+    int cat = g_native_cat.load();
+    bool first = cat != shown;  // (this page's first frame: the cursor on its first row, or back on its category)
+    shown = cat;
     ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, theme_u32(kPanelV));  // (the Options list under it hidden)
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
     ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
-    if (first) ImGui::SetNextWindowFocus();
+    if (opened) ImGui::SetNextWindowFocus();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
@@ -3922,7 +3925,7 @@ static void native_page(float scale) {
     float base = ImGui::GetFontSize();
     ImDrawList *dl = ImGui::GetWindowDrawList();
     // the title, its hairline and the game's gear
-    dl->AddText(big, 40 * u, ImVec2(60 * u, 22 * u), kText, tr("PC Settings"));
+    dl->AddText(big, 40 * u, ImVec2(60 * u, 22 * u), kText, cat < 0 ? tr("PC Settings") : tr(k_native_cats[cat].name));
     dl->AddLine(ImVec2(0, 86 * u), ImVec2(W, 86 * u), theme_u32(kLineV), fmaxf(1, u));
     {
         ImVec2 c(W - 80 * u, 54 * u);
@@ -3933,31 +3936,35 @@ static void native_page(float scale) {
         }
         dl->AddCircle(c, 11 * u, col, 0, 4 * u);
     }
-    // the rows: a column in the middle, as wide as the game's (narrower on a narrow window)
+    // the rows: a column in the middle, as wide as the game's (narrower on a narrow window); the list of categories
+    // narrower and to the right, as the game's Options list
     float foot = 58 * u, desc_h = 68 * u, lw = fminf(820 * u, W - 140 * u), lx = (W - lw) * 0.5f, ly = 100 * u, margin = 50 * u;
+    if (cat < 0) lw = fminf(420 * u, W - 140 * u), lx = W * 0.62f - lw * 0.3f, lx = fminf(lx, W - lw - 40 * u), ly = 120 * u;
     ImGui::SetCursorScreenPos(ImVec2(lx - margin, ly));
-    ImGui::BeginChild("##nlist", ImVec2(lw + margin, H - foot - desc_h - ly), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
+    ImGui::BeginChild(cat < 0 ? "##nlist" : "##npage", ImVec2(lw + margin, H - foot - desc_h - ly), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NavFlattened);
+    if (first) ImGui::SetScrollY(0);
     ImGui::SetWindowFontScale(27 * u / base);
     ImGui::Indent(margin);
-    opt_native(k_native_rows);
-    if (first) opt_focus_first(true);
-    static const struct { const char *name; void (*page)(void); } groups[] = {
-        {"Display", tab_display}, {"Graphics", tab_graphics}, {"Performance", tab_performance}, {"Audio", tab_audio},
-        {"Controls", tab_about}};
-    for (const auto &gr : groups) {
-        opt_native_section(gr.name);
-        gr.page();
+    opt_native(true);
+    int pick = -1;
+    if (cat < 0) {
+        opt_begin("##native_list", ImGui::GetFontSize() / 34);
+        for (int i = 0; i < (int)(sizeof k_native_cats / sizeof *k_native_cats); i++) {
+            if (first && i == (came_from >= 0 ? came_from : 0)) opt_focus_next();
+            if (opt_action(k_native_cats[i].name, "", "")) pick = i;
+        }
+        opt_end();
+    } else {
+        if (first) opt_focus_first(true);
+        k_native_cats[cat].page(ImGui::GetFontSize() / 34);
     }
-    opt_native_section("More");
-    opt_begin("##native_more", ImGui::GetFontSize() / 34);
-    bool all = opt_button("All settings", "Every setting, in the whole menu. F1 opens it too.");
-    opt_end();
-    opt_native(NULL);
+    opt_native(false);
     ImGui::Dummy(ImVec2(0, 10 * u));
     ImGui::EndChild();
     // the selected row's description (its first paragraph) - or the settings waiting for a restart
     {
-        std::string d = opt_native_desc();
+        std::string d = cat < 0 ? std::string() : opt_native_desc();
         size_t cut = d.find("\n\n");
         if (cut != std::string::npos) d.resize(cut);
         char pend_summary[256] = "";
@@ -3966,8 +3973,8 @@ static void native_page(float scale) {
         if (pend > 0)
             snprintf(msg, sizeof msg, pend == 1 ? tr_fmt("%d setting needs a restart to apply (%s)")
                                                 : tr_fmt("%d settings need a restart to apply (%s)"), pend, pend_summary);
-        float y = H - foot - desc_h + 6 * u;
-        dl->AddText(font, 19 * u, ImVec2(lx, y), pend > 0 ? theme_u32(kWarnV) : kTextDim, pend > 0 ? msg : d.c_str(), NULL, lw);
+        float y = H - foot - desc_h + 6 * u, dw = fminf(820 * u, W - 140 * u);
+        dl->AddText(font, 19 * u, ImVec2((W - dw) * 0.5f, y), pend > 0 ? theme_u32(kWarnV) : kTextDim, pend > 0 ? msg : d.c_str(), NULL, dw);
     }
     // the footer: white under a gold line, its hints on the right
     dl->AddRectFilled(ImVec2(0, H - foot), ImVec2(W, H), theme_u32(g_theme->footer));
@@ -3980,15 +3987,21 @@ static void native_page(float scale) {
         float hh = ImGui::GetFontSize() * 0.8f + 10 * scale;
         ImVec2 at(W - 40 * u - last_w, H - foot + (foot - hh) * 0.5f + 1 * u);
         float x0 = at.x;
-        if (pad) key_cap(dl, at, fam == 2 ? "Cross" : "A", "Change", scale), key_cap(dl, at, fam == 2 ? "Circle" : "B", "Back", scale);
-        else key_cap(dl, at, "Left / Right", "Change", scale), key_cap(dl, at, "F1", "All settings", scale), key_cap(dl, at, "Esc", "Back", scale);
+        const char *act = cat < 0 ? "Select" : "Change";
+        if (pad) key_cap(dl, at, fam == 2 ? "Cross" : "A", act, scale), key_cap(dl, at, fam == 2 ? "Circle" : "B", "Back", scale);
+        else key_cap(dl, at, cat < 0 ? "Enter" : "Left / Right", act, scale), key_cap(dl, at, "F1", "All settings", scale),
+             key_cap(dl, at, "Esc", "Back", scale);
         last_w = at.x - x0 - 26 * scale;
         ImGui::SetWindowFontScale(1);
     }
-    if (all) g_native_page = false, menu_tabs_focus(false);  // (the whole menu, from the next frame)
-    else if (!first && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
-             (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
-        set_open(false);
+    quit_dialog(scale);
+    ptbr_dialog(scale);
+    if (pick >= 0) g_native_cat = pick;  // (its page from the next frame)
+    else if (!opened && !first && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && !ui_text_busy() && !g_quit_prompt.load() &&
+             (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+        if (cat < 0) set_open(false);
+        else came_from = cat, g_native_cat = -1, odyssey_options_sound(SOUND_CANCEL);  // (back to the list, on that category)
+    }
     game_look_sounds();
     ImGui::PopFont();
     ImGui::End();
