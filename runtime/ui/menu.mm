@@ -565,6 +565,8 @@ bool menu_handle_event(const SDL_Event *e) {
 }
 
 void menu_request_window_apply(void) { g_want_window_apply.store(true); }
+static std::atomic<bool> g_want_open{false};
+void menu_request_open(void) { g_want_open.store(true); }
 
 // The window's display's own modes (event thread; the Display tab lists them): sizes (largest first) and refresh rates
 struct ModeSize { int w, h; };
@@ -645,6 +647,7 @@ extern "C" void menu_sync_configure_window(void *win) {
 void menu_apply_window_requests(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     sync_window_inputs_and_displays(w);
+    if (g_want_open.exchange(false) && !g_open.load() && !g_setup.load() && !g_quit_prompt.load()) set_open(true);
     static bool first = true;
     bool apply = g_want_window_apply.exchange(false) ||
                  (first && !getenv("ODYSSEY_WINDOW") && !getenv("ODYSSEY_HIDDEN"));

@@ -24,6 +24,8 @@ bool menu_stats_visible(void);
 void menu_apply_window_requests(void *sdl_window);
 // Any thread: apply g_settings' window mode at the next menu_apply_window_requests (the setup's end: fullscreen).
 void menu_request_window_apply(void);
+// Any thread: open the menu at the next menu_apply_window_requests (the game's Options, hle/odyssey_options.c).
+void menu_request_open(void);
 
 #if defined(__APPLE__) && defined(__OBJC__)
 // Render thread: draw the overlay into the drawable after the game image (no-op while closed).
