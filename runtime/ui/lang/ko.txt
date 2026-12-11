@@ -752,3 +752,4 @@ SMOO-Plus ||| SMOO-Plus
 Gives the game a network connection and runs SMOO-Plus's code (the copy the app downloads, or one in mods/), for online co-op. ||| 게임에 네트워크 연결을 주고 SMOO-Plus의 코드(이 앱이 내려받는 복사본 또는 mods/의 것)를 실행해 온라인 협동을 할 수 있게 합니다.
 It needs game 1.0.0, and these game files are another version, so it can't run. ||| 게임 1.0.0이 필요하지만 이 게임 파일은 다른 버전이라 실행할 수 없습니다.
 The game can't run this copy; the log says why. ||| 게임이 이 복사본을 실행할 수 없습니다. 로그에 이유가 있습니다.
+PC Settings	PC 설정

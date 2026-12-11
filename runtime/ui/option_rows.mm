@@ -18,6 +18,51 @@
 #include "ui_anim.h"
 extern "C" void menu_rec(const char *fmt, ...);  // (menu.mm: the menu recorder)
 
+// The two looks (theme.h)
+const Theme k_theme_own = {
+    .game = false, .round = 1,
+    .panel = THEME_RGB(11, 12, 16, 1.0f), .sidebar = THEME_RGB(20, 22, 29, 1.0f),
+    .surface = THEME_RGB(28, 30, 39, 1.0f), .surface_hover = THEME_RGB(40, 44, 56, 1.0f),
+    .box = THEME_RGB(37, 40, 52, 1.0f), .box_hot = THEME_RGB(52, 56, 72, 1.0f),
+    .accent = THEME_RGB(228, 0, 25, 1.0f), .accent_hot = THEME_RGB(255, 31, 56, 1.0f),
+    .accent_deep = THEME_RGB(168, 0, 18, 1.0f), .accent_rest = THEME_RGB(185, 24, 42, 0.85f),
+    .accent_tint = THEME_RGB(228, 0, 25, 0.16f), .accent_soft = THEME_RGB(255, 226, 138, 1.0f),
+    .gold = THEME_RGB(228, 0, 25, 1.0f), .coin = THEME_RGB(245, 197, 66, 1.0f),
+    .restart_bg = THEME_RGB(224, 154, 43, 0.16f),
+    .text = THEME_RGB(246, 247, 250, 1.0f), .text_dim = THEME_RGB(168, 173, 186, 1.0f), .text_off = THEME_RGB(98, 102, 114, 1.0f),
+    .line = THEME_RGB(255, 255, 255, 0.10f), .rim = THEME_RGB(255, 255, 255, 0.09f),
+    .warn = THEME_RGB(235, 168, 52, 1.0f),
+    .footer = THEME_RGB(11, 12, 16, 1.0f), .footer_ink = THEME_RGB(168, 173, 186, 1.0f),
+    .glass = THEME_RGB(255, 255, 255, 1.0f),
+};
+const Theme k_theme_game = {
+    .game = true, .round = 0,
+    .panel = THEME_RGB(216, 215, 211, 1.0f), .sidebar = THEME_RGB(228, 227, 224, 1.0f),
+    .surface = THEME_RGB(216, 215, 211, 1.0f), .surface_hover = THEME_RGB(255, 255, 255, 1.0f),
+    .box = THEME_RGB(204, 203, 198, 1.0f), .box_hot = THEME_RGB(236, 235, 231, 1.0f),
+    .accent = THEME_RGB(230, 0, 18, 1.0f), .accent_hot = THEME_RGB(255, 45, 60, 1.0f),
+    .accent_deep = THEME_RGB(176, 0, 14, 1.0f), .accent_rest = THEME_RGB(200, 20, 36, 0.9f),
+    .accent_tint = THEME_RGB(230, 0, 18, 0.12f), .accent_soft = THEME_RGB(140, 106, 0, 1.0f),
+    .gold = THEME_RGB(230, 0, 18, 1.0f), .coin = THEME_RGB(176, 138, 0, 1.0f),
+    .restart_bg = THEME_RGB(255, 214, 110, 0.55f),
+    .text = THEME_RGB(44, 44, 44, 1.0f), .text_dim = THEME_RGB(92, 91, 88, 1.0f), .text_off = THEME_RGB(158, 157, 152, 1.0f),
+    .line = THEME_RGB(0, 0, 0, 0.20f), .rim = THEME_RGB(0, 0, 0, 0.14f),
+    .warn = THEME_RGB(140, 84, 0, 1.0f),
+    .footer = THEME_RGB(255, 255, 255, 1.0f), .footer_ink = THEME_RGB(184, 151, 0, 1.0f),
+    .glass = THEME_RGB(0, 0, 0, 1.0f),
+};
+const Theme *g_theme = &k_theme_own;
+
+// (the game's look) the selected row's cursor, where the game has its cap: a small red cap in a box `h` high at p
+static void cap_cursor(ImDrawList *dl, ImVec2 c, float h) {
+    ImU32 red = theme_u32(kAccentV), deep = theme_u32(kAccentDeepV);
+    float u = h * 0.5f;
+    dl->PathArcTo(ImVec2(c.x - 0.1f * u, c.y + 0.35f * u), u * 0.8f, 3.14159f, 6.28318f, 20);
+    dl->PathFillConvex(red);
+    dl->AddEllipseFilled(ImVec2(c.x + 0.45f * u, c.y + 0.38f * u), ImVec2(u * 0.75f, u * 0.2f), deep, 0, 20);
+    dl->AddEllipseFilled(ImVec2(c.x - 0.1f * u, c.y + 0.34f * u), ImVec2(u * 0.8f, u * 0.17f), red, 0, 20);
+}
+
 extern "C" float renderer_picture_aspect(void);  // (runtime/nvn/vulkan/device.c)
 static float g_scale = 1;
 static std::string g_desc_hover, g_desc_focus, g_desc_shown;  // this frame's hovered / selected row, and the last shown
@@ -227,16 +272,21 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         g_slider_reset = true;
     }
     bool has_box = tog >= 0 || !value.empty();
-    float r = 6 * g_scale, pad = 18 * g_scale, fs = ImGui::GetFontSize(), gapx = 6 * g_scale;
+    float r = 6 * g_scale * kRound, pad = (g_theme->game ? 46 : 18) * g_scale, fs = ImGui::GetFontSize(), gapx = 6 * g_scale;
     float split = has_box ? floorf(w * 0.54f) : w;  // (the band's width; the box takes the rest)
     bool lit = hov || foc;
     float lit_t = ui_anim_float(row_id ^ 0x101u, lit ? 1.0f : 0.0f, 18.0f, lit ? 1.0f : 0.0f);
     ImVec2 b0(p.x + split + (has_box ? gapx : 0), p.y), b1(p.x + w, p.y + h);  // the value box
     float bw = b1.x - b0.x;
     ImVec4 band_col = ui_lerp_col(kSurfaceV, kSurfaceHoverV, lit_t);
-    dl->AddRectFilled(p, ImVec2(p.x + split, p.y + h), theme_u32(band_col), r);
+    if (g_theme->game) {  // the game's rows: a hairline under each, the selected one a white bar over the whole row
+        if (lit_t > 0.02f) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), theme_u32(kSurfaceHoverV, lit_t));
+        dl->AddLine(ImVec2(p.x, p.y + h + 1), ImVec2(p.x + w, p.y + h + 1), theme_u32(kLineV), fmaxf(1, g_scale));
+        if (foc) cap_cursor(dl, ImVec2(p.x + pad * 0.5f, p.y + h * 0.5f), h * 0.5f);
+    } else
+        dl->AddRectFilled(p, ImVec2(p.x + split, p.y + h), theme_u32(band_col), r);
     // Subtle Mario Red left indicator bar smoothly appearing on hovered/focused rows
-    if (lit_t > 0.02f && !off) {
+    if (lit_t > 0.02f && !off && !g_theme->game) {
         float bar_h = (h - 10 * g_scale) * (0.4f + 0.6f * lit_t);
         float by0 = p.y + (h - bar_h) * 0.5f;
         dl->AddRectFilled(ImVec2(p.x + 2 * g_scale, by0), ImVec2(p.x + 5.5f * g_scale, by0 + bar_h),
@@ -272,7 +322,7 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
             LOG("[menu] fitted: \"%s\" (%.0f%%)%s\n", t.c_str(), ls * 100, lw * ls > lroom + 0.5f ? " - STILL OVERLAPS" : "");
     }
     dl->PushClipRect(p, ImVec2(p.x + split - pad * 0.5f - badge_w, p.y + h), true);
-    dl->AddText(font, fs * ls, ImVec2(p.x + pad, p.y + (h - fs * ls) * 0.5f), label_col, t.c_str());
+    dl->AddText(font, fs * ls, ImVec2(p.x + pad * (g_theme->game ? 1.1f : 1), p.y + (h - fs * ls) * 0.5f), label_col, t.c_str());
     dl->PopClipRect();
     ImVec4 box_col = ui_lerp_col(kBoxV, kBoxHotV, lit_t);
     if (tog >= 0) {  // Animated gliding segmented switch: pill slides smoothly between On and Off
@@ -280,12 +330,12 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         const char *names[2] = {tr("On"), tr("Off")};
         if (g_row_seg[0]) names[0] = tr(g_row_seg[0]), names[1] = tr(g_row_seg[1]);
         g_row_seg[0] = g_row_seg[1] = NULL;
-        dl->AddRectFilled(b0, b1, theme_u32(kSidebarV), r);
+        dl->AddRectFilled(b0, b1, theme_u32(g_theme->game ? kBoxV : kSidebarV), r);
         dl->AddRect(b0, b1, theme_u32(kRimV), r, 0, fmaxf(1.0f, g_scale));
         float slide = ui_anim_float(row_id ^ 0x202u, tog == 1 ? 0.0f : 1.0f, 20.0f, tog == 1 ? 0.0f : 1.0f);
         float px0 = b0.x + slide * hw, px1 = px0 + hw;
         dl->AddRectFilled(ImVec2(px0 + 2 * g_scale, b0.y + 2 * g_scale), ImVec2(px1 - 2 * g_scale, b1.y - 2 * g_scale),
-                          theme_u32(off ? kSurfaceV : box_col), r - 1 * g_scale);
+                          theme_u32(off ? kSurfaceV : g_theme->game ? kSurfaceHoverV : box_col), fmaxf(0, r - 1 * g_scale));
         if (!off) {
             float uw = hw * 0.52f, ly = b1.y - fmaxf(3, 4.5f * g_scale);
             float lx0 = (px0 + px1 - uw) * 0.5f;
@@ -361,7 +411,7 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         }
         dl->PopClipRect();
     }
-    if (foc) {  // Pulsing Switch-style Mario Red focus outline around the control
+    if (foc && !g_theme->game) {  // Pulsing Switch-style Mario Red focus outline around the control
         float pulse = ui_focus_pulse();
         float th = fmaxf(1.5f, 2.0f * g_scale);
         ImVec2 f0 = has_box ? ImVec2(b0.x - 1, b0.y - 1) : ImVec2(p.x - 1, p.y - 1);
@@ -410,7 +460,7 @@ static int dropdown_list(const char *label, int cur, const char *const *names, i
     ImGui::SetNextWindowPos(above ? ImVec2(bx, fmaxf(8 * g_scale, r0.y - list_h - gap)) : ImVec2(bx, r1.y + gap));
     ImGui::SetNextWindowSize(ImVec2(bw, list_h));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, theme_u32(kBoxV));
-    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 40));
+    ImGui::PushStyleColor(ImGuiCol_Border, g_theme->game ? theme_u32(kLineV) : IM_COL32(255, 255, 255, 40));
     ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(0, 0, 0, 0));  // (the choices' boxes are drawn below, rounded)
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));

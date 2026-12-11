@@ -797,3 +797,4 @@ SMOO-Plus ||| SMOO-Plus
 Gives the game a network connection and runs SMOO-Plus's code (the copy the app downloads, or one in mods/), for online co-op. ||| Dá ao jogo uma conexão de rede e roda o código do SMOO-Plus (a cópia que o app baixa, ou uma em mods/), para o coop online.
 It needs game 1.0.0, and these game files are another version, so it can't run. ||| Precisa do jogo 1.0.0, e estes arquivos do jogo são de outra versão, então não roda.
 The game can't run this copy; the log says why. ||| O jogo não consegue rodar esta cópia; o log diz por quê.
+PC Settings	Configurações do PC

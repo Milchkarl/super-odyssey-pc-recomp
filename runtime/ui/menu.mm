@@ -28,6 +28,7 @@ extern "C" const char *dualsense_haptics_status(void); // (hle/dualsense_haptics
 #include "steam_shortcut.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
+#include "../game_font.h"
 #include "theme.h"
 #include "ui_anim.h"
 #include "i18n.h"
@@ -279,10 +280,17 @@ extern "C" void menu_test_open(void) {
     if (getenv("ODYSSEY_MENU_TAB")) { extern int g_tab_request_ext; g_tab_request_ext = atoi(getenv("ODYSSEY_MENU_TAB")); }
 }
 
+// Opened from the game's own Options (#130): the menu in that screen's look (theme.h k_theme_game) with its font and
+// sounds, until it closes. F1 and the other ways open it in its own.
+static std::atomic<bool> g_game_look{false};
+enum { SOUND_CURSOR = 1, SOUND_DECIDE = 2, SOUND_CANCEL = 4 };
+extern "C" void odyssey_options_sound(int which);  // hle/odyssey_options.c
+
 void menu_tabs_focus(bool first_tab);
 static void set_open(bool open) {
     if (open == g_open.load()) return;
     g_open.store(open);
+    if (!open && g_game_look.exchange(false)) odyssey_options_sound(SOUND_CANCEL);
     menu_rec("menu %s", open ? "OPENED" : "CLOSED");
     reset_menu_events();
     input_reset();  // nothing held while the menu had focus leaks into the game
@@ -647,7 +655,7 @@ extern "C" void menu_sync_configure_window(void *win) {
 void menu_apply_window_requests(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     sync_window_inputs_and_displays(w);
-    if (g_want_open.exchange(false) && !g_open.load() && !g_setup.load() && !g_quit_prompt.load()) set_open(true);
+    if (g_want_open.exchange(false) && !g_open.load() && !g_setup.load() && !g_quit_prompt.load()) g_game_look = true, set_open(true);
     static bool first = true;
     bool apply = g_want_window_apply.exchange(false) ||
                  (first && !getenv("ODYSSEY_WINDOW") && !getenv("ODYSSEY_HIDDEN"));
@@ -722,6 +730,7 @@ int g_tab_request_ext = -1;
 
 // The look (theme.h): deep sky blue, white text, pipe green as the accent, gold for changed values; rounded corners as
 // the installer's card; tabs are plain words with a green line under the selected one (tabs_body draws it).
+static void style_colors(ImGuiStyle &s);
 static void style_init(void) {
     ImGuiStyle &s = ImGui::GetStyle();
     ImGui::StyleColorsDark();
@@ -729,6 +738,10 @@ static void style_init(void) {
     s.PopupRounding = 12; s.ScrollbarRounding = 8;
     s.WindowPadding = ImVec2(28, 24); s.FramePadding = ImVec2(16, 9); s.ItemSpacing = ImVec2(14, 12);
     s.WindowBorderSize = 1; s.ScrollbarSize = 12; s.TabBarBorderSize = 0;
+    style_colors(s);
+}
+static ImVec4 glass(float a) { ImVec4 c = g_theme->glass; c.w = a; return c; }
+static void style_colors(ImGuiStyle &s) {  // (again when the look changes: theme.h)
     ImVec4 *c = s.Colors, none(0, 0, 0, 0);
     // (the menu window: nearly opaque charcoal - see-through, the game's own menu showed through behind the rows, its
     // white plates reading as text running into them)
@@ -744,20 +757,82 @@ static void style_init(void) {
     c[ImGuiCol_PlotHistogram] = kAccentV;  // (progress bars)
     c[ImGuiCol_Tab] = c[ImGuiCol_TabSelected] = c[ImGuiCol_TabSelectedOverline] = none;
     c[ImGuiCol_TabDimmed] = c[ImGuiCol_TabDimmedSelected] = c[ImGuiCol_TabDimmedSelectedOverline] = none;
-    c[ImGuiCol_TabHovered] = ImVec4(1, 1, 1, 0.06f);
+    c[ImGuiCol_TabHovered] = glass(0.06f);
     c[ImGuiCol_CheckMark] = c[ImGuiCol_SliderGrabActive] = c[ImGuiCol_ScrollbarGrabActive] = kTextV;
     c[ImGuiCol_NavCursor] = kGoldV;  // (the controller / keyboard cursor: a coin-gold outline)
-    c[ImGuiCol_SliderGrab] = ImVec4(1, 1, 1, 0.75f);
+    c[ImGuiCol_SliderGrab] = glass(0.75f);
     c[ImGuiCol_Separator] = kLineV;
     c[ImGuiCol_TableRowBg] = none;
-    c[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.03f);
+    c[ImGuiCol_TableRowBgAlt] = glass(0.03f);
     c[ImGuiCol_ScrollbarBg] = none;
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(1, 1, 1, 0.14f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1, 1, 1, 0.22f);
+    c[ImGuiCol_ScrollbarGrab] = glass(0.14f);
+    c[ImGuiCol_ScrollbarGrabHovered] = glass(0.22f);
     c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = c[ImGuiCol_WindowBg];
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
 }
 
+// The game's message font for the game's look (game_font.h): the menu's own faces again, with every character the game's
+// font has drawn over theirs - at the same cap height, so rows and boxes keep their fit; what it lacks stays Roboto's.
+static ImFont *g_game_font, *g_game_font_big;
+template <class Merge>
+static void game_font_init(ImGuiIO &io, const char *face, const ImFontConfig &cfg, const ImWchar *more, Merge merge) {
+    uint64_t t0 = SDL_GetTicksNS();
+    GameFont gf;
+    if (!g_menu_font || !g_menu_font_big || !game_font_load(&gf, i18n_lang())) return;
+    // (of the language's own characters only those the game's font lacks: all of them again doubled the atlas)
+    static ImVector<ImWchar> lacks;
+    GameGlyph have;
+    ImFontGlyphRangesBuilder b;
+    for (const ImWchar *r = more; r && r[0]; r += 2)
+        for (unsigned ch = r[0]; ch <= r[1]; ch++)
+            if (!game_font_glyph(&gf, ch, &have)) b.AddChar((ImWchar)ch);
+    lacks.clear();
+    b.BuildRanges(&lacks);
+    g_game_font = io.Fonts->AddFontFromFileTTF(face, 36, &cfg);
+    if (g_game_font && lacks[0]) merge(36, lacks.Data);
+    g_game_font_big = io.Fonts->AddFontFromFileTTF(face, 58, &cfg);
+    if (g_game_font_big && lacks[0]) merge(58, lacks.Data);
+    struct Placed { ImWchar ch; GameGlyph g; int rect; };
+    std::vector<Placed> placed;
+    for (const ImWchar *r : {more ? more : io.Fonts->GetGlyphRangesDefault()})
+        for (; r[0]; r += 2)
+            for (unsigned ch = r[0]; ch <= r[1]; ch++) {
+                Placed p = {(ImWchar)ch, {}, -1};
+                if (!game_font_glyph(&gf, ch, &p.g)) continue;
+                if (p.g.w > 0) p.rect = io.Fonts->AddCustomRectRegular(p.g.w, p.g.h);
+                placed.push_back(p);
+            }
+    GameGlyph cap;
+    int top = 0;  // (the first row of 'H' with ink: its cap height)
+    if (g_game_font && g_game_font_big && io.Fonts->Build() && io.Fonts->TexPixelsAlpha8 && game_font_glyph(&gf, 'H', &cap)) {
+        auto pixel = [&](const GameGlyph &g, int x, int y) {
+            return gf.pixels[((size_t)g.sheet * gf.sheet_h + g.y + y) * gf.sheet_w + g.x + x];
+        };
+        for (bool ink = false; top < gf.baseline && !ink; top += !ink)
+            for (int x = 0; x < cap.w; x++) ink |= pixel(cap, x, top) > 127;
+        for (const Placed &p : placed) {
+            if (p.rect < 0) continue;
+            const ImFontAtlasCustomRect *r = io.Fonts->GetCustomRectByIndex(p.rect);
+            for (int y = 0; y < p.g.h; y++)
+                for (int x = 0; x < p.g.w; x++)
+                    io.Fonts->TexPixelsAlpha8[(r->Y + y) * io.Fonts->TexWidth + r->X + x] = pixel(p.g, x, y);
+        }
+        for (ImFont *f : {g_game_font, g_game_font_big}) {
+            const ImFontGlyph *h = f->FindGlyph('H');
+            float k = top < gf.baseline ? (h->Y1 - h->Y0) / (gf.baseline - top) : f->FontSize / 47, base = h->Y1;
+            for (const Placed &p : placed) {
+                ImVec2 a(0, 0), z(0, 0);
+                if (p.rect >= 0) io.Fonts->CalcCustomRectUV(io.Fonts->GetCustomRectByIndex(p.rect), &a, &z);
+                float x0 = p.g.left * k, y0 = base - gf.baseline * k;
+                f->AddGlyph(NULL, p.ch, x0, y0, x0 + p.g.w * k, y0 + p.g.h * k, a.x, a.y, z.x, z.y, p.g.advance * k);
+            }
+            f->BuildLookupTable();
+        }
+        LOG("[menu] the game's font: %d characters, %d x %d atlas, %.0f ms\n", (int)placed.size(), io.Fonts->TexWidth,
+            io.Fonts->TexHeight, (SDL_GetTicksNS() - t0) / 1e6);
+    } else g_game_font = g_game_font_big = NULL;
+    game_font_free(&gf);
+}
 
 #ifdef __APPLE__
 static void init(id<MTLDevice> dev) {
@@ -816,12 +891,12 @@ static void init(void) {
         }
         if (xfont[0]) LOG("[i18n] menu font for %s: %s\n", i18n_lang(), xfont);
     }
-    auto merge = [&](float px) {
+    auto merge = [&](float px, const ImWchar *only = NULL) {  // (only: just these of them)
         if (!xfont[0]) return;
         ImFontConfig m = cfg;
         m.MergeMode = true;
         m.OversampleH = 1;
-        io.Fonts->AddFontFromFileTTF(xfont, px, &m, xranges.Data);
+        io.Fonts->AddFontFromFileTTF(xfont, px, &m, only ? only : xranges.Data);
     };
     const char *paths[] = {"/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Helvetica.ttc",
                            "C:/Windows/Fonts/segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -847,6 +922,7 @@ static void init(void) {
         g_menu_font_big = io.Fonts->AddFontFromFileTTF(menu_font, 58, &cfg);
         if (g_menu_font_big) merge(58);
     }
+    game_font_init(io, menu_font, cfg, xranges.Data, merge);
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
     if (!g_menu_font || !g_menu_font_big) g_menu_font = g_font, g_menu_font_big = g_font_big;
@@ -963,8 +1039,8 @@ static void memory_bars(float scale) {
             dl->AddRectFilled(b0, ImVec2(b0.x + (b1.x - b0.x) * fminf(bars[i].part / bars[i].total, f), b1.y),
                               IM_COL32(0, 0, 0, 70), 4 * scale);
         ImVec2 ts = ImGui::CalcTextSize(txt), tp((b0.x + b1.x - ts.x) * 0.5f, p.y + (h - fs) * 0.5f);
-        dl->AddText(ImVec2(tp.x + 1.5f * scale, tp.y + 1.5f * scale), IM_COL32(0, 0, 0, 220), txt);  // (readable on any fill)
-        dl->AddText(tp, IM_COL32(255, 255, 255, 255), txt);
+        if (!g_theme->game) dl->AddText(ImVec2(tp.x + 1.5f * scale, tp.y + 1.5f * scale), IM_COL32(0, 0, 0, 220), txt);  // (readable on any fill)
+        dl->AddText(tp, g_theme->game ? kText : IM_COL32(255, 255, 255, 255), txt);
         ImGui::Dummy(ImVec2(w, h));
         ImGui::Dummy(ImVec2(w, 4 * scale));  // (the rows' gap)
     }
@@ -3470,7 +3546,10 @@ static int hint_force(void) {
 }
 static float hint_icon(ImDrawList *dl, ImVec2 at, float h, const char *tok, bool pad, int fam, float scale) {
     ImFont *f = ImGui::GetFont();
-    const ImU32 dark = IM_COL32(22, 22, 26, 255), light = IM_COL32(236, 236, 240, 255), rim = IM_COL32(236, 236, 240, 90);
+    ImU32 dark = IM_COL32(22, 22, 26, 255), light = IM_COL32(236, 236, 240, 255), rim = IM_COL32(236, 236, 240, 90);
+    const bool game = g_theme->game;  // (the game's look: its icons, gold with the letter in white, for any controller)
+    if (game) dark = fam == 0 ? theme_u32(g_theme->footer) : theme_u32(g_theme->footer_ink),
+              light = fam == 0 ? theme_u32(g_theme->footer_ink) : theme_u32(g_theme->footer), rim = 0;
     float r = h * 0.5f, th = fmaxf(1.5f, h * 0.085f);
     ImVec2 c(at.x + r, at.y + r);
     auto letter = [&](const char *t, ImVec2 mid, float size, ImU32 col) {
@@ -3481,7 +3560,7 @@ static float hint_icon(ImDrawList *dl, ImVec2 at, float h, const char *tok, bool
         bool a = !strcmp(tok, "A") || !strcmp(tok, "Cross"), b = !strcmp(tok, "B") || !strcmp(tok, "Circle");
         if (a || b) {  // a face button
             if (fam == 2) {  // PlayStation: the shape, in its colour
-                ImU32 col = a ? IM_COL32(124, 178, 232, 255) : IM_COL32(255, 102, 102, 255);
+                ImU32 col = game ? light : a ? IM_COL32(124, 178, 232, 255) : IM_COL32(255, 102, 102, 255);
                 dl->AddCircleFilled(c, r, dark, 32);
                 dl->AddCircle(c, r - th * 0.3f, rim, 32, fmaxf(1, th * 0.6f));
                 float q = r * 0.42f;
@@ -3492,7 +3571,7 @@ static float hint_icon(ImDrawList *dl, ImVec2 at, float h, const char *tok, bool
                     dl->AddCircle(c, r * 0.5f, col, 24, th);
                 }
             } else if (fam == 1) {  // Xbox: a dark disc, the letter in the button's colour
-                ImU32 col = a ? IM_COL32(120, 200, 80, 255) : IM_COL32(236, 80, 70, 255);
+                ImU32 col = game ? light : a ? IM_COL32(120, 200, 80, 255) : IM_COL32(236, 80, 70, 255);
                 dl->AddCircleFilled(c, r, dark, 32);
                 dl->AddCircle(c, r - th * 0.3f, col, 32, fmaxf(1, th * 0.6f));
                 letter(a ? "A" : "B", c, h * 0.68f, col);
@@ -3580,10 +3659,11 @@ static void key_cap(ImDrawList *dl, ImVec2 &at, const char *key, const char *wha
         t = sep ? sep + 3 : NULL;
     }
     ImVec2 ws = f->CalcTextSizeA(fs, FLT_MAX, 0, tr(what));
-    dl->AddText(f, fs, ImVec2(at.x + 8 * scale, at.y + (h - fs) * 0.5f), kTextDim, tr(what));
+    dl->AddText(f, fs, ImVec2(at.x + 8 * scale, at.y + (h - fs) * 0.5f), g_theme->game ? theme_u32(g_theme->footer_ink) : kTextDim, tr(what));
     at.x += 8 * scale + ws.x + 26 * scale;
 }
 // mode: 0 the menu in game, 1 the start page's settings, 2 the start page's home (Play / Settings / Exit)
+static float g_hint_start, *g_hint_width;
 void menu_hint_bar(float scale, int mode);
 static void hint_bar(float scale, bool in_game) { menu_hint_bar(scale, in_game ? 0 : 1); }
 void menu_hint_bar(float scale, int mode) {
@@ -3592,7 +3672,16 @@ void menu_hint_bar(float scale, int mode) {
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 at = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
-    dl->AddLine(ImVec2(at.x, at.y + 4 * scale), ImVec2(at.x + w, at.y + 4 * scale), theme_u32(kLineV), fmaxf(1, scale));
+    if (g_theme->game) {  // the game's footer: white to the screen's edges under a gold line, its hints on the right
+        ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        dl->AddRectFilled(ImVec2(wp.x, at.y + 2 * scale), ImVec2(wp.x + ws.x, wp.y + ws.y), theme_u32(g_theme->footer));
+        dl->AddRectFilled(ImVec2(wp.x, at.y), ImVec2(wp.x + ws.x, at.y + fmaxf(2, 4 * scale)), theme_u32(g_theme->footer_ink));
+        static float last_w;  // (how wide they were the frame before)
+        at.x += fmaxf(0, w - last_w);
+        g_hint_start = at.x;
+        g_hint_width = &last_w;
+    } else
+        dl->AddLine(ImVec2(at.x, at.y + 4 * scale), ImVec2(at.x + w, at.y + 4 * scale), theme_u32(kLineV), fmaxf(1, scale));
     at.y += 14 * scale;
     const char *back = g_sidebar_focused || !g->NavCursorVisible ? (mode == 0 ? "Close" : "Back") : "Back";
     if (mode == 2) {  // (home: the buttons only)
@@ -3612,6 +3701,7 @@ void menu_hint_bar(float scale, int mode) {
         key_cap(dl, at, "Left / Right", "Change", scale);
         key_cap(dl, at, "Esc", back, scale);
     }
+    if (g_hint_width) *g_hint_width = at.x - g_hint_start - 14 * scale, g_hint_width = NULL;
     ImGui::Dummy(ImVec2(w, hint_bar_height(scale)));
 }
 
@@ -3763,6 +3853,28 @@ static void draw_performance(void) {
         ImGui::Text("X %.1f  Y %.1f  Z %.1f", pos[0] / 100.0f, pos[1] / 100.0f, pos[2] / 100.0f);
 #endif
 }
+// (the game's look) the game's own sounds for what this frame did: the cursor moved, something was pressed, or a
+// setting changed under left / right
+static void game_look_sounds(void) {
+    ImGuiContext *g = ImGui::GetCurrentContext();
+    static ImGuiID nav;
+    static int tab, frame;
+    static Settings was;
+    int now = ImGui::GetFrameCount(), which = 0;
+    if (frame == now - 1) {  // (not the first frame it's open)
+        if (g->ActiveIdIsJustActivated || (g->NavActivateId && g->NavActivateId == g->NavId && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)))
+            which = SOUND_DECIDE;
+        else if ((g->NavCursorVisible && g->NavId != nav) || g_tab != tab || memcmp(&was, &g_settings, sizeof was)) which = SOUND_CURSOR;
+    }
+    static int quiet;  // (no second sound for the same press: as it opens, on its release, or as the cursor settles)
+    if (frame != now - 1) quiet = now + 12;
+    nav = g->NavId, tab = g_tab, frame = now;
+    memcpy(&was, &g_settings, sizeof was);
+    if (!which || now < quiet) return;
+    quiet = now + (which == SOUND_DECIDE ? 12 : 3);
+    odyssey_options_sound(which);
+}
+
 #ifdef __APPLE__
 void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> target) {
     const double tw = target.width, th = target.height;
@@ -3808,6 +3920,14 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     static ImGuiStyle base;
     static float style_scale = -1;
     if (style_scale < 0) base = ImGui::GetStyle();
+    static const ImGuiStyle own = base;
+    if (const Theme *look = open && !setup && g_game_look.load() ? &k_theme_game : &k_theme_own; look != g_theme) {
+        g_theme = look;
+        base = own;
+        style_colors(base);
+        base.FrameRounding *= kRound, base.GrabRounding *= kRound, base.PopupRounding *= kRound, base.ChildRounding *= kRound;
+        style_scale = 0;  // (applied below)
+    }
     if (fabsf(style_scale - scale) > 0.01f) {
         ImGui::GetStyle() = base;
         ImGui::GetStyle().ScaleAllSizes(scale);
@@ -3918,10 +4038,14 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             around(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), theme_u32(kPanelV, 0.96f * menu_anim), 0);
         }
         ImFont *keep_big = g_font_big;
-        g_font_big = g_menu_font_big;
-        ImGui::PushFont(g_menu_font);
+        bool game = g_theme->game;
+        g_font_big = game && g_game_font ? g_game_font_big : g_menu_font_big;
+        ImGui::PushFont(game && g_game_font ? g_game_font : g_menu_font);
         ImGui::PushFont(g_font_big);
-        {
+        if (game) {  // (the name of the row it was opened from)
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10 * scale);
+            ImGui::TextUnformatted(tr("PC Settings"));
+        } else {
             float lh = ImGui::GetFontSize(), sz = lh * 1.35f;
             ImVec2 lp = ImGui::GetCursorScreenPos();
             theme_logo(ImGui::GetWindowDrawList(), ImVec2(lp.x, lp.y + lh * 0.5f - sz * 0.5f), sz, IM_COL32(59, 196, 90, 255), 0);
@@ -3983,6 +4107,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             else if (!g_sidebar_was && ImGui::GetCurrentContext()->NavCursorVisible) g_focus_tab = -100, g_focus_frames = 0;
             else set_open(false);
         }
+        if (game) game_look_sounds();
         ImGui::PopFont();
         g_font_big = keep_big;
         ImGui::End();

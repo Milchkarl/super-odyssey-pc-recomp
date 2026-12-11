@@ -11,6 +11,7 @@
 // +0x20 in it), the top list's layout at +0x68 and the list at +0x70. CommonVerticalList: the selected index at +0x3c,
 // its string arrays at +0x70 (how many: +0x98), the item count at +0x9c, its row slots at +0x18. A string is a
 // sead::WFixedSafeString<512>, 0x418 bytes: vtable, char16 *, size, buffer.
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,15 +29,17 @@ typedef struct {
     uint64_t less_step;                 // al::isLessStep(const al::IUseNerve *, int)
     uint64_t hit_reaction;              // al::startHitReaction(const al::LayoutActor *, const char *, const char *)
     uint64_t language;                  // al::getLanguageString()
-    uint64_t str_content, str_decide;   // "TxtContent" (a row's text pane), the decide sound's name (the game's strings)
+    uint64_t start_se;                  // al::tryStartSe(const al::IUseAudioKeeper *, const sead::SafeStringBase<char> &)
+    uint64_t vt_string;                 // sead::SafeStringBase<char>'s vtable
+    uint64_t str_content, str_decide;   // "TxtContent" (a row's text pane), the decide rumble's name (the game's strings)
 } OptionAddrs;
 static const OptionAddrs k_v100 = {
     0x70004e5af0ull, 0x70004e9bf8ull, 0x70001e25d8ull, 0x70001e28c8ull, 0x7000575ba8ull,
-    0x7000959cf0ull, 0x70008b1684ull, 0x70009388bcull, 0x700182b9f2ull, 0x700182c7acull,
+    0x7000959cf0ull, 0x70008b1684ull, 0x70009388bcull, 0x70009e0454ull, 0x7001c4e0e8ull, 0x700182b9f2ull, 0x700182c7acull,
 };
 static const OptionAddrs k_v141 = {
     0x70004913e0ull, 0x7000495130ull, 0x70001c5910ull, 0x70001c5b80ull, 0x700051d1e0ull,
-    0x70006c7cf0ull, 0x700062fb50ull, 0x70006a5ab0ull, 0x7000e87074ull, 0x7000e53f83ull,
+    0x70006c7cf0ull, 0x700062fb50ull, 0x70006a5ab0ull, 0x7000759750ull, 0x700119a0e8ull, 0x7000e87074ull, 0x7000e53f83ull,
 };
 static const OptionAddrs *g_a;
 static GuestFn g_appear, g_top;
@@ -98,6 +101,29 @@ static void add_row(Cpu *c, uint64_t list) {
     LOG("[options] PC Settings row added to the game's Options\n");
 }
 
+// The menu's sounds while it is up in the game's look (runtime/ui/menu.mm): 1 the cursor, 2 decide, 4 cancel. The game
+// runs on behind the menu, so the Options screen plays its own, at its next frame.
+static void start_se(Cpu *c, uint64_t actor, const char *name) {  // (SeDataBase's names: ListOptionParts, OptionSelect)
+    static uint64_t str;
+    if (!str) str = (uint64_t)(uintptr_t)hle_alloc(64);
+    if (!actor) return;
+    U64(str) = g_a->vt_string, U64(str + 8) = str + 16;
+    strcpy((char *)(uintptr_t)(str + 16), name);
+    guest_fn(c, g_a->start_se, actor + 0x28, str, 0);  // (a LayoutActor's IUseAudioKeeper)
+}
+static uint64_t first_row(uint64_t list) {  // (a ListOptionParts)
+    uint64_t slots = U64(list + 0x20);
+    return slots && I32(list + 0x18) > 0 ? U64(slots) : 0;
+}
+static _Atomic int g_sounds;
+void odyssey_options_sound(int which) { atomic_fetch_or(&g_sounds, which); }
+static void play_sounds(Cpu *c, uint64_t self, uint64_t list) {
+    int which = atomic_exchange(&g_sounds, 0);
+    if (!which) return;
+    if (which & 4) start_se(c, U64(self + 0x68), "LeftOut");
+    else start_se(c, first_row(list), which & 2 ? "Decide" : "Active");
+}
+
 static void option_appear(Cpu *c) {
     add_row(c, U64(c->x[0] + 0x70));
     g_appear(c);
@@ -108,13 +134,15 @@ static void option_appear(Cpu *c) {
 // moves the selection first and then decides, so a step onto our row in the same frame would index past its table.
 static void option_top(Cpu *c) {
     uint64_t self = U64(c->x[1]), list = self ? U64(self + 0x70) : 0, scene = self ? U64(self + 0x18) : 0;
+    if (list) play_sounds(c, self, list);
     if (!list || !scene || I32(list + 0x9c) != ROWS || (guest_fn(c, g_a->less_step, self, 6, 0) & 1) ||
         !(guest_fn(c, g_a->trigger_decide, scene + 0x20, 0, 0) & 1)) {
         g_top(c);
         return;
     }
     if (I32(list + 0x3c) == GAME_ROWS) {
-        guest_fn(c, g_a->hit_reaction, U64(self + 0x68), g_a->str_decide, 0);
+        guest_fn(c, g_a->hit_reaction, U64(self + 0x68), g_a->str_decide, 0);  // (the rumble)
+        start_se(c, first_row(list), "Decide");
         menu_request_open();
         return;
     }

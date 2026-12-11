@@ -6,34 +6,51 @@
 
 #define THEME_RGB(r, g, b, a) ImVec4((r) / 255.0f, (g) / 255.0f, (b) / 255.0f, (a))
 
-// Obsidian charcoal surfaces with subtle elevation hierarchy
-static const ImVec4 kPanelV        = THEME_RGB(11, 12, 16, 1.0f);     // main menu canvas & start card
-static const ImVec4 kSidebarV      = THEME_RGB(20, 22, 29, 1.0f);     // tab bar, description card, info boxes
-static const ImVec4 kSurfaceV      = THEME_RGB(28, 30, 39, 1.0f);     // option rows, secondary buttons
-static const ImVec4 kSurfaceHoverV = THEME_RGB(40, 44, 56, 1.0f);     // hovered / focused row band
-static const ImVec4 kBoxV          = THEME_RGB(37, 40, 52, 1.0f);     // value control pill
-static const ImVec4 kBoxHotV       = THEME_RGB(52, 56, 72, 1.0f);     // hovered / focused value pill
-
-// Authentic Mario Red primary accent (CTAs, active highlights, sliders, progress)
-static const ImVec4 kAccentV       = THEME_RGB(228, 0, 25, 1.0f);     // Mario Red primary CTA
-static const ImVec4 kAccentHotV    = THEME_RGB(255, 31, 56, 1.0f);    // Mario Red hover
-static const ImVec4 kAccentDeepV   = THEME_RGB(168, 0, 18, 1.0f);     // Mario Red pressed
-static const ImVec4 kAccentRestV   = THEME_RGB(185, 24, 42, 0.85f);   // muted crimson
-static const ImVec4 kAccentTintV   = THEME_RGB(228, 0, 25, 0.16f);    // subtle crimson tint
-static const ImVec4 kAccentSoftV   = THEME_RGB(255, 226, 138, 1.0f);  // soft gold text for non-default bindings
-
-// Focus outline (Mario Red) & Coin Gold (badges, non-default markers, accents)
-static const ImVec4 kGoldV         = THEME_RGB(228, 0, 25, 1.0f);     // focus ring, active underline, slider fill
-static const ImVec4 kCoinV         = THEME_RGB(245, 197, 66, 1.0f);   // Odyssey Coin Gold: badges & modified marks
-static const ImVec4 kRestartBgV    = THEME_RGB(224, 154, 43, 0.16f);  // amber restart banner fill
-
-// Typography & hairlines
-static const ImVec4 kTextV         = THEME_RGB(246, 247, 250, 1.0f);
-static const ImVec4 kTextDimV      = THEME_RGB(168, 173, 186, 1.0f);  // secondary text, inactive tabs
-static const ImVec4 kTextOffV      = THEME_RGB(98, 102, 114, 1.0f);   // greyed-out controls
-static const ImVec4 kLineV         = THEME_RGB(255, 255, 255, 0.10f); // separators
-static const ImVec4 kRimV          = THEME_RGB(255, 255, 255, 0.09f); // 1px elevated card rim highlight
-static const ImVec4 kWarnV         = THEME_RGB(235, 168, 52, 1.0f);   // warnings, conflicts, restart notice
+// The colours in use: Super Odyssey PC Recomp's own (obsidian charcoal, Mario Red), or the game's Options screen's when
+// the menu was opened from there (#130, hle/odyssey_options.c): a light page, dark text, square white bars, gold footer.
+struct Theme {
+    bool game;              // the game's look
+    float round;            // corner radii, times this
+    ImVec4 panel;           // main menu canvas & start card
+    ImVec4 sidebar;         // tab bar, description card, info boxes
+    ImVec4 surface;         // option rows, secondary buttons
+    ImVec4 surface_hover;   // hovered / focused row band
+    ImVec4 box, box_hot;    // value control pill, and hovered / focused
+    ImVec4 accent, accent_hot, accent_deep, accent_rest, accent_tint;  // primary (CTAs, highlights, sliders): rest, hover, pressed, muted, subtle
+    ImVec4 accent_soft;     // text for non-default bindings
+    ImVec4 gold;            // focus ring, active underline, slider fill
+    ImVec4 coin;            // badges & modified marks
+    ImVec4 restart_bg;      // restart banner fill
+    ImVec4 text, text_dim, text_off;  // text; secondary text, inactive tabs; greyed-out controls
+    ImVec4 line, rim;       // separators; 1px card rim
+    ImVec4 warn;            // warnings, conflicts, restart notice
+    ImVec4 footer, footer_ink;  // (the game's look) the hint bar's white and its gold line, icons and words
+    ImVec4 glass;           // a light film over the surface: hovered tab, alternate table rows, scroll bars
+};
+extern const Theme *g_theme;                       // option_rows.mm
+extern const Theme k_theme_own, k_theme_game;
+#define kPanelV        (g_theme->panel)
+#define kSidebarV      (g_theme->sidebar)
+#define kSurfaceV      (g_theme->surface)
+#define kSurfaceHoverV (g_theme->surface_hover)
+#define kBoxV          (g_theme->box)
+#define kBoxHotV       (g_theme->box_hot)
+#define kAccentV       (g_theme->accent)
+#define kAccentHotV    (g_theme->accent_hot)
+#define kAccentDeepV   (g_theme->accent_deep)
+#define kAccentRestV   (g_theme->accent_rest)
+#define kAccentTintV   (g_theme->accent_tint)
+#define kAccentSoftV   (g_theme->accent_soft)
+#define kGoldV         (g_theme->gold)
+#define kCoinV         (g_theme->coin)
+#define kRestartBgV    (g_theme->restart_bg)
+#define kTextV         (g_theme->text)
+#define kTextDimV      (g_theme->text_dim)
+#define kTextOffV      (g_theme->text_off)
+#define kLineV         (g_theme->line)
+#define kRimV          (g_theme->rim)
+#define kWarnV         (g_theme->warn)
+#define kRound         (g_theme->round)
 
 static inline ImU32 theme_u32(ImVec4 c, float alpha = -1) {
     if (alpha >= 0) c.w = alpha;
