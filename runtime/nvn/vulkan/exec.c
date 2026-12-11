@@ -7246,6 +7246,11 @@ static VkPipeline fragment_output_lib(const PipeKey *k) {
 
 // The draw's pipeline from the four parts (render thread). false: no libraries for it - build it whole (build_pipeline).
 static bool link_pipeline(Pipe *pp);
+// (draw_, while playing) a link-time-optimized link only from the pipeline cache: it is a real compile, 20-250 ms on a
+// Radeon 780M - on the render thread that froze the picture as a new alpha-tested shadow caster came into view (Luncheon,
+// Metro and Cap Kingdoms: 115-250 ms, 2026-12-11). Not in the cache: false with t_link_compile_due set, and the draw's
+// pipeline is linked on a worker, its draws skipped meanwhile - as links over the frame's budget are.
+static __thread bool t_link_cached_only, t_link_compile_due;
 // (a worker's job: a pipeline from its program's libraries, else built whole - the huge shader's, off the render thread)
 static void link_or_build_pipeline(void *arg) {
     Pipe *pp = arg;
@@ -7289,7 +7294,17 @@ static bool link_pipeline(Pipe *pp) {
     static int link_pcache = -1;
     if (link_pcache < 0) link_pcache = getenv("ODYSSEY_LINK_PCACHE") && atoi(getenv("ODYSSEY_LINK_PCACHE"));
     VkPipelineCache lcache = (link_pcache || (pi.flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT)) ? huge_cache(p) : VK_NULL_HANDLE;
+    bool cached_only = t_link_cached_only && lcache && (pi.flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT);
+    if (cached_only) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, lcache, 1, &pi, NULL, &pp->pipe);
+    if (cached_only && r == VK_PIPELINE_COMPILE_REQUIRED) {  // (t_link_cached_only: on a worker instead)
+        pp->pipe = VK_NULL_HANDLE;
+        t_link_compile_due = true;
+        static int n;
+        if (n++ < 8) LOG("[shader] program fs=%llx: its link-time-optimized pipeline is made on a worker (its draws skipped until then)\n",
+                         (unsigned long long)p->code[1]);
+        return false;
+    }
     shader_time_log("link", p->code[1], t0);
     if (r != VK_SUCCESS) {
         static int n;
@@ -11170,9 +11185,13 @@ static void draw_(CmdRec *r, bool indexed) {
         if (pr->huge || fill_lib_due || defer_link) { pp->async_link = true; queue_job(link_or_build_pipeline, pp, 0); }
         else if (g_vk.gpl) {
             uint64_t lt0 = plat_now_ns();
+            t_link_cached_only = !sync_shaders() && !g_draw_must_wait && g_vk.cache_control;
+            t_link_compile_due = false;
             bool ok_link = link_pipeline(pp);
+            t_link_cached_only = false;
             link_budget_ns += plat_now_ns() - lt0;
-            if (!ok_link) {
+            if (!ok_link && t_link_compile_due) { pp->async_link = true; queue_job(link_or_build_pipeline, pp, 0); }
+            else if (!ok_link) {
                 if (!sync_shaders()) queue_job(build_pipeline, pp, 0);
                 else run_job(build_pipeline, pp);
             }

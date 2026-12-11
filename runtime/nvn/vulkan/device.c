@@ -822,9 +822,13 @@ static void create_device(void) {
                                  .vulkanApiVersion = VK_API_VERSION_1_3};
     // Low memory: 64 MB blocks instead of VMA's 256 MB - less of them left empty (Wooded Kingdom, 1.4.1, an integrated
     // GPU at 1280x720: 1760 MB of blocks for 1483 MB of images and buffers). ODYSSEY_VK_BLOCK_MB=<n> for tests.
+    // Integrated graphics too: a new 256 MB block took 28 ms there, on the render thread at a texture's creation - a
+    // stutter in the Metro Kingdom a few seconds after arriving, at every visit (Radeon 780M, 2026-12-11); a 64 MB one
+    // goes unnoticed in the frame.
     {
         const char *e = getenv("ODYSSEY_VK_BLOCK_MB");
-        uint64_t mb = e && *e ? (uint64_t)atoi(e) : settings_low_memory() ? 64 : 0;
+        bool igpu = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        uint64_t mb = e && *e ? (uint64_t)atoi(e) : settings_low_memory() || igpu ? 64 : 0;
         if (mb) ai.preferredLargeHeapBlockSize = mb << 20;
     }
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
