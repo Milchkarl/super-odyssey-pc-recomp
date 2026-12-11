@@ -468,8 +468,11 @@ bool menu_handle_event(const SDL_Event *e) {
     bool typing = g_kbd.load() == 1 || (g_open.load() && g_text_busy.load());
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
-        if (!e->key.repeat && !g_setup.load() && (e->key.scancode == SDL_SCANCODE_F1 ||
-                                                  (e->key.scancode == SDL_SCANCODE_ESCAPE && !g_open.load()))) {
+        // F1, F8 or Ctrl+Esc (Windows keeps Ctrl+Esc for its Start menu); Esc alone pauses the game like a native PC
+        // game - it is the game's + (hle/input.c) - and its Options > PC Settings opens this menu in the game's look
+        if (!e->key.repeat && !g_setup.load() && (e->key.scancode == SDL_SCANCODE_F1 || e->key.scancode == SDL_SCANCODE_F8 ||
+                                                  (e->key.scancode == SDL_SCANCODE_ESCAPE && (e->key.mod & SDL_KMOD_CTRL) &&
+                                                   !g_open.load()))) {
             if (!typing && !g_quit_prompt.load()) set_open(!g_open.load());
             return true;
         }
@@ -3105,7 +3108,7 @@ static void tab_about(void) {
     opt_section("Mouse");
     opt_toggle("Mouse camera", &g_settings.mouse_camera, true,
                "Moving the mouse turns the camera. While you play, the pointer stays in the window; it is free again in "
-               "this menu (Esc) or when you switch to another window.");
+               "this menu (F1) or when you switch to another window.");
     opt_int_slider("Mouse horizontal speed", &g_settings.mouse_sensitivity, 25, 400, 5, 100, "%d%%",
                    "How far the camera turns left and right for a mouse movement. The camera turns as far as the mouse "
                    "moves, at once - no easing as with a stick.");
@@ -3157,8 +3160,8 @@ static void tab_about(void) {
                "Turn off on Steam Deck so pressing the Steam button only opens SteamOS (Back + Start still opens this menu).");
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", g_settings.menu_guide_button
-                                  ? tr("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start")
-                                  : tr("Open / close this menu:  F1, Esc, or Back + Start"));
+                                  ? tr("Open / close this menu:  F1, F8, the controller's Home / Xbox / PlayStation button, or Back + Start")
+                                  : tr("Open / close this menu:  F1, F8, or Back + Start"));
     ImGui::TextDisabled("%s", tr("Select:  A / Cross  (Enter)        Back:  B / Circle  (Esc)        Switch tabs:  L / R  (Q / E)"));
     ImGui::TextDisabled("%s", tr("Fullscreen:  F11 / Alt+Enter"));
     ImGui::PopTextWrapPos();

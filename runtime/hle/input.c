@@ -190,10 +190,18 @@ static int bound_key(int sc) { return held_key(sc) && !menu_mouse_owns(sc); }
 static int game_key(int sc) { return bound_key(sc) && !bind_action_owns_key(sc); }
 
 // Through the bindings (runtime/hle/bindings.c: g_bind_key), read on every key event, so a rebind applies at once.
+static bool game_not_playing(void);
 static void recompute_keyboard(void) {
     uint64_t b = menu_mouse_bits();
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (game_key(g_bind_key[i])) b |= 1ull << i;
+    // Esc, as in a native PC game (it can't be bound): in play it pauses (+); in the game's menus it goes back (B) - out
+    // of Options, a shop or the map, and on the pause menu's first page back to the game. Which one is chosen as it goes
+    // down.
+    static int esc_bit = -1;
+    if (!held_key(SDL_SCANCODE_ESCAPE)) esc_bit = -1;
+    else if (esc_bit < 0) esc_bit = game_not_playing() ? BIND_B : BIND_PLUS;
+    if (esc_bit >= 0) b |= 1ull << esc_bit;
     latch_presses(b & ~atomic_exchange(&key_buttons, b));
     key_lx = (game_key(g_bind_key[BIND_LS_RIGHT]) - game_key(g_bind_key[BIND_LS_LEFT])) * 32767;
     key_ly = (game_key(g_bind_key[BIND_LS_UP]) - game_key(g_bind_key[BIND_LS_DOWN])) * 32767;
@@ -306,6 +314,8 @@ static bool mouse_code_bound(int code) {
         if (g_bind_key[i] == code) return true;
     return bind_action_owns_key(code);
 }
+// In play the game reads its camera every update; in its menus it doesn't
+static bool game_not_playing(void) { return plat_now_ns() - atomic_load(&g_camera_asked_ns) > MENU_MOUSE_CAMERA_NS; }
 static bool in_game_menu(void) {
     extern bool menu_input_captured(void);
     if (!g_settings.mouse_menus || menu_input_captured()) return false;

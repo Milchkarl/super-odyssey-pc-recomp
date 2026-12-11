@@ -1,4 +1,4 @@
-// In-game overlay menu (Dear ImGui). Open with F1 / Esc, or Minus+Plus (Back+Start) on a controller.
+// In-game overlay menu (Dear ImGui). Open with F1 / F8 (Esc pauses the game: its Options > PC Settings opens it too), or Minus+Plus (Back+Start) on a controller.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
