@@ -24,6 +24,10 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi);
 // never fatal, the code mod simply doesn't run this boot). False: the window isn't free (main.c re-execs for a fresh
 // layout).
 bool plat_reserve_guest_space(uint64_t lo, uint64_t hi);
+// Extended memory (rt.h HEAP_MAX): the window reserved at start-up, [lo, hi), made [lo, new_hi) - before the game boots,
+// while nothing of the game is in the window yet. False, with the window as it was: not possible here (macOS; the range
+// above taken; Windows: something already in the window). Called once (runtime/kernel.c kernel_memory_layout_init).
+bool plat_extend_guest(uint64_t lo, uint64_t hi, uint64_t new_hi);
 #ifdef __APPLE__
 // The code mod's rtld slot (rt.h RTLD_BASE, 16 MB): the base platform/macos.c's reservation found below the game - 0 when
 // there was no free place this boot (the code mod doesn't run then). A constant on Linux and Windows.

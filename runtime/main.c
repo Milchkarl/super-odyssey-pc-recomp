@@ -466,6 +466,10 @@ int main(int argc, char **argv) {
         LOG("[audio] SDL audio init failed: %s\n", SDL_GetError());
     if (getenv("ODYSSEY_TEST_CRASH") && strcmp(getenv("ODYSSEY_TEST_CRASH"), "missing-file"))
         SDL_DetachThread(SDL_CreateThread(test_crash, "testcrash", (void *)getenv("ODYSSEY_TEST_CRASH")));
+    // Extended memory (#279, rt.h HEAP_MAX): the guest window grows before anything of the game is in it - after the
+    // configuration page, so turning it on there applies to this start. Kept for the whole process (reboots too).
+    { extern void settings_load(void); settings_load(); }
+    kernel_memory_layout_init(g_settings.extended_memory);
     for (;;) {
         boot(root);
         ui_run();  // window and input on the main thread; returns when a reboot is requested

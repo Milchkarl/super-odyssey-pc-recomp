@@ -482,7 +482,9 @@ static void create_device(void) {
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
 #ifdef __linux__
     const char *placed_env = getenv("ODYSSEY_VK_PLACED_HEAP");
-    if ((!placed_env || atoi(placed_env)) && has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+    // (Extended memory: not the placed heap - one GPU allocation of the heap's whole 8 GB, zeroed, as a single buffer
+    // bound whole; the heap is imported in windows instead: exec.c gwin_decide)
+    if ((!placed_env || atoi(placed_env)) && !rt_extended_memory() && has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
         has_ext(ep, ne, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &placed};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &f);

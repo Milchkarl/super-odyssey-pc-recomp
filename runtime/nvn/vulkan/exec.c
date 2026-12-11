@@ -4635,7 +4635,7 @@ static void translate_program(void *arg) {
                           (unsigned long long)p->code[0], (unsigned long long)p->code[1]);
     }
     maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
+    maxwell_gmem_size = HEAP_MAX_DEFAULT;  // (not HEAP_MAX: rt.h - Extended memory leaves shaders as they are)
     uint64_t t0 = plat_now_ns();
     if (tcache_enabled()) {
         p->tkey = tcache_key(p);
@@ -6987,7 +6987,7 @@ static bool precompile_collect(const char *out, int nt) {
     const char *huge = getenv("ODYSSEY_HUGE_SHADER");
     pc_huge_limit = huge ? atol(huge) : 1536 * 1024;
     maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
+    maxwell_gmem_size = HEAP_MAX_DEFAULT;  // (not HEAP_MAX: rt.h - Extended memory leaves shaders as they are)
     pthread_t th[NT_MAX];
     int workers = 0;
     while (workers < nt && !pthread_create(&th[workers], NULL, pc_worker, NULL)) workers++;
@@ -8999,7 +8999,7 @@ static void placed_heap_check(VkBuffer buf, void *mapped) {
 // preserving CPU/GPU shared memory, including shader stores and fog readback.
 bool vk_prepare_placed_heap(void) {
     if (gmem_buf) return gmem_placed;
-    if (!g_vk.placed_heap) return false;
+    if (!g_vk.placed_heap || rt_extended_memory()) return false;  // (Extended memory: windows - gwin_decide)
     PFN_vkMapMemory2KHR map = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(g_vk.dev,"vkMapMemory2KHR");
     PFN_vkUnmapMemory2KHR unmap = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(g_vk.dev,"vkUnmapMemory2KHR");
     if (!map || !unmap) return false;
@@ -9143,6 +9143,10 @@ static void gwin_decide(uint64_t want) {
     vmaGetHeapBudgets(g_vk.vma, bud);
     uint64_t budget = eb ? strtoull(eb, NULL, 10) << 20 : bud[heap].budget;
     gwin_state = e ? atoi(e) != 0 : g_settings.low_gpu_memory;  // (opt-in: the menu's Low GPU memory mode)
+    // Extended memory (rt.h HEAP_MAX): always windows. A heap over 4 GB can't be one storage buffer binding
+    // (maxStorageBufferRange), and the shaders' bound (maxwell_gmem_size) stays HEAP_MAX_DEFAULT - window offsets are
+    // under it, whatever the window's place in the heap.
+    if (rt_extended_memory()) gwin_state = 1;
     // A GPU whose buffers can't be that big (maxBufferSize: 2 GB on AMD, under the ~3.2 GB heap; the validation layer's
     // error) gets the windows too: one buffer over that limit is outside the rules, whatever the driver did with it
     VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
@@ -9158,7 +9162,9 @@ static void gwin_decide(uint64_t want) {
     LOG("[vk] guest heap %llu MB; import heap %u: size %llu MB, budget %llu MB%s, used %llu MB -> %s%s\n",
         (unsigned long long)(want >> 20), heap, (unsigned long long)(pm.memoryHeaps[heap].size >> 20),
         (unsigned long long)(budget >> 20), eb ? " (ODYSSEY_VK_GMEM_BUDGET_MB)" : "", (unsigned long long)(bud[heap].usage >> 20),
-        gwin_state ? "imports of the windows shaders use (Low GPU memory mode)" : "one import of the whole heap",
+        gwin_state ? (rt_extended_memory() ? "imports of the windows shaders use (Extended memory)"
+                                           : "imports of the windows shaders use (Low GPU memory mode)")
+                   : "one import of the whole heap",
         !gwin_state && want > budget / 2 ? " - over half of that heap: Settings > Performance > Low GPU memory mode may help" : "");
 }
 
@@ -10330,7 +10336,7 @@ static CsProg *compute_program(NvnProgram *np) {
     CsProg *cp = calloc(1, sizeof *cp);
     if (n < CS_TAB) { tab[n].addr = ss->code_addr; tab[n].cp = cp; g_cs_n = n + 1; }
     maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
+    maxwell_gmem_size = HEAP_MAX_DEFAULT;  // (not HEAP_MAX: rt.h - Extended memory leaves shaders as they are)
     for (int i = 0; i < 3; i++) {
         cp->local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
         if (!cp->local[i]) cp->local[i] = 1;
@@ -10344,7 +10350,7 @@ static CsProg *compute_program(NvnProgram *np) {
     uint64_t cmax = ss->const_offset ? ss->const_offset : 0x10000, tkey = 0;
     if (pipe_prewarm_enabled && tcache_enabled()) {
         size_t n = maxwell_code_extent((const uint8_t *)(uintptr_t)ss->code_addr, cmax, STAGE_COMPUTE);
-        uint64_t extra[6] = {n, cp->local[0], cp->local[1], cp->local[2], HEAP_BASE, HEAP_MAX};
+        uint64_t extra[6] = {n, cp->local[0], cp->local[1], cp->local[2], HEAP_BASE, HEAP_MAX_DEFAULT};
         tkey = hash_words(hash_words(maxwell_translator_stamp() ^ 0xC0C0, &k, sizeof k), extra, sizeof extra);
         tkey = hash_words(tkey, (const void *)(uintptr_t)ss->code_addr, n) | 1;
         if (smem) tkey = hash_words(tkey, &smem, sizeof smem) | 1;  // (saved before the size was fitted: not reused)

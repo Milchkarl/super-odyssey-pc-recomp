@@ -71,6 +71,11 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     return mach_vm_allocate(mach_task_self(), &a, hi - lo, VM_FLAGS_FIXED) == KERN_SUCCESS;
 }
 
+// The window's end and the heap's limit (rt.h). macOS keeps both: its Metal renderer (nvn/metal.m) makes the heap one
+// buffer of HEAP_MAX bytes, so Extended memory isn't offered here (plat_extend_guest: false).
+uint64_t g_guest_hi = GUEST_HI_DEFAULT, g_heap_max = HEAP_MAX_DEFAULT;
+bool plat_extend_guest(uint64_t lo, uint64_t hi, uint64_t new_hi) { (void)lo; (void)hi; (void)new_hi; return false; }
+
 // ---- the code mod's rtld slot (rt.h RTLD_BASE / RTLD_SIZE)
 // macOS keeps 0xFC0000000-0x7000000000 for itself: prot 0/0, mach_vm_allocate there fails with KERN_NO_SPACE on macOS 15
 // and 26 (the app, dyld's shared cache, the stacks and malloc; macOS 26 had malloc reservations as high as 0x768000000,

@@ -10,6 +10,7 @@
 // whether a code mod could load this start. A plain start keeps the reservation and the write tracking it has today.
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "../platform.h"
 
@@ -220,6 +221,47 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
 
 // (Windows: one reservation from the code mod's rtld slot to the window's end, as it always was: nothing extra here)
 bool plat_reserve_guest_space(uint64_t lo, uint64_t hi) { return plat_reserve_guest(lo, hi); }
+
+// The window [lo, hi) as reserved: plain (write tracking or not) or placeholders, as plat_reserve_guest made it
+static bool reserve_window(uint64_t lo, uint64_t hi) {
+    void *p;
+    if (g_placeholders)
+        p = pVirtualAlloc2(NULL, (void *)(uintptr_t)lo, (SIZE_T)(hi - lo), MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+    else
+        p = VirtualAlloc((void *)(uintptr_t)lo, hi - lo, MEM_RESERVE | (g_write_watch ? MEM_WRITE_WATCH : 0), PAGE_READWRITE);
+    return p == (void *)(uintptr_t)lo;
+}
+
+// Extended memory (platform.h): the window made again, bigger, as one reservation - a commit, a write-tracking query or
+// a decommit has to stay inside one, so a second reservation next to it won't do. Only while nothing is in the window
+// (it is still exactly the reservation made at start-up) and the range above it is free.
+bool plat_extend_guest(uint64_t lo, uint64_t hi, uint64_t new_hi) {
+    if (new_hi <= hi) return true;
+    if (lo != g_lo || hi != g_hi) return false;
+    MEMORY_BASIC_INFORMATION mi;
+    if (!query(lo, &mi) || mi.State != MEM_RESERVE || (uint64_t)(uintptr_t)mi.AllocationBase != lo ||
+        (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize < hi) {
+        fprintf(stderr, "[plat] the guest window is in use already: it can't grow\n");
+        return false;
+    }
+    if (!query(hi, &mi) || mi.State != MEM_FREE || (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize < new_hi) {
+        fprintf(stderr, "[plat] %llx-%llx above the guest window isn't free: it can't grow\n", (unsigned long long)hi,
+                (unsigned long long)new_hi);
+        return false;
+    }
+    if (!VirtualFree((void *)(uintptr_t)lo, 0, MEM_RELEASE)) return false;
+    if (reserve_window(lo, new_hi)) {
+        g_hi = new_hi;
+        return true;
+    }
+    fprintf(stderr, "[plat] the guest window couldn't grow (%lu): as it was\n", GetLastError());
+    if (!reserve_window(lo, hi)) {
+        fprintf(stderr, "FATAL: the guest window %llx-%llx couldn't be reserved again\n", (unsigned long long)lo,
+                (unsigned long long)hi);
+        exit(1);
+    }
+    return false;
+}
 
 void plat_commit(uint64_t addr, uint64_t size) {
     if (!size) return;

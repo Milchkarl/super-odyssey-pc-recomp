@@ -2368,6 +2368,15 @@ static void tab_mods(float scale) {
         if (opt_toggle(m->name, &on, true, d)) mods_set_on(i, on);
         ImGui::PopID();
     }
+#ifndef __APPLE__  // (macOS: its renderer keeps the game's memory to the Switch's size - platform/macos.c)
+    // #279: HD texture packs' code patches give the game's heap ~6 GB (runtime/rt.h HEAP_MAX, kernel.c)
+    opt_section("Texture packs");
+    opt_toggle("Extended memory", &g_settings.extended_memory, false,
+               "For HD texture packs made for the emulators' 8 GB memory option: their code patch gives the game more "
+               "memory than the Switch has, and without this the game stops with a memory error when it starts. On: the "
+               "game may use up to 8 GB of memory instead of 3.25 GB - a pack that uses it needs that much free RAM "
+               "on this PC. Off (the default): the Switch's 3.25 GB, as before. Applies at the next start.");
+#endif
     online_section();
     opt_section("Folder");
     char url[1600];

@@ -80,4 +80,7 @@ uint32_t kernel_query_type(uint64_t addr);
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 void kernel_dump_threads(void);  // every thread's wait state and guest call chain into the log
-uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
+uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE to the heap's end (SetHeapSize)
+// Extended memory (rt.h HEAP_MAX): on if `setting` (settings.ini extended_memory; ODYSSEY_EXTENDED_MEMORY overrides) and
+// the guest window could grow. Once, before the first boot (runtime/main.c).
+void kernel_memory_layout_init(bool setting);

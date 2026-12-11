@@ -92,6 +92,7 @@ Settings g_settings = {
     .res_mode = RES_DISPLAY,  // (100%: the display's resolution - owner 2026-11-20)
     .memory = MEMORY_NORMAL,  // (owner 2026-11-20; Auto picked Low under 12 GB of RAM)
     .low_gpu_memory = false,  // (owner 2026-11-20: opt-in, not chosen by the GPU memory's size)
+    .extended_memory = false,  // (#279: opt-in, for HD texture packs)
     .hdr_peak = 1000,
     .hdr_game_white = 203,
     .hdr_ui_white = 203,
@@ -373,6 +374,7 @@ int settings_pending_restarts(char *summary, size_t cap) {
     CHECK_PEND(b->game_dynres != c->game_dynres, "Dynamic resolution");
     CHECK_PEND(b->memory != c->memory, "Memory use");
     CHECK_PEND(b->low_gpu_memory != c->low_gpu_memory, "Low GPU memory mode");
+    CHECK_PEND(b->extended_memory != c->extended_memory, "Extended memory");
     CHECK_PEND(b->record_thread != c->record_thread, "Multithreaded rendering");
     CHECK_PEND(b->low_latency != c->low_latency, "Low latency");
     CHECK_PEND((b->frame_gen == FG_DLSS) != (c->frame_gen == FG_DLSS), "DLSS frame generation");
@@ -666,6 +668,7 @@ void settings_load(void) {
         else if (!strcmp(key, "record_thread")) g_settings.record_thread = !strcmp(val, "on") ? 1 : !strcmp(val, "off") ? 0 : -1;
         else if (!strcmp(key, "texture_detail")) g_settings.texture_detail = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
         else if (!strcmp(key, "low_gpu_memory")) g_settings.low_gpu_memory = atoi(val) != 0;
+        else if (!strcmp(key, "extended_memory")) g_settings.extended_memory = atoi(val) != 0;
         else if (!strcmp(key, "gpu")) snprintf(g_settings.gpu, sizeof g_settings.gpu, "%s", strcmp(val, "auto") ? val : "");
         // (the nickname as typed: spaces inside it stay, only the line's ending was trimmed. 32 bytes at most - a
         // character cut there is dropped where it is used, settings_player_name)
@@ -870,6 +873,7 @@ void settings_save(void) {
     fprintf(f, "record_thread = %s\n", g_settings.record_thread > 0 ? "on" : g_settings.record_thread == 0 ? "off" : "auto");
     fprintf(f, "memory = %s\n", g_settings.memory == MEMORY_NORMAL ? "normal" : g_settings.memory == MEMORY_LOW ? "low" : "auto");
     fprintf(f, "low_gpu_memory = %d\n", g_settings.low_gpu_memory);
+    fprintf(f, "extended_memory = %d\n", g_settings.extended_memory);
     fprintf(f, "gpu = %s\n", g_settings.gpu[0] ? g_settings.gpu : "auto");
     fprintf(f, "player_name = %s\n", g_settings.player_name);
     fprintf(f, "smoo_server = %s\n", g_settings.smoo_server);
