@@ -223,7 +223,10 @@ echo ok
 
 say "6/7  publishing v$VERSION"
 git push -q origin "$SHA:refs/heads/main"
-gh release create "v$VERSION" "$ZIP" "$APP" --repo "$REPO" --target "$SHA" \
+# The ARM Linux AppImage (#158) goes with it when GitHub built one: untested by us (no ARM Linux device), so it is
+# only attached, not checked - its name says aarch64, docs/linux.md says it is untested.
+ARM_APP=$(ls "$WORK"/linux-arm64-appimage/*-"$VERSION"-linux-aarch64.AppImage 2>/dev/null || true)
+gh release create "v$VERSION" "$ZIP" "$APP" ${ARM_APP:+"$ARM_APP"} --repo "$REPO" --target "$SHA" \
     --title "$VERSION" --notes-file "$NOTES"
 # The published binaries kept (release-binaries/<version>/, git-ignored; KEEP_BINARIES in release.local.sh for another
 # place): a crash report's "SuperOdysseyRecomp+offset" lines are named from exactly that release's file
