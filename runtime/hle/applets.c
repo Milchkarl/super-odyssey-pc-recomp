@@ -19,6 +19,7 @@
 
 #include "../hle.h"
 #include "../paths.h"
+#include "manual_http.h"
 
 void menu_notice_run(const char *title, const char *text);  // runtime/ui/menu.mm
 
@@ -177,8 +178,24 @@ HLE_FUNC("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS
         }
     }
 
+    // Served over http://127.0.0.1 (runtime/hle/manual_http.c): from a file:// URL the guide's sub-pages don't load.
+    // The file URL only when the server can't run.
     char url[2048] = "";
-    if (resolved[0] && build_file_url(resolved, suffix, url, sizeof url) && open_url_in_browser(url)) {
+    if (resolved[0]) {
+        char mroot[1400];
+        snprintf(mroot, sizeof mroot, "%s/extracted/manual/", root);
+        size_t ml = strlen(mroot);
+        int port = !strncmp(resolved, mroot, ml) ? manual_http_start(mroot) : 0;
+        if (port) {
+            int pos = snprintf(url, sizeof url, "http://127.0.0.1:%d/", port);
+            for (const unsigned char *p = (const unsigned char *)resolved + ml; *p && pos + 4 < (int)sizeof url; p++)
+                pos += isalnum(*p) || strchr("/-_.~", *p) ? snprintf(url + pos, sizeof url - pos, "%c", *p)
+                                                          : snprintf(url + pos, sizeof url - pos, "%%%02X", *p);
+            if (pos + strlen(suffix) + 1 < sizeof url) strcat(url, suffix);
+            else url[0] = 0;
+        }
+    }
+    if (resolved[0] && (url[0] || build_file_url(resolved, suffix, url, sizeof url)) && open_url_in_browser(url)) {
         LOG("[applet] web: opened offline HTML page %s -> %s (lr %llx)\n",
             page[0] ? page : "(default)", url, (unsigned long long)c->x[30]);
         menu_notice_run("Action Guide opened",
@@ -188,9 +205,9 @@ HLE_FUNC("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS
         LOG("[applet] web: offline HTML page %s requested (lr %llx) - manual not found in extracted/manual/\n",
             page[0] ? page : "(?)", (unsigned long long)c->x[30]);
         menu_notice_run("Action Guide not installed",
-                        "The Action Guide comes from the game's built-in manual (HtmlDocument NCA), which isn't "
-                        "extracted yet. Re-run Setup with your NSP, XCI, NSZ, or XCZ game file to extract it "
-                        "automatically into extracted/manual/.");
+                        "The Action Guide comes out of your game file and isn't added yet. Add it from this menu: "
+                        "System > Action Guide > Add the Action Guide, then choose your game file. Only the guide is "
+                        "added; nothing else changes.");
     }
     if (c->x[0]) *(uint64_t *)(uintptr_t)c->x[0] = 1;
     c->x[0] = 0;

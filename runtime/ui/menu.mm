@@ -2378,6 +2378,47 @@ static void tab_mods(float scale) {
 static void ptbr_request(void);
 static bool g_ptbr_saved;
 
+// The Action Guide alone, from a game file (#157; runtime/ui/setup.mm setup_manual_add): a file dialog for the game
+// file, then one for the keys when none are near it. SDL's dialogs are started on the main thread (macOS wants that);
+// they answer on any thread.
+static std::string g_man_pick;
+static void SDLCALL man_picked_keys(void *, const char *const *files, int) {
+    if (files && files[0]) setup_manual_add(g_man_pick.c_str(), files[0]);
+}
+static void SDLCALL man_ask_keys(void *) {
+    static const SDL_DialogFileFilter f[] = {{"prod.keys", "keys"}};
+    SDL_ShowOpenFileDialog(man_picked_keys, NULL, SDL_GetKeyboardFocus(), f, 1, NULL, false);
+}
+static void SDLCALL man_picked_game(void *, const char *const *files, int) {
+    if (!files || !files[0]) return;
+    g_man_pick = files[0];
+    if (*setup_manual_find_keys(files[0])) setup_manual_add(files[0], NULL);
+    else SDL_RunOnMainThread(man_ask_keys, NULL, false);
+}
+static void SDLCALL man_ask_game(void *) {
+#ifdef __APPLE__
+    static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI)", "nsp;xci"}};
+#else
+    static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI, NSZ, XCZ)", "nsp;xci;nsz;xcz"}};
+#endif
+    SDL_ShowOpenFileDialog(man_picked_game, NULL, SDL_GetKeyboardFocus(), f, 1, NULL, false);
+}
+static void action_guide_section(void) {
+    char why[400];
+    int st = setup_manual_status(why, sizeof why);
+    bool have = setup_manual_installed();
+    opt_section("Action Guide");
+    const char *value = st == 1 ? "Adding..." : st == 2 ? "Added" : st == -1 ? "Failed" : have ? "Installed" : "Not installed";
+    char desc[700];
+    snprintf(desc, sizeof desc, "%s%s%s",
+             tr("The game's Action Guide (pause menu) opens in your web browser. It comes out of your game file: if it's "
+                "missing, choose the game file here (the base game's or the update's) and only the guide is added - "
+                "no setup, nothing else changes. Some copies of the game leave the guide out."),
+             st == -1 ? "\n\n" : "", st == -1 ? why : "");
+    if (opt_action(have ? "Add the Action Guide again" : "Add the Action Guide", value, desc) && st != 1)
+        SDL_RunOnMainThread(man_ask_game, NULL, false);
+}
+
 // System tab: consolidates Language, Interface, Updates, Diagnostics, Restore defaults, and Quit (7-tab layout).
 static void tab_system(float scale) {
     static char report[1200];
@@ -2433,6 +2474,8 @@ static void tab_system(float scale) {
                                      "show in English. Applies the next time the game starts."))
             settings_save();
     }
+
+    if (!g_setup.load()) action_guide_section();
 
     opt_section("Interface");
     if (opt_toggle("Reduce menu animations", &g_settings.reduce_motion, false,
