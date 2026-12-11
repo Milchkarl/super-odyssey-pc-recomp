@@ -107,6 +107,7 @@ Settings g_settings = {
     .mouse_sensitivity = 100,
     .mouse_sensitivity_y = 100,
     .stick_camera_x = 100, .stick_camera_y = 100,
+    .sherm_aim_x = 100, .sherm_aim_y = 100,
     .aniso = ANISO_GAME,  // (the game's own level, as on the Switch - owner 2026-11-16: the defaults look as the original)
     .frame_rate = FPS_60,
     .shader_preload = false,  // (it costs a lot of memory: nvn/vulkan/exec.c preload_room)
@@ -726,6 +727,10 @@ void settings_load(void) {
             g_settings.stick_camera_x = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
         else if (!strcmp(key, "stick_camera_y"))
             g_settings.stick_camera_y = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
+        else if (!strcmp(key, "sherm_aim_x"))
+            g_settings.sherm_aim_x = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
+        else if (!strcmp(key, "sherm_aim_y"))
+            g_settings.sherm_aim_y = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
         else if (!strcmp(key, "stick_camera_invert_x")) g_settings.stick_camera_invert_x = atoi(val) != 0;
         else if (!strcmp(key, "stick_camera_invert_y")) g_settings.stick_camera_invert_y = atoi(val) != 0;
         else if (!strcmp(key, "button_prompts"))
@@ -907,6 +912,8 @@ void settings_save(void) {
     fprintf(f, "stick_camera_x = %d\n", g_settings.stick_camera_x);
     fprintf(f, "stick_camera_y = %d\n", g_settings.stick_camera_y);
     fprintf(f, "stick_camera_invert_x = %d\n", g_settings.stick_camera_invert_x);
+    fprintf(f, "sherm_aim_x = %d\n", g_settings.sherm_aim_x);
+    fprintf(f, "sherm_aim_y = %d\n", g_settings.sherm_aim_y);
     fprintf(f, "stick_camera_invert_y = %d\n", g_settings.stick_camera_invert_y);
     fprintf(f, "button_prompts = %s\n", g_settings.prompts == PROMPTS_CONTROLLER ? "controller" :
                                         g_settings.prompts == PROMPTS_KEYBOARD ? "keyboard" :
@@ -1024,6 +1031,7 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     memcpy(g_settings.dsu_host, keep.dsu_host, sizeof keep.dsu_host);
     KEEP(motion_shake_threshold); KEEP(mouse_camera); KEEP(mouse_menus); KEEP(mouse_sensitivity);
     KEEP(mouse_sensitivity_y); KEEP(mouse_invert_x); KEEP(mouse_invert_y); KEEP(stick_camera_x); KEEP(stick_camera_y);
+    KEEP(sherm_aim_x); KEEP(sherm_aim_y);
     KEEP(stick_camera_invert_x); KEEP(stick_camera_invert_y); KEEP(prompts); KEEP(language); KEEP(menu_language);
     KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(menu_guide_button); KEEP(check_updates); KEEP(discord_presence);
     KEEP(online);

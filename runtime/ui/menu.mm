@@ -3002,6 +3002,14 @@ static void tab_about(void) {
                "The main gameplay camera only. The game's own camera inversion options also apply.");
     opt_toggle("Invert stick vertical", &g_settings.stick_camera_invert_y, false,
                "The main gameplay camera only. The game's own camera inversion options also apply.");
+
+    opt_section("Sherm aim");
+    opt_int_slider("Sherm aim horizontal", &g_settings.sherm_aim_x, 25, 400, 5, 100, "%d%%",
+                   "How fast a captured Sherm (the tank) aims left and right, and how quickly it gets up to speed. "
+                   "100% is the game's own. Any stick tilt aims at full speed: only the direction counts.");
+    opt_int_slider("Sherm aim vertical", &g_settings.sherm_aim_y, 25, 400, 5, 100, "%d%%",
+                   "How fast a captured Sherm aims up and down, and how quickly it gets up to speed. 100% is the "
+                   "game's own.");
     opt_toggle("First-person view faces Mario's way", &g_settings.first_person_mario, false,
                "The first-person view (press the right stick) starts looking the way Mario faces. Off: the way the "
                "camera was looking, as on the Switch.");

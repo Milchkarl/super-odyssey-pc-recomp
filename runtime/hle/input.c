@@ -559,6 +559,13 @@ static void mouse_camera_frame(float *ox, float *oy) {
     *ox = fx, *oy = fy;
 }
 
+// Sherm's aim speed per axis (#165): tools/odyssey_patches.py _sherm_aim calls it from TankStateHack::updateCamera with
+// axis 0 (horizontal) or 1 (vertical); the factor scales the aim's velocity before it is added to the aim's angles.
+float odyssey_sherm_aim(int axis) {
+    int p = axis ? g_settings.sherm_aim_y : g_settings.sherm_aim_x;
+    return (p < 25 ? 25 : p > 400 ? 400 : p) / 100.0f;
+}
+
 // ProjectCameraInput::calcInputStick(this, sead::Vector2f *out) (Odyssey; runtime/hle/hle_symbols.txt): the game's
 // camera reads its stick here - the right stick as the player's camera functions make it
 // (PlayerCameraFunction::calcCameraMoveInput(out, this->actor), what the game's own body does), and the mouse on top,

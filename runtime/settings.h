@@ -166,6 +166,7 @@ typedef struct {
     bool mouse_invert_y; // moving the mouse up turns the camera down
     int stick_camera_x, stick_camera_y; // percent, 25..400; the camera only, never Mario's movement or menus
     bool stick_camera_invert_x, stick_camera_invert_y;
+    int sherm_aim_x, sherm_aim_y; // percent, 25..400: Sherm's aim speed per axis (#165), 100 = the game's own
     int prompts;         // PROMPTS_*: the game's button icons as key caps / a mouse, or the controller's (nvn/kbprompts.c)
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     int menu_language;   // MENU_LANG_*: this menu's own text (runtime/ui/i18n.mm); applies at the next start
