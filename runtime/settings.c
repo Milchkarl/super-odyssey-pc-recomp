@@ -147,8 +147,8 @@ static void settings_steam_deck(void) {
 
 // A low-end PC's first start (owner 2026-12-04): the open crash and slowness reports come from integrated graphics
 // (Intel HD / UHD) and 8 GB of RAM on the full defaults, so there the menu's low-end choices are made from the start
-// instead of after a crash - integrated graphics: internal resolution 75%, the game's dynamic resolution and its
-// Handheld rendering (the "Apply low-end PC preset" button's picture part); under 12 GB of RAM: Memory use Low; both:
+// instead of after a crash - integrated graphics: internal resolution 50% of Docked rendering with the game's dynamic
+// resolution (the "Apply low-end PC preset" button's picture part); under 12 GB of RAM: Memory use Low; both:
 // Low GPU memory mode too (#99, #120: "Out of graphics memory" a few seconds in). Not the Steam Deck (its own, above)
 // nor a Mac. The start page says what was chosen (settings_low_end_note). ODYSSEY_LOW_END=igpu / ram / both / 0
 // stands in for the PC's own for tests.
@@ -174,9 +174,13 @@ static void settings_low_end(bool note) {
     }
     if (!igpu && !low_ram) return;
     char what[200] = "";
+    // (Docked at 50% rather than Handheld at 75%, 2026-12-11: Handheld's scene is 640x720 whatever the resolution
+    // setting - smeared sideways in a wide window - and its 16:9 targets at 75% cost more. Radeon 780M, GPU busy:
+    // Metro 10.6 vs 12.6 ms, Sand 9.9 vs 12.8 at 1080p; 60 FPS in every kingdom at 1080p, Metro's lowest 2 s 58.5 vs
+    // 55.0 at 1440p. FSR 1 instead of bilinear cost too much there: Sand 1440p 60 -> 48.5.)
     if (igpu) {
-        g_settings.res_mode = RES_Q75, g_settings.game_dynres = true, g_settings.console_mode = CONSOLE_HANDHELD;
-        snprintf(what, sizeof what, "internal resolution 75%%, dynamic resolution, Handheld console mode");
+        g_settings.res_mode = RES_Q50, g_settings.game_dynres = true, g_settings.console_mode = CONSOLE_DOCKED;
+        snprintf(what, sizeof what, "internal resolution 50%%, dynamic resolution");
     }
     if (low_ram) {
         g_settings.memory = MEMORY_LOW;

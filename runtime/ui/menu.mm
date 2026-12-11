@@ -1825,7 +1825,8 @@ static void draw_preset_strip(float scale) {
                 g_settings.record_thread = 0; g_settings.early_fences = 1; g_settings.fast_arrival = true;
                 g_settings.deband = true;
             } else if (i == 3) {  // Low-End PC
-                g_settings.res_mode = RES_Q75; g_settings.game_dynres = true; g_settings.console_mode = CONSOLE_HANDHELD;
+                // (Docked at 50%: sharper than Handheld's 640x720 scene and lighter - settings.c settings_low_end)
+                g_settings.res_mode = RES_Q50; g_settings.game_dynres = true; g_settings.console_mode = CONSOLE_DOCKED;
                 g_settings.memory = MEMORY_LOW; g_settings.frame_rate = FPS_60; g_settings.antialias = AA_OFF;
                 g_settings.temporal_off = true; g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
                 g_settings.shadow_quality = 0; g_settings.texture_detail = 0; g_settings.draw_distance = 0;
