@@ -502,3 +502,6 @@ Which graphics card draws the game. Until you pick one, a dedicated card is used
 \n\nNeeds Online multiplayer (SMOO-Plus) on. ||| \n\nRequiere activar Multijogador en línea (SMOO-Plus).
 Turn Online multiplayer (SMOO-Plus) on to load the list. ||| Activa Multijogador en línea (SMOO-Plus) para cargar la lista.
 PC Settings	Ajustes de PC
+All settings	Todos los ajustes
+Every setting, in the whole menu. F1 opens it too.	Todos los ajustes, en el menú completo. F1 también lo abre.
+More	Más

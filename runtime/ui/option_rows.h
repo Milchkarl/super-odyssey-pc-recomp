@@ -9,6 +9,13 @@
 #pragma once
 
 void opt_begin(const char *id, float scale);
+// The game's own page look (menu.mm native_page, #130): only the rows named in `only` (English labels, NULL-ended;
+// NULL: back to the menu's two panes), one full-width column - label, then < value > - with no description pane and
+// no section headings of the tabs; left / right and A step a value. opt_native_desc: the selected / hovered row's
+// description; opt_native_section: one of the page's own grey section bars.
+void opt_native(const char *const *only);
+const char *opt_native_desc(void);
+void opt_native_section(const char *title);
 void opt_section(const char *title);
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc);
 // wrap: past the last value back to the first (and the other way); false: stops at the ends

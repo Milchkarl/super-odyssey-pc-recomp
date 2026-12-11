@@ -6,8 +6,8 @@
 
 #define THEME_RGB(r, g, b, a) ImVec4((r) / 255.0f, (g) / 255.0f, (b) / 255.0f, (a))
 
-// The colours in use: Super Odyssey PC Recomp's own (obsidian charcoal, Mario Red), or the game's Options screen's when
-// the menu was opened from there (#130, hle/odyssey_options.c): a light page, dark text, square white bars, gold footer.
+// The colours in use: the game's Options screen's (#130, owner 2026-12-11: the black look is gone) - a light page, dark
+// text, square white bars, a gold-lined white footer.
 struct Theme {
     bool game;              // the game's look
     float round;            // corner radii, times this
@@ -28,7 +28,7 @@ struct Theme {
     ImVec4 glass;           // a light film over the surface: hovered tab, alternate table rows, scroll bars
 };
 extern const Theme *g_theme;                       // option_rows.mm
-extern const Theme k_theme_own, k_theme_game;
+extern const Theme k_theme_game;
 #define kPanelV        (g_theme->panel)
 #define kSidebarV      (g_theme->sidebar)
 #define kSurfaceV      (g_theme->surface)

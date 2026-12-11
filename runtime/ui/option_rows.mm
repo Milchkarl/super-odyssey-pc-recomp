@@ -18,23 +18,7 @@
 #include "ui_anim.h"
 extern "C" void menu_rec(const char *fmt, ...);  // (menu.mm: the menu recorder)
 
-// The two looks (theme.h)
-const Theme k_theme_own = {
-    .game = false, .round = 1,
-    .panel = THEME_RGB(11, 12, 16, 1.0f), .sidebar = THEME_RGB(20, 22, 29, 1.0f),
-    .surface = THEME_RGB(28, 30, 39, 1.0f), .surface_hover = THEME_RGB(40, 44, 56, 1.0f),
-    .box = THEME_RGB(37, 40, 52, 1.0f), .box_hot = THEME_RGB(52, 56, 72, 1.0f),
-    .accent = THEME_RGB(228, 0, 25, 1.0f), .accent_hot = THEME_RGB(255, 31, 56, 1.0f),
-    .accent_deep = THEME_RGB(168, 0, 18, 1.0f), .accent_rest = THEME_RGB(185, 24, 42, 0.85f),
-    .accent_tint = THEME_RGB(228, 0, 25, 0.16f), .accent_soft = THEME_RGB(255, 226, 138, 1.0f),
-    .gold = THEME_RGB(228, 0, 25, 1.0f), .coin = THEME_RGB(245, 197, 66, 1.0f),
-    .restart_bg = THEME_RGB(224, 154, 43, 0.16f),
-    .text = THEME_RGB(246, 247, 250, 1.0f), .text_dim = THEME_RGB(168, 173, 186, 1.0f), .text_off = THEME_RGB(98, 102, 114, 1.0f),
-    .line = THEME_RGB(255, 255, 255, 0.10f), .rim = THEME_RGB(255, 255, 255, 0.09f),
-    .warn = THEME_RGB(235, 168, 52, 1.0f),
-    .footer = THEME_RGB(11, 12, 16, 1.0f), .footer_ink = THEME_RGB(168, 173, 186, 1.0f),
-    .glass = THEME_RGB(255, 255, 255, 1.0f),
-};
+// The look (theme.h): the game's Options screen's
 const Theme k_theme_game = {
     .game = true, .round = 0,
     .panel = THEME_RGB(216, 215, 211, 1.0f), .sidebar = THEME_RGB(228, 227, 224, 1.0f),
@@ -51,7 +35,18 @@ const Theme k_theme_game = {
     .footer = THEME_RGB(255, 255, 255, 1.0f), .footer_ink = THEME_RGB(184, 151, 0, 1.0f),
     .glass = THEME_RGB(0, 0, 0, 1.0f),
 };
-const Theme *g_theme = &k_theme_own;
+const Theme *g_theme = &k_theme_game;
+
+static const char *const *g_only;  // (opt_native: the native page's rows)
+void opt_native(const char *const *only) { g_only = only; }
+void opt_native_section(const char *title) {  // (a grey bar across the column, the title in white - as the game's)
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x, fs = ImGui::GetFontSize(), h = fs * 1.35f;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(112, 112, 110, 230));
+    dl->AddText(ImVec2(p.x + fs * 0.3f, p.y + (h - fs) * 0.5f), IM_COL32(255, 255, 255, 255), tr(title));
+    ImGui::Dummy(ImVec2(w, h));
+}
 
 // (the game's look) the selected row's cursor, where the game has its cap: a small red cap in a box `h` high at p
 static void cap_cursor(ImDrawList *dl, ImVec2 c, float h) {
@@ -67,6 +62,7 @@ extern "C" float renderer_picture_aspect(void);  // (runtime/nvn/vulkan/device.c
 static float g_scale = 1;
 static std::string g_desc_hover, g_desc_focus, g_desc_shown;  // this frame's hovered / selected row, and the last shown
 static std::string g_desc_first;  // the page's first row (shown until a row is selected or hovered)
+const char *opt_native_desc(void) { return g_desc_shown.c_str(); }
 static std::string g_title_hover, g_title_focus, g_title_shown, g_title_first;  // their rows' labels (the card's title)
 static int g_row_toggle = -1;  // (opt_toggle -> row: the toggle's state)
 static float g_row_slider = -1;  // (opt_int_slider -> row: the value's place on its track, 0..1; -1 not a slider)
@@ -88,7 +84,11 @@ static bool g_next_restart;
 void opt_next_restart(void) { g_next_restart = true; }
 static char g_filter[96];
 void opt_set_filter(const char *query) { snprintf(g_filter, sizeof g_filter, "%s", query ? query : ""); }
-bool opt_filter_active(void) { return g_filter[0] != 0; }
+static bool in_only(const char *label) {
+    for (const char *const *p = g_only; p && *p; p++) if (!strcmp(*p, label)) return true;
+    return false;
+}
+bool opt_filter_active(void) { return g_filter[0] != 0 || g_only; }
 static bool contains_ci(const char *hay, const char *needle) {
     if (!needle || !*needle) return true;
     if (!hay || !*hay) return false;
@@ -138,6 +138,11 @@ void opt_begin(const char *id, float scale) {
     g_indent = 0;
     g_desc_hover.clear(), g_desc_focus.clear(), g_title_hover.clear(), g_title_focus.clear();
     g_page = id;
+    if (g_only) {  // (the native page: its rows in the page's own column)
+        ImGui::PushID(id);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0));
+        return;
+    }
     ImVec2 avail = ImGui::GetContentRegionAvail();
     ImGui::PushID(id);
     // (on an ultrawide screen the rows stop growing - about as wide as the page is tall - and the picture takes the rest)
@@ -147,7 +152,7 @@ void opt_begin(const char *id, float scale) {
 }
 
 void opt_section(const char *title) {
-    if (g_filter[0]) return;  // hide section headers during active search filtering
+    if (g_filter[0] || g_only) return;  // hide section headers during active search filtering (and on the native page)
     std::string n = tr(title);  // (as written, centred between two hairlines)
     if (ImGui::GetCursorPosY() > ImGui::GetStyle().WindowPadding.y + 1) ImGui::Dummy(ImVec2(0, 10 * g_scale));
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -165,12 +170,12 @@ void opt_section(const char *title) {
 // Look (theme.h): a flat dark row, the label as written; selected / hovered: lighter, with a red bar on its left.
 static int row(const char *label_en, const std::string &value_en, bool changed, const char *desc_en, bool upper = false,
                bool arrows = false, bool repeat = false) {
-    // Active search filter: skip non-matching rows cleanly while consuming single-row flags.
-    if (g_filter[0]) {
+    // Active search filter (or the native page's list): skip non-matching rows cleanly while consuming single-row flags.
+    if (g_filter[0] || g_only) {
         const char *l_tr = tr(label_en);
         const char *d_tr = desc_en ? tr(desc_en) : "";
-        if (!contains_ci(label_en, g_filter) && !contains_ci(l_tr, g_filter) &&
-            !contains_ci(desc_en, g_filter) && !contains_ci(d_tr, g_filter)) {
+        if (g_only ? !in_only(label_en) : !contains_ci(label_en, g_filter) && !contains_ci(l_tr, g_filter) &&
+                                           !contains_ci(desc_en, g_filter) && !contains_ci(d_tr, g_filter)) {
             g_next_disabled = false;
             g_next_restart = false;
             g_row_toggle = -1;
@@ -208,7 +213,7 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
     if (const OptionNote *n = option_note(label_en); n && n->tagged && value_en == n->tagged) tag = tr("(Recommended)");
     if (g_indent) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + g_indent * 28 * g_scale);  // (an option of the row above)
     ImVec2 p = ImGui::GetCursorScreenPos();
-    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFontSize() * 1.9f;
+    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFontSize() * (g_only ? 1.75f : 1.9f);
     ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));  // (the row's own border shows the selection)
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGuiID row_id = ImGui::GetItemID();
@@ -272,6 +277,40 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
         g_slider_reset = true;
     }
     bool has_box = tog >= 0 || !value.empty();
+    if (g_only) {  // the game's own page: label, then < value >; the selected row a white bar with the cap beside it
+        g_row_seg[0] = g_row_seg[1] = NULL;
+        bool lit = hov || foc;
+        float fs = ImGui::GetFontSize(), lit_t = ui_anim_float(row_id ^ 0x101u, lit ? 1.0f : 0.0f, 18.0f, lit ? 1.0f : 0.0f);
+        if (lit_t > 0.02f) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), theme_u32(kSurfaceHoverV, lit_t));
+        dl->AddLine(ImVec2(p.x, p.y + h - 1), ImVec2(p.x + w, p.y + h - 1), theme_u32(kLineV), fmaxf(1, g_scale));
+        if (foc) cap_cursor(dl, ImVec2(p.x - h * 0.42f, p.y + h * 0.5f), h * 0.6f);
+        float vx0 = p.x + w * 0.62f, vx1 = p.x + w - fs * 0.4f, aw = fs * 0.32f, cy = p.y + h * 0.5f;
+        ImU32 ink = off ? kTextOff : kText;
+        dl->PushClipRect(p, ImVec2(has_box ? vx0 - fs * 0.3f : p.x + w, p.y + h), true);
+        dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + fs * 0.3f, p.y + (h - fs) * 0.5f), ink, label);
+        dl->PopClipRect();
+        if (has_box) {
+            ImU32 arrow = off ? theme_u32(kTextOffV, 0.4f) : theme_u32(kTextV, foc ? 0.95f : 0.18f);
+            float th = fmaxf(1.5f, fs * 0.11f);
+            ImVec2 l[3] = {{vx0 + aw, cy - aw}, {vx0, cy}, {vx0 + aw, cy + aw}}, r[3] = {{vx1 - aw, cy - aw}, {vx1, cy}, {vx1 - aw, cy + aw}};
+            dl->AddPolyline(l, 3, arrow, 0, th);
+            dl->AddPolyline(r, 3, arrow, 0, th);
+            float room = vx1 - vx0 - 2 * aw - fs, vw = ImGui::CalcTextSize(value.c_str()).x, vs = vw > room && vw > 0 ? fmaxf(0.6f, room / vw) : 1;
+            dl->PushClipRect(ImVec2(vx0 + aw, p.y), ImVec2(vx1 - aw, p.y + h), true);
+            dl->AddText(ImGui::GetFont(), fs * vs, ImVec2((vx0 + vx1 - vw * vs) * 0.5f, p.y + (h - fs * vs) * 0.5f), ink, value.c_str());
+            dl->PopClipRect();
+            if (clicked && !off && !blocked && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {  // (a click on an arrow)
+                float mx = ImGui::GetIO().MousePos.x;
+                if (mx >= vx0 - fs * 0.3f && mx < vx0 + (vx1 - vx0) * 0.35f) step = -1;
+                else if (mx > vx1 - (vx1 - vx0) * 0.35f) step = 1;
+            }
+            if (step == 2) step = 1;  // (A on a value: the next one, as the game's pages - no lists open here)
+        }
+        (void)tog, (void)sl, (void)chev, (void)restart_badge, (void)tag;
+        ImGui::PopID();
+        if (step) menu_rec("native row \"%s\": %d", label_en, step);
+        return step;
+    }
     float r = 6 * g_scale * kRound, pad = (g_theme->game ? 46 : 18) * g_scale, fs = ImGui::GetFontSize(), gapx = 6 * g_scale;
     float split = has_box ? floorf(w * 0.54f) : w;  // (the band's width; the box takes the rest)
     bool lit = hov || foc;
@@ -700,6 +739,12 @@ void opt_end(void) {
     }
     g_last_row_focused = false;
     ImGui::PopStyleVar();
+    if (g_only) {  // (the native page: the description is the page's to show)
+        if (!g_desc_hover.empty()) g_desc_shown = g_desc_hover;
+        else if (!g_desc_focus.empty()) g_desc_shown = g_desc_focus;
+        ImGui::PopID();
+        return;
+    }
     if (const char *t = getenv("ODYSSEY_OPT_SCROLL")) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(t));  // (test)
     ImGui::EndChild();
     // the description: the hovered row (mouse) wins, else the selected one (controller), else the last shown on this

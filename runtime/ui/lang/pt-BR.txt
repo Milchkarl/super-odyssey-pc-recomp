@@ -798,3 +798,6 @@ Gives the game a network connection and runs SMOO-Plus's code (the copy the app 
 It needs game 1.0.0, and these game files are another version, so it can't run. ||| Precisa do jogo 1.0.0, e estes arquivos do jogo são de outra versão, então não roda.
 The game can't run this copy; the log says why. ||| O jogo não consegue rodar esta cópia; o log diz por quê.
 PC Settings	Configurações do PC
+All settings	Todas as configurações
+Every setting, in the whole menu. F1 opens it too.	Todas as configurações, no menu completo. F1 também o abre.
+More	Mais
