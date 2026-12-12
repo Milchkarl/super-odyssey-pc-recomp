@@ -268,6 +268,7 @@ typedef struct {
     uint64_t tmp_size;
 } NczState;
 
+#define MAX_MANUALS 4
 typedef struct {
     uint64_t off, comp_size, uncomp_size;
     uint8_t hdr[0xC00];               // decrypted NCA header
@@ -283,8 +284,11 @@ struct NxPkg {
     Entry *e;
     int ne;
     Nca prog;                         // base or update Program NCA
-    Nca manual;                       // optional Manual (HtmlDocument) NCA (Action Guide, #157)
-    bool has_manual;
+    // Manual-type NCAs (#157). A game has two: the legal notices and the Action Guide (HtmlDocument), in any order;
+    // the guide is told by what's in it (manual_guide). An update's guide is a patch over the base game's: not used.
+    Nca manual[MAX_MANUALS];
+    int nmanual;
+    int guide;                        // 0: not looked for yet, n: manual[n - 1], -1: none
     bool is_update;                   // the update's Program NCA (its RomFS a BKTR patch over the base game's)
 };
 
@@ -650,14 +654,15 @@ static NxPkg *open_pkg(const char *package, const char *keys, bool update, char 
         for (int s = 0; s < 4; s++) bktr |= hdr[0x400 + s * 0x200 + 4] == 4;
         if (type == 1 && title == UPDATE_TITLE) found_update = true;
         if (title != BASE_TITLE && title != UPDATE_TITLE) found_other = true;
-        // Manual / HtmlDocument NCA (type == 3, Action Guide #157)
-        if (type == 3 && (title == BASE_TITLE || title == UPDATE_TITLE) && !p->has_manual) {
-            p->manual.off = p->e[i].off;
-            p->manual.comp_size = p->e[i].size;
-            p->manual.uncomp_size = le64(hdr + 0x208);
-            p->manual.is_ncz = is_ncz;
-            memcpy(p->manual.hdr, hdr, sizeof hdr);
-            p->has_manual = true;
+        // A Manual NCA (type 3: the Action Guide or the legal notices, #157)
+        if (type == 3 && (title == BASE_TITLE || title == UPDATE_TITLE)) {
+            if (p->nmanual == MAX_MANUALS) continue;
+            Nca *m = &p->manual[p->nmanual++];
+            m->off = p->e[i].off;
+            m->comp_size = p->e[i].size;
+            m->uncomp_size = le64(hdr + 0x208);
+            m->is_ncz = is_ncz;
+            memcpy(m->hdr, hdr, sizeof hdr);
             continue;
         }
         if (type != 0 || title != BASE_TITLE) continue;
@@ -680,20 +685,19 @@ static NxPkg *open_pkg(const char *package, const char *keys, bool update, char 
                          : update ? "No update found in that file." : "No base game found in that file.");
     if (!nca_decrypt_key(p, &p->prog, why, why_size)) goto fail;
     if (p->prog.is_ncz && !ncz_init(p, &p->prog, why, why_size)) goto fail;
-    if (p->has_manual) {
+    for (int i = 0; i < p->nmanual;) {
         char mwhy[256] = "";
-        if (!nca_decrypt_key(p, &p->manual, mwhy, sizeof mwhy) ||
-            (p->manual.is_ncz && !ncz_init(p, &p->manual, mwhy, sizeof mwhy))) {
-            LOG("[nxpkg] manual NCA skipped: %s\n", mwhy[0] ? mwhy : "failed");
-            ncz_free(p->manual.ncz);
-            p->manual.ncz = NULL;
-            p->has_manual = false;
-        }
+        Nca *m = &p->manual[i];
+        if (nca_decrypt_key(p, m, mwhy, sizeof mwhy) && (!m->is_ncz || ncz_init(p, m, mwhy, sizeof mwhy))) { i++; continue; }
+        LOG("[nxpkg] manual NCA skipped: %s\n", mwhy[0] ? mwhy : "failed");
+        ncz_free(m->ncz);
+        p->nmanual--;
+        memmove(m, m + 1, (size_t)(p->nmanual - i) * sizeof *m);
+        memset(&p->manual[p->nmanual], 0, sizeof *m);
     }
     p->is_update = update;
-    LOG("[nxpkg] %s: %d files, %s Program %s %llu MB%s\n", package, p->ne, update ? "update" : "base",
-        p->prog.is_ncz ? "NCZ" : "NCA", (unsigned long long)(p->prog.uncomp_size >> 20),
-        p->has_manual ? " (+ Manual)" : "");
+    LOG("[nxpkg] %s: %d files, %s Program %s %llu MB (+ %d manual)\n", package, p->ne, update ? "update" : "base",
+        p->prog.is_ncz ? "NCZ" : "NCA", (unsigned long long)(p->prog.uncomp_size >> 20), p->nmanual);
     return p;
 fail:
     LOG("[nxpkg] %s: %s\n", package, why ? why : "failed");
@@ -711,7 +715,7 @@ NxPkg *nxpkg_open_update(const char *package, const char *keys, char *why, size_
 void nxpkg_close(NxPkg *p) {
     if (!p) return;
     ncz_free(p->prog.ncz);
-    ncz_free(p->manual.ncz);
+    for (int i = 0; i < p->nmanual; i++) ncz_free(p->manual[i].ncz);
     if (p->f != FH_NONE) fh_close(p->f);
     keys_free(&p->keys);
     free(p->e);
@@ -1128,18 +1132,53 @@ fail:
     return false;
 }
 
-bool nxpkg_has_manual(NxPkg *p) {
-    return p && p->has_manual && romfs_section_nca(&p->manual, false) >= 0;
+// Whether a manual NCA is the Action Guide: its RomFS has the folder "html-document" at the root (the legal notices
+// have important.htdocs, ipnotices.htdocs ...). Only reads the names; the extraction checks the hashes.
+static bool manual_is_guide(NxPkg *p, Nca *m) {
+    int i = romfs_section_nca(m, false);
+    Section s = {0};
+    uint8_t hd[80], *dirs = NULL;
+    bool found = false;
+    if (i >= 0 && section_open_nca(p, m, i, &s)) {
+        uint64_t image = le64(s.fs + 0x18 + 5 * 24);  // (the last IVFC level: the RomFS image)
+        if (section_read(&s, image, hd, sizeof hd) && le64(hd) == 80) {
+            uint64_t off = le64(hd + 24), size = le64(hd + 32);
+            if (size >= 24 && size <= (4u << 20) && (dirs = malloc(size)) && section_read(&s, image + off, dirs, size)) {
+                static const char name[] = "html-document";
+                uint32_t c = le32(dirs + 8);
+                for (int guard = 0; !found && c != 0xFFFFFFFFu && guard < 1000 && (uint64_t)c + 24 <= size; guard++) {
+                    uint32_t nl = le32(dirs + c + 20);
+                    found = nl == sizeof name - 1 && (uint64_t)c + 24 + nl <= size && !memcmp(dirs + c + 24, name, nl);
+                    c = le32(dirs + c + 4);
+                }
+            }
+        }
+    }
+    free(dirs);
+    section_close(&s);
+    return found;
 }
+static Nca *manual_guide(NxPkg *p) {
+    if (!p) return NULL;
+    if (!p->guide) {
+        p->guide = -1;
+        for (int i = 0; i < p->nmanual && p->guide < 0; i++)
+            if (manual_is_guide(p, &p->manual[i])) p->guide = i + 1;
+    }
+    return p->guide > 0 ? &p->manual[p->guide - 1] : NULL;
+}
+
+bool nxpkg_has_manual(NxPkg *p) { return manual_guide(p) != NULL; }
 
 bool nxpkg_extract_manual(NxPkg *p, const char *dir, char *why, size_t why_size) {
     Section s = {0};
-    if (!nxpkg_has_manual(p)) {
+    Nca *m = manual_guide(p);
+    if (!m) {
         if (why && why_size) snprintf(why, why_size, "This package has no Action Guide (HtmlDocument) NCA.");
         return false;
     }
-    int i = romfs_section_nca(&p->manual, false);
-    if (i < 0 || !section_open_nca(p, &p->manual, i, &s)) {
+    int i = romfs_section_nca(m, false);
+    if (i < 0 || !section_open_nca(p, m, i, &s)) {
         section_close(&s);
         if (why && why_size) snprintf(why, why_size, "The Action Guide section couldn't be opened.");
         return false;

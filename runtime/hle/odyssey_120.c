@@ -315,8 +315,9 @@ static float follow_mouse_dh, follow_mouse_dv;  // what the mouse turned since f
 static void follow_update(Cpu *c) {
     uint64_t self = c->x[0];
     float dh = 0, dv = 0;
+    float *speed = (float *)(uintptr_t)(self + follow_speed_off), speed_own = *speed, speed_given = speed_own;
     if (input_mouse_direct(&dh, &dv)) {
-        *(float *)(uintptr_t)(self + follow_speed_off) += dh;
+        *speed = speed_given = speed_own + dh;
         uint64_t holder = *(uint64_t *)(uintptr_t)(self + follow_vholder_off);
         if (dv != 0 && holder > 0x7000000000ull) {
             float *angle = (float *)(uintptr_t)(holder + 0xc0), *target = (float *)(uintptr_t)(holder + 0xc4);
@@ -352,6 +353,11 @@ static void follow_update(Cpu *c) {
         if (holder > 0x7000000000ull) v0 = *(float *)(uintptr_t)(holder + 0xc0), vt0 = *(float *)(uintptr_t)(holder + 0xc4);
     }
     original_follow_update(c);
+    // The mouse's part was for this update only: the speed goes back to the game's own. Most of the poser's modes work
+    // it out anew each time, but the one that follows a track (exeFollowRail: the Bound Bowl race) eases it from the
+    // last one, so the mouse's movements added up there - a second of normal movement spun the camera at 80 degrees a
+    // frame for 6 s (#283).
+    if (dh != 0 && *speed == speed_given) *speed = speed_own;
     if (hold) {
         *(float *)(uintptr_t)(self + follow_angle_off) = h0 + dh;
         *(float *)(uintptr_t)(self + follow_speed_off) = 0;

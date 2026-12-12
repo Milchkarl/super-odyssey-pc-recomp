@@ -450,6 +450,7 @@ typedef struct {
     uint64_t t_start;      // (ODYSSEY_LOG_GAMEBUILD: when its compile started)
     uint64_t retry_after;  // non-zero: earliest plat_now_ns() to retry after AV spawn_refused
     int tries;             // (compiles it was started for: one that couldn't start a process is tried again - spawn_refused)
+    int crashes;           // (the compiler crashed on it: tried again with fewer compiles at once - compiler_crashed)
 } Unit;
 
 // A compile that failed before compiling anything: zig couldn't start its own clang ("failed to spawn: AccessDenied",
@@ -463,6 +464,23 @@ static bool spawn_refused(const char *log_path) {
     fclose(f);
     buf[n] = 0;
     return strstr(buf, "failed to spawn") || strstr(buf, "AccessDenied") || strstr(buf, "Access is denied");
+}
+
+// A compile the compiler itself crashed on: clang's crash banner ("PLEASE submit a bug report", its stack dump, the
+// "****" lines around the reproducer's files) or out of memory - not an error in the file. #285: 27 compiles at once
+// on a PC with room to spare, one crashed and the build failed saying to free 2 GB. Such a file is tried again (twice
+// at most) with half as many compiles at once from then on: under every core's load, memory or an unstable CPU are
+// the usual causes.
+static bool compiler_crashed(const char *log_path) {
+    FILE *f = fopen(log_path, "rb");
+    if (!f) return false;
+    static char buf[65536];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return strstr(buf, "PLEASE submit a bug report") || strstr(buf, "Stack dump") || strstr(buf, "********************") ||
+           strstr(buf, "clang frontend command failed") || strstr(buf, "unable to execute command") ||
+           strstr(buf, "out of memory") || strstr(buf, "Out of memory") || strstr(buf, "LLVM ERROR");
 }
 
 typedef struct {
@@ -1187,12 +1205,33 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
                 run[k--] = run[--nrun];
                 continue;
             }
+            {   // ODYSSEY_TEST_COMPILER_CRASH=<part of a file's name> (tests): its first compile ends as a crash would
+                const char *fake = getenv("ODYSSEY_TEST_COMPILER_CRASH");
+                if (fake && *fake && strstr(u->src, fake) && (getenv("ODYSSEY_TEST_COMPILER_CRASH_ALWAYS") || !u->crashes) && (r = 1)) {
+                    FILE *lf = fopen(u->log, "ab");
+                    if (lf) fputs("PLEASE submit a bug report (test)\n********************\n", lf), fclose(lf);
+                }
+            }
+            bool crashed = r != 0 && !spawn_refused(u->log) && compiler_crashed(u->log);
+            if (crashed && u->crashes < 2) {
+                int was = jobs;
+                jobs = jobs > 1 ? jobs / 2 : 1;
+                u->crashes++;
+                LOG("[gamebuild] compiling %s: the compiler crashed (exit %d) - trying again, %d compiles at once instead "
+                    "of %d\n", u->src, r, jobs, was);
+                remove(u->obj);  // (a crash may leave half an object behind)
+                u->started = false;  // (picked again by the loop above)
+                next--;
+                run[k--] = run[--nrun];
+                continue;
+            }
             if (r != 0) {
                 char last[300];
                 log_tail(u->log, last, sizeof last);
                 LOG("[gamebuild] compiling %s failed (exit %d): %s\n", u->src, r, last);
                 snprintf(why, why_size, spawn_refused(u->log) ? "the game code didn't compile: the compiler was refused "
-                         "access (antivirus)" : "the game code didn't compile");
+                         "access (antivirus)" : crashed ? "the game code didn't compile: the compiler crashed"
+                         : "the game code didn't compile");
                 ok = false;
             }
             done_bytes += u->bytes;

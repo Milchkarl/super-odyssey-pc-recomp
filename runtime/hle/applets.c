@@ -91,6 +91,7 @@ static bool build_file_url(const char *abs_path, const char *suffix, char *out, 
 }
 
 static bool open_url_in_browser(const char *url) {
+    if (getenv("ODYSSEY_NO_BROWSER")) return true;  // (tests: the address is in the log)
 #ifdef _WIN32
     wchar_t wurl[2048];
     if (!MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 2048)) return false;
@@ -113,7 +114,9 @@ static bool open_url_in_browser(const char *url) {
 // nn::web::ShowOfflineHtmlPage(OfflineHtmlPageReturnValue *out, const ShowOfflineHtmlPageArg &arg) -> nn::Result
 // (an offline HTML page; StageScene polls rs::isExistRequestShowHtmlViewer). Odyssey's Action Guide (pause menu) is
 // one: a page of the game's HTML manual (HtmlDocument NCA), extracted to extracted/manual/ during Setup (#157) and
-// opened here in the OS web browser. The return value starts with the exit reason: 1 = closed with the back button.
+// opened here in the OS web browser. The return value: the exit reason (u32: 1 = closed with the back button, 3 = a page
+// led to an address outside the guide), at +8 that address, at +0x1008 its size. The guide's Assist Mode button leads to
+// http://localhost/ChangeMode, which StageSceneStatePauseMenu::exeStartHelp compares.
 HLE_FUNC("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE", web_show_offline) {
     // Parse ShowOfflineHtmlPageArg TLV stream: 8-byte header, then {u16 type, u16 size, u32 pad, data[size]}.
     // Type 0x0001 is DocumentPath; fall back to the first printable string entry if absent.
@@ -166,10 +169,7 @@ HLE_FUNC("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS
         }
         if (!resolved[0]) {
             static const char *const defaults[] = {
-                "html-document/ActionGuide.htdocs/index.html",
-                "ActionGuide.htdocs/index.html",
-                "html-document/index.html",
-                "index.html",
+                "html-document/htmlcontents.htdocs/html/USen/index.html",  // (a language the guide doesn't have)
             };
             for (size_t i = 0; i < sizeof defaults / sizeof *defaults && !resolved[0]; i++) {
                 snprintf(cand, sizeof cand, "%s/extracted/manual/%s", root, defaults[i]);
@@ -181,6 +181,7 @@ HLE_FUNC("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS
     // Served over http://127.0.0.1 (runtime/hle/manual_http.c): from a file:// URL the guide's sub-pages don't load.
     // The file URL only when the server can't run.
     char url[2048] = "";
+    bool mode_change = false;
     if (resolved[0]) {
         char mroot[1400];
         snprintf(mroot, sizeof mroot, "%s/extracted/manual/", root);
@@ -201,6 +202,7 @@ HLE_FUNC("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS
         menu_notice_run("Action Guide opened",
                         "The Action Guide was opened in your web browser. Close this message when you are ready to "
                         "return to the game.");
+        mode_change = manual_http_take_mode_change();
     } else {
         LOG("[applet] web: offline HTML page %s requested (lr %llx) - manual not found in extracted/manual/\n",
             page[0] ? page : "(?)", (unsigned long long)c->x[30]);
@@ -209,7 +211,16 @@ HLE_FUNC("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS
                         "System > Action Guide > Add the Action Guide, then choose your game file. Only the guide is "
                         "added; nothing else changes.");
     }
-    if (c->x[0]) *(uint64_t *)(uintptr_t)c->x[0] = 1;
+    if (c->x[0]) {
+        uint8_t *ret = (uint8_t *)(uintptr_t)c->x[0];
+        static const char mode_url[] = "http://localhost/ChangeMode";
+        *(uint64_t *)ret = mode_change ? 3 : 1;
+        if (mode_change) {
+            LOG("[applet] web: the guide's Assist Mode button\n");
+            memcpy(ret + 8, mode_url, sizeof mode_url);
+            *(uint64_t *)(ret + 0x1008) = sizeof mode_url;
+        }
+    }
     c->x[0] = 0;
 }
 

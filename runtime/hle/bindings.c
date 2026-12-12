@@ -28,6 +28,17 @@ _Static_assert(PADB_LTRIGGER == SDL_GAMEPAD_BUTTON_COUNT, "trigger pseudo-button
 static const int16_t k_def_pad[BIND_PAD_COUNT] = DEF_PAD, k_def_key[BIND_KEY_COUNT] = DEF_KEY;
 int16_t g_bind_pad[BIND_PAD_COUNT] = DEF_PAD, g_bind_key[BIND_KEY_COUNT] = DEF_KEY;
 
+// A button's key in the game's menus (#130): there the left and right mouse buttons are confirm and back, so a button
+// bound to one of them for play (Mouse Left on Y: the map's Lists) takes its default key instead - unless that key is
+// bound to something else. -1: none.
+int bind_menu_key(int slot) {
+    int sc = g_bind_key[slot];
+    if (slot == BIND_A || slot == BIND_B || (sc != BIND_MOUSE_LEFT && sc != BIND_MOUSE_RIGHT)) return sc;
+    int def = k_def_key[slot];
+    for (int i = 0; i < BIND_KEY_COUNT; i++) if (g_bind_key[i] == def) return -1;
+    return def;
+}
+
 static const char *const k_ini[BIND_KEY_COUNT] = {
     "a", "b", "x", "y", "lstick", "rstick", "l", "r", "zl", "zr", "plus", "minus", "left", "up", "right", "down",
     "ls_up", "ls_down", "ls_left", "ls_right", "rs_up", "rs_down", "rs_left", "rs_right",

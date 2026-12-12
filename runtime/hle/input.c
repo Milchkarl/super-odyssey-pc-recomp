@@ -191,10 +191,17 @@ static int game_key(int sc) { return bound_key(sc) && !bind_action_owns_key(sc);
 
 // Through the bindings (runtime/hle/bindings.c: g_bind_key), read on every key event, so a rebind applies at once.
 static bool game_not_playing(void);
+static int8_t menu_enter_latch;  // Enter (either): 1 the menus' A while held, -1 its own binding, 0 up (decided as it goes down)
+static bool in_game_menu(void);
 static void recompute_keyboard(void) {
-    uint64_t b = menu_mouse_bits();
+    // Enter in the game's menus is their A - confirm, as a left click - whatever it is bound to for play (#130: the
+    // menus have their own keys, the same in every one). Which one is decided as it goes down.
+    if (!held_key(SDL_SCANCODE_RETURN) && !held_key(SDL_SCANCODE_KP_ENTER)) menu_enter_latch = 0;
+    else if (!menu_enter_latch) menu_enter_latch = in_game_menu() ? 1 : -1;
+    uint64_t b = menu_mouse_bits() | (menu_enter_latch == 1 ? 1ull << BIND_A : 0);
+    bool menus = in_game_menu();
     for (int i = 0; i < BIND_PAD_COUNT; i++)
-        if (game_key(g_bind_key[i])) b |= 1ull << i;
+        if (game_key(menus ? bind_menu_key(i) : g_bind_key[i])) b |= 1ull << i;
     // Esc, as in a native PC game (it can't be bound): in play it pauses (+); in the game's menus it goes back (B) - out
     // of Options, a shop or the map, and on the pause menu's first page back to the game. Which one is chosen as it goes
     // down.
@@ -243,14 +250,21 @@ static void deadzone(int32_t *x, int32_t *y, bool right) {
 }
 
 // Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
-static void recompute_pad(void) {
-    uint32_t host = test_pad;
+static uint32_t pad_held_back;  // buttons held when a menu closed: the game doesn't get them until they're let go
+static uint32_t read_pad_host(void) {
+    uint32_t host = 0;
     if (pad && !host_test) {
         for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
             if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)i)) host |= 1u << i;
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
     }
+    return host;
+}
+static void recompute_pad(void) {
+    uint32_t host = read_pad_host();
+    pad_held_back &= host;
+    host = (host & ~pad_held_back) | test_pad;
     uint64_t b = 0;
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1) &&
@@ -291,20 +305,34 @@ static void mouse_add(float dx, float dy) {
 static void mouse_forget(void) { atomic_store(&mouse_acc_x, 0), atomic_store(&mouse_acc_y, 0); }
 
 // The mouse in the game's own menus (#64; Controls > "Mouse in menus", `mouse_menus` in powermoon.ini): while the
-// game's camera isn't reading its stick - the title and file select, the pause menu, shops, dialogue, but not while
-// Mario is being played - the mouse buttons act as the menu's buttons: left click A (confirm), right click and the Back
-// button B (back), and each wheel notch the wheel hasn't been bound to one D-pad step up or down. The buttons do so
-// even when they are bound for play (#90: Mouse Left bound to Y left the menus without a click); while one is held as
-// a menu button its binding gives nothing, so the menu doesn't also see Y. On the map (A does nothing there) a bound
-// left click keeps its binding: Y opens the map's lists; right click stays B there (it closes the lists and the map).
-// Whether a press is a menu
-// press is decided when it starts, so a click begun in a menu ends as it began; a click that focuses the window is
-// not a press. ODYSSEY_LOG_MOUSE=1 logs the switches between menu and play.
+// game's camera isn't reading its stick - the title and file select, the pause menu, shops, dialogue, the map, but not
+// while Mario is being played - the menus have their own controls, the same in every one whatever is bound for play
+// (#130): left click (and Enter, above) A - confirm -, right click and the Back button B - back -, and each wheel notch
+// the wheel hasn't been bound to one D-pad step up or down. While a button is held as a menu button its binding gives
+// nothing (#90: Mouse Left bound to Y; the menu doesn't also see Y). (Up to 1.4.1 a mouse button bound to the game's A
+// or B was that in the menus, #151, and on the map a bound left click kept its binding: with Mouse Left bound to Y a
+// click there opened the lists instead of warping, and the prompts asked for the right button to confirm.)
+// On the map a left click is A when it is a tap - warp to what the cursor is on -, and a hold or a drag moves the map
+// (below: map_drag). Whether a press is a menu press is decided when it starts, so a click begun in a menu ends as it
+// began; a click that focuses the window is not a press. ODYSSEY_LOG_MOUSE=1 logs the switches between menu and play.
 #define MENU_MOUSE_CAMERA_NS 250000000ull  // the camera this long silent: not playing (it reads its stick every update)
 #define MENU_WHEEL_HOLD_NS 50000000ull     // a wheel step: the D-pad this long held, then as long released
 static const struct { int code, bit; } k_menu_mouse[] = {
     {BIND_MOUSE_LEFT, BIND_A}, {BIND_MOUSE_RIGHT, BIND_B}, {BIND_MOUSE_X1, BIND_B}};
 static uint8_t menu_mouse_latch[3];          // the button each mouse button gives while held: bit + 1, 0xff none, 0 up
+#define LATCH_MAP 0xfe                       // (the left button held on the map: a tap or a drag, below)
+// The map and the left button (#130): a click is A for MAP_TAP_HOLD_NS after it is let go - travel to what the cursor
+// is on -, however long it was held; once the pointer has moved MAP_TAP_MOVE layout units from where it went down, the
+// press is a drag: the pointer's movement is the left stick (the map follows the hand) and letting go does nothing. (A
+// Steam Deck touchpad click moves the pointer a little as the pad is pressed: 10 units and a 450 ms limit made most
+// of its clicks drags - no travel, Deck 2026-12-12.) Each press logs what it was.
+#define MAP_TAP_MOVE 28.0f
+#define MAP_TAP_HOLD_NS 90000000ull
+static _Atomic uint64_t map_tap_until_ns;    // the tap's A, held until then
+static uint64_t map_press_ns;                // the left button went down on the map then
+static float map_press_x, map_press_y;       // ... with the pointer there (layout units)
+static bool map_dragging;
+static _Atomic int32_t map_drag_lx, map_drag_ly;  // the drag as the left stick
 static _Atomic uint64_t menu_wheel_bit;      // the D-pad bit a wheel step holds now
 static _Atomic int menu_wheel_steps[2];      // wheel notches waiting: up, down
 static _Atomic int32_t menu_map_zoom;        // on the map, a wheel step tilts the right stick instead: its y now
@@ -390,21 +418,32 @@ static uint64_t menu_mouse_bits(void) {
     uint64_t b = 0, now = plat_now_ns();
     for (int i = 0; i < 3; i++) {
         uint8_t *l = &menu_mouse_latch[i];
-        if (!held_key(k_menu_mouse[i].code)) *l = 0;
+        if (!held_key(k_menu_mouse[i].code)) {
+            if (*l == LATCH_MAP) {  // let go on the map: a click warps; the end of a drag does nothing
+                float dx = atomic_load(&pointer_lx) - map_press_x, dy = atomic_load(&pointer_ly) - map_press_y;
+                LOG("[input] map click: %s (held %llu ms, moved %.0f)\n", map_dragging ? "a drag - the map moved" : "travel (A)",
+                    (unsigned long long)((now - map_press_ns) / 1000000), sqrtf(dx * dx + dy * dy));
+                if (!map_dragging) atomic_store(&map_tap_until_ns, now + MAP_TAP_HOLD_NS);
+                map_dragging = false;
+                atomic_store(&map_drag_lx, 0), atomic_store(&map_drag_ly, 0);
+            }
+            *l = 0;
+        }
         else if (!*l) {
             bool focus_click = now - atomic_load(&window_focus_ns) < 300000000ull;
-            extern bool odyssey_map_open(void);  // (runtime/hle/odyssey_pointer.c: on the map a binding stays)
-            bool keep = k_menu_mouse[i].code == BIND_MOUSE_LEFT && mouse_code_bound(BIND_MOUSE_LEFT) && odyssey_map_open();
-            // (#151: a mouse button bound to the game's A or B is that in the menus and on the map too - as the game's
-            // button prompts show it. Mouse Right bound to A was B here: it closed the map instead of travelling, and
-            // the prompts asked for the right button while the left one confirmed.)
-            int code = k_menu_mouse[i].code;
-            int bit = g_bind_key[BIND_A] == code ? BIND_A : g_bind_key[BIND_B] == code ? BIND_B : k_menu_mouse[i].bit;
-            if (bit != k_menu_mouse[i].bit) keep = false;
-            *l = !focus_click && !keep && in_game_menu() ? (uint8_t)(bit + 1) : 0xff;
+            extern bool odyssey_map_open(void);  // (runtime/hle/odyssey_pointer.c)
+            *l = focus_click || !in_game_menu() ? 0xff : i == 0 && odyssey_map_open() ? LATCH_MAP : (uint8_t)(k_menu_mouse[i].bit + 1);
+            if (getenv("ODYSSEY_LOG_MOUSE") || (i == 0 && odyssey_map_open()))  // (the map: always - what a click did)
+                LOG("[input] menu mouse %d down: %s (map %d)\n", i, *l == 0xff ? (focus_click ? "the window's focus click: ignored" :
+                    "not a menu") : *l == LATCH_MAP ? "the map's click or drag" : "a menu button", odyssey_map_open());
+            if (*l == LATCH_MAP) {
+                map_press_ns = now, map_dragging = false;
+                map_press_x = atomic_load(&pointer_lx), map_press_y = atomic_load(&pointer_ly);
+            }
         }
-        if (*l && *l != 0xff) b |= 1ull << (*l - 1);
+        if (*l && *l != 0xff && *l != LATCH_MAP) b |= 1ull << (*l - 1);
     }
+    if (now < atomic_load(&map_tap_until_ns)) b |= 1ull << BIND_A;
     static bool test_wheel[2];  // (a test's "key:Wheel Up": a notch when it starts)
     for (int d = 0; d < 2; d++) {
         bool t = test_keys[d ? BIND_WHEEL_DOWN : BIND_WHEEL_UP];
@@ -414,15 +453,24 @@ static uint64_t menu_mouse_bits(void) {
     return b | atomic_load(&menu_wheel_bit);
 }
 static bool menu_mouse_owns(int sc) {
+    if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) return menu_enter_latch == 1;
     for (int i = 0; i < 3; i++)
         if (k_menu_mouse[i].code == sc) return menu_mouse_latch[i] && menu_mouse_latch[i] != 0xff;
     return false;
 }
 static void recompute_keyboard(void);
 // Every frame: the wheel's queued steps, one at a time (each a press the game sees, however fast the wheel turned)
+static void map_drag_frame(uint64_t now);
 static void menu_mouse_frame(void) {
     static uint64_t until;  // the step's end: held until until - MENU_WHEEL_HOLD_NS, then released until until
     uint64_t now = plat_now_ns();
+    {   // the map's tap: its A let go when its time is up
+        static bool tap_was;
+        bool tap = now < atomic_load(&map_tap_until_ns);
+        if (tap != tap_was) recompute_keyboard();
+        tap_was = tap;
+    }
+    map_drag_frame(now);
     static int log = -1, was = -1;
     if (log < 0) log = getenv("ODYSSEY_LOG_MOUSE") != NULL;
     if (log) {
@@ -453,6 +501,44 @@ static void menu_mouse_frame(void) {
         }
     }
 }
+
+// The map dragged (#130): while the left button is held on the map past a tap, the pointer's speed (layout units a
+// second) is the left stick, the other way round - the map moves with the hand, the cursor over it the other way -,
+// MAP_DRAG_FULL a full tilt (ODYSSEY_MAP_DRAG_FULL overrides). Eased a little, so a hand's jitter doesn't shake it.
+#define MAP_DRAG_FULL 380.0f
+static void map_drag_frame(uint64_t now) {
+    static uint64_t last;
+    static float lx, ly, vx, vy;
+    static float full;
+    if (!full) {
+        const char *f = getenv("ODYSSEY_MAP_DRAG_FULL");
+        full = f && atof(f) > 0 ? (float)atof(f) : MAP_DRAG_FULL;
+    }
+    float x = atomic_load(&pointer_lx), y = atomic_load(&pointer_ly);
+    if (menu_mouse_latch[0] != LATCH_MAP) {
+        last = 0, vx = vy = 0;
+        return;
+    }
+    if (!map_dragging) {
+        float dx = x - map_press_x, dy = y - map_press_y;
+        if (dx * dx + dy * dy > MAP_TAP_MOVE * MAP_TAP_MOVE) map_dragging = true, last = 0;
+        if (!map_dragging) return;
+    }
+    if (!last || now - last > 200000000ull) { last = now, lx = x, ly = y; return; }
+    float dt = (float)((now - last) / 1e9);
+    if (dt < 0.004f) return;
+    float k = fminf(dt / 0.05f, 1);  // (eased over about 50 ms)
+    vx += ((x - lx) / dt - vx) * k, vy += ((y - ly) / dt - vy) * k;
+    last = now, lx = x, ly = y;
+    float tx = -vx / full, ty = -vy / full, r = sqrtf(tx * tx + ty * ty);
+    if (r > 1) tx /= r, ty /= r;
+    atomic_store(&map_drag_lx, (int32_t)lroundf(tx * 32767)), atomic_store(&map_drag_ly, (int32_t)lroundf(ty * 32767));
+    static int lm = -1, n;
+    if (lm < 0) lm = getenv("ODYSSEY_LOG_MOUSE") != NULL;
+    if (lm && n++ % 10 == 0) LOG("[input] map drag: pointer %.0f %.0f, stick %.2f %.2f\n", x, y, tx, ty);
+}
+// The game's menus are on the mouse and keys' own controls now (#130): the prompts show them (nvn/kbprompts.c)
+bool input_menu_controls(void) { return in_game_menu(); }
 
 // The mouse as a stick now (y up): its tilt, up to MOUSE_OVER (several readers in a frame see the same sample)
 static void mouse_tilt(float *ox, float *oy) {
@@ -644,10 +730,17 @@ void input_mouse_window(SDL_Window *w) {
     if (nlog++ < 8) LOG("[input] mouse camera: pointer %s\n", want ? "held (moves the camera)" : "free");
 }
 
-// Forget held keys (the menu took focus); the gamepad is re-read on its next event.
+// Forget held keys (the menu took focus) and the controller's buttons as the game last had them: a button let go while
+// a menu had the controller never told the game (its release went to the menu). Owner on the Steam Deck, 2026-12-11:
+// back out of Options > PC Settings and it opened again - the A press that opened it was still "held" for the game,
+// and came back as a new press on the PC Settings row when the page closed. What is still held now stays away from
+// the game until it is let go.
 void input_reset(void) {
     memset(keys_down, 0, sizeof keys_down);
     recompute_keyboard();
+    pad_held_back = read_pad_host();
+    atomic_store(&pad_buttons, 0);
+    recompute_pad();
     atomic_store(&pending_presses, 0);
     atomic_store(&shake_pad_down, false);
     atomic_store(&walk_pad_down, false);
@@ -1259,7 +1352,8 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
 // The active controller: the first one found, then whichever one a button was last pressed on (a second controller
 // takes over at its first press; its icons and motion follow)
 static void use_pad(SDL_Gamepad *p) {
-    if (!p || p == pad || SDL_GetGamepadID(p) == input_cappy_id() || motion_only_id(SDL_GetGamepadID(p))) return;
+    if (!p || p == pad || SDL_GetGamepadID(p) == input_cappy_id() || input_cappy_waits_for(SDL_GetGamepadID(p)) ||
+        motion_only_id(SDL_GetGamepadID(p))) return;
     SDL_GamepadType gt = SDL_GetGamepadType(p);
     bool fine = gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
                 gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
@@ -1287,6 +1381,30 @@ static void use_pad(SDL_Gamepad *p) {
 }
 
 void input_cappy_test_primary(uint32_t id) { use_pad(SDL_GetGamepadFromID(id)); }
+
+// (input_players.c, event thread) Mario's controller given to Cappy: Mario plays on the keyboard, or on another
+// controller if one is connected (#286: one player on the keyboard, the other on the only controller). The SDL handle
+// stays open: Cappy opens its own.
+void input_release_pad_for_cappy(uint32_t id) {
+    if (!pad || SDL_GetGamepadID(pad) != id) return;
+    pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+    dualsense_haptics_set_pad(NULL);
+#endif
+    SDL_RumbleGamepad(pad, 0, 0, 0);
+    pad = NULL;
+    atomic_store(&pad_is_fine, false);
+    atomic_store(&primary_id, 0);
+    pthread_mutex_unlock(&pad_rumble_lock);
+    atomic_store(&shake_pad_down, false);
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    for (int i = 0; i < n && !pad; i++) if (ids[i] != id) use_pad(SDL_GetGamepadFromID(ids[i]));
+    SDL_free(ids);
+    LOG("[input] Mario's controller goes to Cappy: Mario plays on %s\n", pad ? SDL_GetGamepadName(pad) : "the keyboard");
+    if (!pad) { note_family(); motion_open(); }
+    recompute_pad();
+}
 
 void input_handle_event(const SDL_Event *e) {
     dsu_start();  // (the DSU client's thread, once: it waits while the setting is off)
@@ -1429,6 +1547,9 @@ void input_handle_event(const SDL_Event *e) {
             bool real = fabsf(e->motion.xrel) + fabsf(e->motion.yrel) > 2 &&
                         plat_now_ns() - atomic_load(&pointer_mode_ns) > 150000000ull;
             if (real) pointer_note_device(false);  // (first: the pointer is then the device in use as it moves)
+            // ... and in the game's menus the prompts are the mouse's (#130: a Deck touchpad moving the pointer on the
+            // map showed the controller's Warp button, not the click's; a click or a pad button changes them as before)
+            if (real && in_game_menu()) kbprompts_note_device(true);
             pointer_motion(SDL_GetWindowFromID(e->motion.windowID), e->motion.x, e->motion.y, real);
         }
         if (mouse_held) {
@@ -1454,12 +1575,13 @@ void input_handle_event(const SDL_Event *e) {
             pointer_note_device(false);
         }
         break;
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
-        input_reset();
+    case SDL_EVENT_WINDOW_FOCUS_LOST: case SDL_EVENT_WINDOW_FOCUS_GAINED: {
+        static int nlog;  // (a focus change drops held keys and makes the next click a focus click: logged, it explains a lost press)
+        if (nlog++ < 40) LOG("[input] window focus %s\n", e->type == SDL_EVENT_WINDOW_FOCUS_LOST ? "lost" : "gained");
+        if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST) input_reset();
+        else atomic_store(&window_focus_ns, plat_now_ns());  // (the click that brings the window to the front isn't a menu press)
         break;
-    case SDL_EVENT_WINDOW_FOCUS_GAINED:  // (the click that brings the window to the front isn't a menu press)
-        atomic_store(&window_focus_ns, plat_now_ns());
-        break;
+    }
     }
 }
 
@@ -1478,6 +1600,8 @@ static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
 //   entry first like a player's typing; "{Escape}" (any SDL key name) presses that key. No ',' or ':' in <text>.
 // "frame:sdlpad:<button>:frames" / "frame:sdlkey:<key>:frames" hold a controller button / key as real events (down
 //   at frame, up `frames` later): they reach menus and the on-screen keyboard first, as a player's would.
+// "frame:sdldrag:<x0>/<y0>/<x1>/<y1>:frames" holds the left mouse button from window point x0, y0 and moves the
+//   pointer to x1, y1 over `frames`, letting go there (the map dragged, #130); "sdlmove" the same without the button.
 // "frame:shot:<name>" saves the window (game + menus) to build/<name>.png.
 // "frame:sdlclick:<x>/<y>:frames" moves the pointer to window point x, y and holds the left mouse button there (down at
 //   frame, up `frames` later) as real events - a player's click on the overlay menu (#108).
@@ -1520,6 +1644,24 @@ static void test_push(uint64_t frame, unsigned long start, unsigned long len, co
             SDL_PushEvent(&e);
             memset(&e, 0, sizeof e);
         }
+        e.type = frame == start ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        e.button.which = TEST_DEVICE, e.button.windowID = wid, e.button.button = SDL_BUTTON_LEFT, e.button.down = frame == start;
+        e.button.clicks = 1, e.button.x = x, e.button.y = y;
+        SDL_PushEvent(&e);
+        return;
+    }
+    if (!strcmp(dev, "sdldrag") || !strcmp(dev, "sdlmove")) {  // (x0/y0/x1/y1: from the first point to the second; sdldrag with the left button held)
+        float x0, y0, x1, y1;
+        if (sscanf(arg, "%f/%f/%f/%f", &x0, &y0, &x1, &y1) != 4 || frame < start || frame > start + len) return;
+        extern SDL_Window *ui_window(void);
+        SDL_WindowID wid = ui_window() ? SDL_GetWindowID(ui_window()) : 0;
+        float t = len ? (float)(frame - start) / len : 1, x = x0 + (x1 - x0) * t, y = y0 + (y1 - y0) * t;
+        e.type = SDL_EVENT_MOUSE_MOTION;
+        e.motion.which = TEST_DEVICE, e.motion.windowID = wid, e.motion.x = x, e.motion.y = y;
+        e.motion.xrel = len ? (x1 - x0) / len : 0, e.motion.yrel = len ? (y1 - y0) / len : 0;
+        SDL_PushEvent(&e);
+        if ((frame != start && frame != start + len) || !strcmp(dev, "sdlmove")) return;
+        memset(&e, 0, sizeof e);
         e.type = frame == start ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
         e.button.which = TEST_DEVICE, e.button.windowID = wid, e.button.button = SDL_BUTTON_LEFT, e.button.down = frame == start;
         e.button.clicks = 1, e.button.x = x, e.button.y = y;
@@ -1580,7 +1722,8 @@ static void host_test_frame(uint64_t frame) {
             char dev[12] = "", name[400] = "";
             if (sscanf(tok, "%lu:%11[a-z]:%399[^:]:%lu", &start, dev, name, &len) < 3) continue;
             if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot") ||
-                !strcmp(dev, "quit") || !strcmp(dev, "sdlclick")) {
+                !strcmp(dev, "quit") || !strcmp(dev, "sdlclick") || !strcmp(dev, "sdldrag") ||
+                !strcmp(dev, "sdlmove")) {
                 test_push(frame, start, len, dev, name);
                 continue;
             }
@@ -1947,7 +2090,18 @@ static void fill_state(Cpu *c) {
         if (ht < 5 && !menu) b |= 1ull << BTN_Y;
         if (ht == 16 && !menu) atomic_store(&shake_inject_until_ns, plat_now_ns() + 250000000ull);
     }
-    int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx) + script_lx), ly = clamp_axis((menu ? 0 : key_ly + pad_ly) + script_ly);
+    // The map (Minus) snaps to a flag and takes A only while the left stick is exactly at rest (StageSceneStateStageMap:
+    // al::isNearZero, 0.001): a controller whose stick rests a little past the deadzone slid the map on by itself, and
+    // warps did nothing (#252). There a controller's small tilts count as none; elsewhere Mario ignores them himself.
+    int32_t plx = pad_lx, ply = pad_ly, prx = pad_rx, pry = pad_ry;
+    extern bool odyssey_map_open(void);  // (hle/odyssey_pointer.c)
+    if ((plx || ply || prx || pry) && odyssey_map_open()) {
+        const float rest = 0.15f * 32767;
+        if (hypotf((float)plx, (float)ply) < rest) plx = ply = 0;
+        if (hypotf((float)prx, (float)pry) < rest) prx = pry = 0;
+    }
+    int32_t lx = clamp_axis((menu ? 0 : key_lx + plx + atomic_load(&map_drag_lx)) + script_lx);
+    int32_t ly = clamp_axis((menu ? 0 : key_ly + ply + atomic_load(&map_drag_ly)) + script_ly);
     // The walk modifier (Controls, "Walk modifier"). Hold to walk: the limit applies while its key or button is held. Hold
     // to run: it applies unless that is held - and only once a key or button is set, or nothing could lift it. The
     // stick-direction buttons below (the game's menus read them) still see the stick as it was pushed, so a limit never
@@ -1969,8 +2123,8 @@ static void fill_state(Cpu *c) {
         if (lm < 0) lm = getenv("ODYSSEY_LOG_MOUSE") != NULL;
         if (lm && (mrx || mry) && n++ % 20 == 0) LOG("[input] mouse camera: right stick %d %d%s\n", mrx, mry, menu ? " (menu up: dropped)" : "");
     }
-    int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx + mrx) + script_rx);
-    int32_t ry = clamp_axis((menu ? 0 : key_ry + pad_ry + mry + atomic_load(&menu_map_zoom)) + script_ry);
+    int32_t rx = clamp_axis((menu ? 0 : key_rx + prx + mrx) + script_rx);
+    int32_t ry = clamp_axis((menu ? 0 : key_ry + pry + mry + atomic_load(&menu_map_zoom)) + script_ry);
     // stick directions also appear as buttons (bits 16-23)
     if (dir_lx < -16000) b |= 1ull << 16;
     if (dir_ly > 16000) b |= 1ull << 17;

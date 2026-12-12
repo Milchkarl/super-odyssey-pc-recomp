@@ -39,6 +39,71 @@ static char g_root[1200];  // the folder served (extracted/manual), '/' separato
 static int g_port;          // 0: not running
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// The guide was made for the Switch's own browser: its script calls window.nx (play reports, the footer's buttons, the
+// close), which no PC browser has - it stopped at the first call, so the menu's entries lit up but opened nothing. This
+// script, put first into every page served (the files stay as they are), stands in for it: Esc / Backspace / the right
+// mouse button = B, the page arrows can be clicked, the page is as large as the window, and the address' fields
+// (players, moves, captures, mode) are filled in when they're missing. Assist Mode's button tells the game through
+// /__sopr/change-mode; the header keeps other sites' pages from calling it.
+static const char k_guide_js[] =
+    "(function () {\n"
+    "  var keys = {};\n"
+    "  function press(k) { if (keys[k]) keys[k](); }\n"
+    "  function say(t) {\n"
+    "    document.body.innerHTML = '<p style=\"color:#fff;font:24px sans-serif;text-align:center;margin-top:300px\"></p>';\n"
+    "    document.body.style.backgroundColor = '#000';\n"
+    "    document.body.firstChild.textContent = t;\n"
+    "  }\n"
+    "  window.nx = {\n"
+    "    playReport: {setCounterSetIdentifier: function () {}, incrementCounter: function () {}},\n"
+    "    footer: {setAssign: function (k, l, f) { keys[k] = f; }, unsetAssign: function (k) { delete keys[k]; }},\n"
+    "    endApplet: function () { window.close(); say('You can close this page and go back to the game.'); }\n"
+    "  };\n"
+    "  if (location.href.split('?').length < 6)\n"
+    "    location.replace(location.href.split(/[?#]/)[0] + '?0?111?111111111111111111111111?0?1');\n"
+    "  function fit() {\n"
+    "    document.documentElement.style.zoom = Math.min(innerWidth / 1280, innerHeight / 720);\n"
+    "  }\n"
+    "  addEventListener('keydown', function (e) {\n"
+    "    if (e.key === 'Escape' || e.key === 'Backspace') { e.preventDefault(); e.stopPropagation(); press('B'); }\n"
+    "  }, true);\n"
+    "  addEventListener('contextmenu', function (e) { e.preventDefault(); press('B'); });\n"
+    "  addEventListener('mousedown', function (e) { if (!e.target.closest('a')) e.preventDefault(); }, true);\n"
+    "  addEventListener('click', function (e) {\n"
+    "    if (e.target.closest('.left-arrow')) press('L');\n"
+    "    else if (e.target.closest('.right-arrow')) press('R');\n"
+    "    else if (e.target.closest('.footer-B, .footer-back')) press('B');\n"
+    "  });\n"
+    "  addEventListener('resize', fit);\n"
+    // (the fonts ask for double line spacing, which the Switch's browser leaves out: the titles sat half under the bar)
+    "  function style() {\n"
+    "    var css = 'a:focus{outline:none}';\n"
+    "    for (var s of document.styleSheets) for (var r of s.cssRules) if (r instanceof CSSFontFaceRule)\n"
+    "      css += r.cssText.replace(/url\\(\"([^\"]+)\"\\)/g, (function (s) { return function (m, u) {\n"
+    "        return 'url(\"' + new URL(u, s.href || location.href).href + '\")'; }; })(s)).replace(/\\}\\s*$/, 'line-gap-override:0%}');\n"
+    "    var e = document.createElement('style');\n"
+    "    e.textContent = css;\n"
+    "    document.head.appendChild(e);\n"
+    "  }\n"
+    "  addEventListener('load', function () {\n"
+    "    fit();\n"
+    "    try { style(); } catch (e) {}\n"
+    "    var select = window.menuSelect;\n"
+    "    if (select) window.menuSelect = function (e) {\n"
+    "      if (e.id !== 'toModeChange') return select(e);\n"
+    "      fetch('/__sopr/change-mode', {headers: {'X-Guide': '1'}}).then(function (r) {\n"
+    "        say(r.ok ? 'Go back to the game to choose the mode.' : 'The game is no longer waiting for the guide.');\n"
+    "      });\n"
+    "    };\n"
+    "    setTimeout(function () {\n"
+    "      var first = document.getElementById('toController');\n"
+    "      if (first && document.activeElement === document.body) first.focus();\n"
+    "    }, 1100);\n"
+    "  });\n"
+    "})();\n";
+static const char k_guide_tag[] = "<script src=\"/__sopr/guide.js\"></script>";
+static bool g_mode_wait, g_mode_change;  // (g_lock) the game waits for the guide to close; its Assist Mode button pressed
+
 static const char *content_type(const char *path) {
     static const struct { const char *ext, *type; } types[] = {
         {".html", "text/html; charset=utf-8"}, {".htm", "text/html; charset=utf-8"}, {".css", "text/css"},
@@ -121,6 +186,16 @@ static bool host_ok(const char *req, int port) {
     return false;
 }
 
+static void reply_body(sock_t c, const char *type, const char *a, size_t an, const char *b, size_t bn, const char *d, size_t dn, bool head) {
+    char h[512];
+    int n = snprintf(h, sizeof h,
+                     "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-cache\r\n"
+                     "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", type, an + bn + dn);
+    send_all(c, h, (size_t)n);
+    if (head) return;
+    send_all(c, a, an), send_all(c, b, bn), send_all(c, d, dn);
+}
+
 static void serve_one(sock_t c, int port) {
     char req[8192];
     size_t got = 0;
@@ -136,6 +211,21 @@ static void serve_one(sock_t c, int port) {
     bool head = !strcmp(method, "HEAD");
     if (!head && strcmp(method, "GET")) { reply_status(c, "405 Method Not Allowed"); return; }
     if (!host_ok(req, port)) { reply_status(c, "403 Forbidden"); return; }
+    if (!strcmp(target, "/__sopr/guide.js")) {
+        reply_body(c, "text/javascript", k_guide_js, sizeof k_guide_js - 1, NULL, 0, NULL, 0, head);
+        return;
+    }
+    if (!strcmp(target, "/__sopr/change-mode")) {
+        pthread_mutex_lock(&g_lock);
+        bool ok = false;
+        for (char *q = req; *q && !ok; q++) ok = g_mode_wait && !head && !strncasecmp(q, "\nX-Guide: 1", 11);
+        if (ok) g_mode_change = true, g_mode_wait = false;
+        pthread_mutex_unlock(&g_lock);
+        extern void menu_notice_close(void);
+        if (ok) menu_notice_close();
+        reply_status(c, ok ? "200 OK" : "403 Forbidden");
+        return;
+    }
     char rel[1024], path[2300];
     if (!target_to_rel(target, rel, sizeof rel)) { reply_status(c, "404 Not Found"); return; }
     pthread_mutex_lock(&g_lock);
@@ -147,11 +237,25 @@ static void serve_one(sock_t c, int port) {
     long size = ftell(f);
     if (size < 0) { fclose(f); reply_status(c, "404 Not Found"); return; }  // (a folder on some systems)
     fseek(f, 0, SEEK_SET);
+    const char *type = content_type(rel);
+    if (!strncmp(type, "text/html", 9) && size < (8 << 20)) {  // a page: the script above goes right after <head>
+        char *t = malloc((size_t)size + 1);
+        size_t k = t ? fread(t, 1, (size_t)size, f) : 0;
+        if (t) t[k] = 0;
+        char *at = t ? strstr(t, "<head>") : NULL;
+        if (at) {
+            size_t before = (size_t)(at - t) + 6;
+            reply_body(c, type, t, before, k_guide_tag, sizeof k_guide_tag - 1, t + before, k - before, head);
+        }
+        free(t);
+        if (at) { fclose(f); return; }
+        fseek(f, 0, SEEK_SET);
+    }
     char h[512];
     int n = snprintf(h, sizeof h,
                      "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %ld\r\nCache-Control: no-cache\r\n"
                      "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-                     content_type(rel), size);
+                     type, size);
     send_all(c, h, (size_t)n);
     if (!head) {
         char buf[65536];
@@ -187,8 +291,17 @@ static void *server_thread(void *arg) {
     return NULL;
 }
 
+bool manual_http_take_mode_change(void) {
+    pthread_mutex_lock(&g_lock);
+    bool r = g_mode_change;
+    g_mode_change = g_mode_wait = false;
+    pthread_mutex_unlock(&g_lock);
+    return r;
+}
+
 int manual_http_start(const char *root) {
     pthread_mutex_lock(&g_lock);
+    g_mode_change = false, g_mode_wait = true;
     snprintf(g_root, sizeof g_root, "%s", root);
     for (char *p = g_root; *p; p++) if (*p == '\\') *p = '/';
     size_t n = strlen(g_root);

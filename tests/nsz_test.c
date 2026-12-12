@@ -93,6 +93,7 @@ typedef struct { uint8_t *data; size_t size; } Buf;
 // Build a valid Switch RomFS image containing:
 //   /html-document/ActionGuide.htdocs/index.html  (payload1)
 //   /random.bin                                   (payload2 - incompressible pseudo-random bytes to exercise raw NCZBLOCK)
+static const char *g_root_dir = "html-document";  // (the legal notices have other folders)
 static Buf build_romfs(const uint8_t *p1, size_t n1, const uint8_t *p2, size_t n2) {
     // Directory table:
     //   0: root "" (parent=0, sibling=NONE, child=d1, file=f2)
@@ -100,7 +101,7 @@ static Buf build_romfs(const uint8_t *p1, size_t n1, const uint8_t *p2, size_t n
     //   d2: "ActionGuide.htdocs" (parent=d1, sibling=NONE, child=NONE, file=f1)
     uint32_t d0 = 0;
     uint32_t d1 = 24;
-    const char *dn1 = "html-document";
+    const char *dn1 = g_root_dir;
     uint32_t d2 = (uint32_t)align_up(d1 + 24 + strlen(dn1), 4);
     const char *dn2 = "ActionGuide.htdocs";
     uint32_t dsz = (uint32_t)align_up(d2 + 24 + strlen(dn2), 4);
@@ -473,6 +474,11 @@ static void verify_pkg(const char *label, const char *pkg_path, const char *keys
     if (!p) { fprintf(stderr, "FAIL %s: nxpkg_open: %s\n", label, why); exit(1); }
     assert(nxpkg_romfs_size(p) == exp_romfs->size);
     assert(nxpkg_has_manual(p));
+    {   // (no page left from an earlier run)
+        char old[512];
+        snprintf(old, sizeof old, "%s/manual/html-document/ActionGuide.htdocs/index.html", out_dir);
+        remove(old);
+    }
 
     char exefs_dir[512], romfs_out[512], manual_dir[512], fpath[512];
     snprintf(exefs_dir, sizeof exefs_dir, "%s/exefs", out_dir);
@@ -570,11 +576,21 @@ int main(void) {
     BuiltNca prog_nca = build_nca(0, hdr_key, kak, ctr_prog, &sec_exe, fs_exe, &sec_rom, fs_rom);
     BuiltNca man_nca  = build_nca(3, hdr_key, kak, ctr_man,  &sec_man, fs_man, NULL, NULL);
 
+    // A real game has two manual NCAs, the legal notices first: the guide must be picked by what's in it (#157)
+    const uint8_t ctr_legal[16] = {0x31,0x41,0x51,0x61,0x71,0x81,0x91,0xa1,0xb1,0xc1,0xd1,0xe1,0xf1,0x02,0x12,0x22};
+    static const char legal[] = "<html><body>Legal notices</body></html>";
+    g_root_dir = "important.htdocs";
+    Buf legal_img = build_romfs((const uint8_t *)legal, sizeof legal - 1, rand_buf, rand_n);
+    g_root_dir = "html-document";
+    uint8_t fs_legal[0x200];
+    Buf sec_legal = build_ivfc_section(&legal_img, fs_legal);
+    BuiltNca legal_nca = build_nca(3, hdr_key, kak, ctr_legal, &sec_legal, fs_legal, NULL, NULL);
+
     // 1) Plain NSP (.nca + .nca)
     {
-        const char *names[2] = {"program.nca", "manual.nca"};
-        Buf items[2] = {prog_nca.enc_nca, man_nca.enc_nca};
-        Buf nsp = build_pfs0(names, items, 2);
+        const char *names[3] = {"program.nca", "legal.nca", "manual.nca"};
+        Buf items[3] = {prog_nca.enc_nca, legal_nca.enc_nca, man_nca.enc_nca};
+        Buf nsp = build_pfs0(names, items, 3);
         write_bin("build/nsz-test/game.nsp", nsp.data, nsp.size);
         free(nsp.data);
         verify_pkg("Plain NSP (.nca + manual .nca)", "build/nsz-test/game.nsp", keys_path, "build/nsz-test/out-nsp",
@@ -584,9 +600,9 @@ int main(void) {
     // 2) Solid Zstd NSZ (program .ncz + manual .nca)
     {
         Buf prog_ncz = build_ncz(&prog_nca, false);
-        const char *names[2] = {"program.ncz", "manual.nca"};
-        Buf items[2] = {prog_ncz, man_nca.enc_nca};
-        Buf nsz = build_pfs0(names, items, 2);
+        const char *names[3] = {"legal.nca", "program.ncz", "manual.nca"};
+        Buf items[3] = {legal_nca.enc_nca, prog_ncz, man_nca.enc_nca};
+        Buf nsz = build_pfs0(names, items, 3);
         write_bin("build/nsz-test/game.nsz", nsz.data, nsz.size);
         free(nsz.data);
         free(prog_ncz.data);
@@ -598,9 +614,11 @@ int main(void) {
     {
         Buf prog_ncz = build_ncz(&prog_nca, true);
         Buf man_ncz  = build_ncz(&man_nca, true);
-        const char *names[2] = {"program.ncz", "manual.ncz"};
-        Buf items[2] = {prog_ncz, man_ncz};
-        Buf sec_hfs = build_hfs0(names, items, 2);
+        Buf legal_ncz = build_ncz(&legal_nca, true);
+        const char *names[3] = {"program.ncz", "legal.ncz", "manual.ncz"};
+        Buf items[3] = {prog_ncz, legal_ncz, man_ncz};
+        Buf sec_hfs = build_hfs0(names, items, 3);
+        free(legal_ncz.data);
         Buf xcz = build_xci(&sec_hfs);
         write_bin("build/nsz-test/game.xcz", xcz.data, xcz.size);
         free(xcz.data); free(sec_hfs.data); free(prog_ncz.data); free(man_ncz.data);
@@ -610,6 +628,7 @@ int main(void) {
 
     free(prog_nca.plain_nca.data); free(prog_nca.enc_nca.data);
     free(man_nca.plain_nca.data);  free(man_nca.enc_nca.data);
+    free(legal_nca.plain_nca.data), free(legal_nca.enc_nca.data), free(legal_img.data), free(sec_legal.data);
     free(sec_exe.data); free(sec_rom.data); free(sec_man.data);
     free(exefs_pfs.data); free(romfs_img.data); free(rand_buf);
     printf("nsz_test: all 3 package formats (NSP, solid NSZ, NCZBLOCK XCZ) + Action Guide manual OK!\n");

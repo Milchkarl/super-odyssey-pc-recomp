@@ -70,6 +70,7 @@ int bind_pad_from_name(const char *name);
 
 // Button prompts (runtime/nvn/texpatch.c): the controller button now driving Switch input `slot` (BIND_A..)
 int bind_prompt_host(int slot);
+int bind_menu_key(int slot);  // (hle/bindings.c) a button's key in the game's menus: a mouse button for play there gives its default key
 
 // Extra actions with a button and a key of their own (settings.h spin_pad...): bind_capture_begin(BIND_DEV_ACT_PAD or
 // BIND_DEV_ACT_KEY, BIND_ACT_*) takes the next press for one of them (Esc cancels, Delete / Backspace clears it). A

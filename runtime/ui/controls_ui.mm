@@ -115,7 +115,7 @@ extern "C" void controls_bindings_draw(float scale) {
     {
         uint32_t selected = input_cappy_id();
         const char *name = selected ? SDL_GetGamepadNameForID(selected) : NULL;
-        ImGui::BeginDisabled(!input_primary_id());
+        ImGui::BeginDisabled(n == 0 && !selected);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(tr("Cappy controller"));
         ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.45f);
@@ -124,11 +124,13 @@ extern "C" void controls_bindings_draw(float scale) {
             if (ImGui::Selectable(tr("Not assigned"), !selected)) input_cappy_assign(0);
             int count = 0;
             SDL_JoystickID *pads = SDL_GetGamepads(&count);
-            for (int i = 0; i < count; i++) {
-                if (pads[i] == input_primary_id()) continue;
+            for (int i = 0; i < count; i++) {  // (Mario's own too: Mario then plays on the keyboard - #286)
                 const char *label = SDL_GetGamepadNameForID(pads[i]);
                 char item[256];
-                snprintf(item, sizeof item, "%s##cappy-%u", label ? label : "Controller", pads[i]);
+                if (pads[i] == input_primary_id())
+                    snprintf(item, sizeof item, "%s  (%s)##cappy-%u", label ? label : "Controller",
+                             tr("Mario's now: Mario moves to the keyboard"), pads[i]);
+                else snprintf(item, sizeof item, "%s##cappy-%u", label ? label : "Controller", pads[i]);
                 if (ImGui::Selectable(item, pads[i] == selected)) input_cappy_assign(pads[i]);
             }
             SDL_free(pads);

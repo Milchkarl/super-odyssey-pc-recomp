@@ -19,6 +19,8 @@ void input_cappy_reset_presses(void);
 bool input_cappy_state(void *state, bool menu);
 void input_cappy_rumble(float low, float high);
 bool input_cappy_test_device(uint32_t id); // only process-local test devices
+bool input_cappy_waits_for(uint32_t id);   // Cappy's controller, unplugged, coming back: not Mario's to take
+void input_release_pad_for_cappy(uint32_t id); // hle/input.c: Mario gives that controller up (keyboard or another)
 #ifdef __cplusplus
 }
 #endif

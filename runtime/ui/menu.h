@@ -26,6 +26,7 @@ void menu_apply_window_requests(void *sdl_window);
 void menu_request_window_apply(void);
 // Any thread: open the menu at the next menu_apply_window_requests (the game's Options, hle/odyssey_options.c).
 void menu_request_open(void);
+void menu_request_quit(void);  // (hle/odyssey_exit_row.c: Exit Game asks "Quit game?")
 
 #if defined(__APPLE__) && defined(__OBJC__)
 // Render thread: draw the overlay into the drawable after the game image (no-op while closed).

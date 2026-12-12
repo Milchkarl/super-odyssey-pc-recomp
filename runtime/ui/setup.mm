@@ -374,7 +374,7 @@ static void *manual_job(void *) {
     bool ok = false;
     if (keys.empty()) snprintf(why, sizeof why, "%s", tr("No prod.keys found next to that game file: choose them too."));
     else {
-        // The guide is in the base game's package; some come with the update instead: either file works.
+        // The guide is in the base game's package (the update's only patches it); a file can hold both.
         NxPkg *p = nxpkg_open(pkg.c_str(), keys.c_str(), why, sizeof why);
         if (!p || !nxpkg_has_manual(p)) {
             char why2[400] = "";
@@ -386,8 +386,8 @@ static void *manual_job(void *) {
         if (p && nxpkg_has_manual(p)) {
             mkdir((std::string(rt_data_root()) + "/extracted").c_str(), 0755);
             ok = nxpkg_extract_manual(p, dir.c_str(), why, sizeof why);
-        } else if (p) snprintf(why, sizeof why, "%s", tr("That game file has no Action Guide in it. Some copies leave it out: "
-                                                         "try another copy of the game, or the update's file."));
+        } else if (p) snprintf(why, sizeof why, "%s", tr("That game file has no Action Guide in it. Choose the base game's file "
+                                                         "(an update doesn't hold it). Some copies leave it out."));
         nxpkg_close(p);
     }
     LOG("[setup] Action Guide from %s: %s\n", pkg.c_str(), ok ? "added" : why);
@@ -414,11 +414,7 @@ extern "C" int setup_manual_status(char *why, size_t why_size) {
 }
 
 extern "C" bool setup_manual_installed(void) {
-    std::string m = std::string(rt_data_root()) + "/extracted/manual/";
-    for (const char *f : {"html-document/ActionGuide.htdocs/index.html", "ActionGuide.htdocs/index.html",
-                          "html-document/index.html", "index.html"})
-        if (file_exists(m + f)) return true;
-    return false;
+    return file_exists(std::string(rt_data_root()) + "/extracted/manual/html-document/htmlcontents.htdocs/js/index.js");
 }
 
 extern "C" const char *setup_manual_find_keys(const char *package) {
@@ -523,6 +519,10 @@ static void *work(void *) {
                  "scanning or blocking it. Add the game's folder to your antivirus' exclusions (Windows Security: Virus & "
                  "threat protection > Manage settings > Exclusions; also Controlled folder access, if it is on) and press "
                  "Install again.");
+        else if (strstr(why, "the compiler crashed"))  // (#285: gamebuild.c compiler_crashed, three tries)
+            fail("The game code didn't build", "The compiler crashed three times on the same file: usually the PC's "
+                 "memory or an unstable CPU under full load (an overclock?), not free space. Try again; if it happens "
+                 "again, report it with SuperOdysseyRecomp.log.");
         else
             fail("The game code didn't build", "Make sure there's about 2 GB free and try again. If it happens again, "
                  "report it with SuperOdysseyRecomp.log.");
